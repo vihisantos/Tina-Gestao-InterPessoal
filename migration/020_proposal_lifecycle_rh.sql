@@ -48,7 +48,7 @@ WITH ranked AS (
 )
 UPDATE chat_position_proposals
 SET status='rejected', lifecycle_status='superseded',
-    superseded_by=(SELECT r.proposal_id FROM ranked r WHERE r.rn=1),
+    superseded_by=NULL,
     decided_at=datetime('now'), updated_at=datetime('now')
 WHERE lifecycle_status='pending'
   AND id NOT IN (SELECT proposal_id FROM ranked WHERE rn=1);

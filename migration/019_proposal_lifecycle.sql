@@ -24,85 +24,42 @@ ALTER TABLE chat_organization_proposals ADD COLUMN updated_at TEXT;
 UPDATE chat_department_proposals SET lifecycle_status = status;
 UPDATE chat_organization_proposals SET lifecycle_status = status;
 
--- Bancos legados podem ter mais de uma proposta pendente na mesma sessão.
--- A mais recente (pelo rowid da mensagem da proposta) continua pendente; as
--- anteriores passam a 'superseded' e não podem mais ser aprovadas. O `status`
--- legado vira 'rejected' apenas para manter o CHECK antigo válido.
+-- Bancos legados podem ter mais de uma proposta pendente na mesma família e sessão.
+-- A mais recente (pelo rowid da mensagem da proposta) continua pendente;
+-- propostas de famílias diferentes permanecem independentes.
 WITH ranked AS (
-    SELECT p.id AS proposal_id, p.installation_id, p.session_id, m.rowid AS ord
+    SELECT p.id AS proposal_id, m.rowid AS ord
       FROM chat_department_proposals p
       JOIN chat_messages m ON m.id = p.proposal_message_id
      WHERE p.lifecycle_status = 'pending'
-    UNION ALL
-    SELECT p.id, p.installation_id, p.session_id, m.rowid
-      FROM chat_organization_proposals p
-      JOIN chat_messages m ON m.id = p.proposal_message_id
-     WHERE p.lifecycle_status = 'pending'
-), winners AS (
-    SELECT proposal_id, installation_id, session_id
-      FROM (
-        SELECT ranked.*,
-               ROW_NUMBER() OVER (
-                 PARTITION BY installation_id, session_id
-                 ORDER BY ord DESC
-               ) AS rn
-          FROM ranked
-      )
-     WHERE rn = 1
+), winner AS (
+    SELECT proposal_id FROM ranked ORDER BY ord DESC, proposal_id DESC LIMIT 1
 )
 UPDATE chat_department_proposals
    SET status = 'rejected',
        lifecycle_status = 'superseded',
-       superseded_by = (
-           SELECT w.proposal_id FROM winners w
-            WHERE w.installation_id = chat_department_proposals.installation_id
-              AND w.session_id = chat_department_proposals.session_id
-       ),
+       superseded_by = (SELECT proposal_id FROM winner),
        decided_at = datetime('now'),
        updated_at = datetime('now')
  WHERE lifecycle_status = 'pending'
-   AND NOT EXISTS (
-       SELECT 1 FROM winners w
-        WHERE w.proposal_id = chat_department_proposals.id
-   );
+   AND id NOT IN (SELECT proposal_id FROM winner);
 
 WITH ranked AS (
-    SELECT p.id AS proposal_id, p.installation_id, p.session_id, m.rowid AS ord
-      FROM chat_department_proposals p
-      JOIN chat_messages m ON m.id = p.proposal_message_id
-     WHERE p.lifecycle_status = 'pending'
-    UNION ALL
-    SELECT p.id, p.installation_id, p.session_id, m.rowid
+    SELECT p.id AS proposal_id, m.rowid AS ord
       FROM chat_organization_proposals p
       JOIN chat_messages m ON m.id = p.proposal_message_id
      WHERE p.lifecycle_status = 'pending'
-), winners AS (
-    SELECT proposal_id, installation_id, session_id
-      FROM (
-        SELECT ranked.*,
-               ROW_NUMBER() OVER (
-                 PARTITION BY installation_id, session_id
-                 ORDER BY ord DESC
-               ) AS rn
-          FROM ranked
-      )
-     WHERE rn = 1
+), winner AS (
+    SELECT proposal_id FROM ranked ORDER BY ord DESC, proposal_id DESC LIMIT 1
 )
 UPDATE chat_organization_proposals
    SET status = 'rejected',
        lifecycle_status = 'superseded',
-       superseded_by = (
-           SELECT w.proposal_id FROM winners w
-            WHERE w.installation_id = chat_organization_proposals.installation_id
-              AND w.session_id = chat_organization_proposals.session_id
-       ),
+       superseded_by = (SELECT proposal_id FROM winner),
        decided_at = datetime('now'),
        updated_at = datetime('now')
  WHERE lifecycle_status = 'pending'
-   AND NOT EXISTS (
-       SELECT 1 FROM winners w
-        WHERE w.proposal_id = chat_organization_proposals.id
-   );
+   AND id NOT IN (SELECT proposal_id FROM winner);
 
 CREATE UNIQUE INDEX uq_chat_department_one_pending
     ON chat_department_proposals(installation_id, session_id)
@@ -111,9 +68,8 @@ CREATE UNIQUE INDEX uq_chat_organization_one_pending
     ON chat_organization_proposals(installation_id, session_id)
     WHERE lifecycle_status = 'pending';
 
--- Rede de segurança: uma nova proposta substitui a anterior da mesma sessão,
--- inclusive quando ela veio da outra tabela. BEFORE INSERT evita violar o
--- índice parcial de unicidade.
+-- Rede de segurança: uma nova proposta substitui somente a anterior
+-- da mesma família, preservando decisões independentes no mesmo chat.
 CREATE TRIGGER trg_chat_department_supersede_pending
 BEFORE INSERT ON chat_department_proposals
 BEGIN
@@ -124,26 +80,13 @@ BEGIN
      WHERE installation_id = NEW.installation_id
        AND session_id = NEW.session_id
        AND lifecycle_status = 'pending';
-    UPDATE chat_organization_proposals
-       SET status = 'rejected', lifecycle_status = 'superseded',
-           superseded_by = NEW.id, decided_at = datetime('now'),
-           updated_at = datetime('now')
-     WHERE installation_id = NEW.installation_id
-       AND session_id = NEW.session_id
-       AND lifecycle_status = 'pending';
 END;
 
 CREATE TRIGGER trg_chat_organization_supersede_pending
 BEFORE INSERT ON chat_organization_proposals
+BEFORE INSERT ON chat_organization_proposals
 BEGIN
     UPDATE chat_organization_proposals
-       SET status = 'rejected', lifecycle_status = 'superseded',
-           superseded_by = NEW.id, decided_at = datetime('now'),
-           updated_at = datetime('now')
-     WHERE installation_id = NEW.installation_id
-       AND session_id = NEW.session_id
-       AND lifecycle_status = 'pending';
-    UPDATE chat_department_proposals
        SET status = 'rejected', lifecycle_status = 'superseded',
            superseded_by = NEW.id, decided_at = datetime('now'),
            updated_at = datetime('now')

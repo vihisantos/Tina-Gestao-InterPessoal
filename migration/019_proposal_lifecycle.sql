@@ -84,7 +84,6 @@ END;
 
 CREATE TRIGGER trg_chat_organization_supersede_pending
 BEFORE INSERT ON chat_organization_proposals
-BEFORE INSERT ON chat_organization_proposals
 BEGIN
     UPDATE chat_organization_proposals
        SET status = 'rejected', lifecycle_status = 'superseded',

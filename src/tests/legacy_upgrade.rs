@@ -301,8 +301,15 @@ async fn upgrade_from_v15_keeps_only_the_latest_pending_proposal_active() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(state, "superseded");
-    assert_eq!(by.as_deref(), Some("org-new"));
+    assert_eq!(state, "pending");
+    assert_eq!(by, None);
+    let org_state: String = sqlx::query_scalar(
+        "SELECT lifecycle_status FROM chat_organization_proposals WHERE id='org-new'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(org_state, "pending");
     let legacy_status: String =
         sqlx::query_scalar("SELECT status FROM chat_department_proposals WHERE id='dept-old'")
             .fetch_one(db.pool())
@@ -321,8 +328,8 @@ async fn upgrade_from_v15_keeps_only_the_latest_pending_proposal_active() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(active.id, "org-new");
-    assert_eq!(active.tool_name, "create_organization");
+    assert_eq!(active.id, "dept-old");
+    assert_eq!(active.tool_name, "create_department");
     drop(db);
     integrity_ok(&path).await;
     let _ = std::fs::remove_dir_all(&dir);

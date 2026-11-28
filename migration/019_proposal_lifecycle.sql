@@ -38,7 +38,7 @@ WITH ranked AS (
 UPDATE chat_department_proposals
    SET status = 'rejected',
        lifecycle_status = 'superseded',
-       superseded_by = (SELECT proposal_id FROM winner),
+       superseded_by = NULL,
        decided_at = datetime('now'),
        updated_at = datetime('now')
  WHERE lifecycle_status = 'pending'

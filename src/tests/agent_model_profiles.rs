@@ -297,3 +297,52 @@ async fn approval_rejects_forged_hierarchy_even_when_ids_exist() {
     let _ = position_a;
     let _ = std::fs::remove_file(path);
 }
+
+
+#[tokio::test]
+async fn updating_approved_profile_cannot_cross_hierarchy() {
+    let (db, path) = setup("install-update-hierarchy", "owner-update-hierarchy").await;
+    let (company_a, department_a, position_a, employee_a) =
+        seed_employee(&db, "install-update-hierarchy", "Empresa A", "Departamento A", "Cargo A", "Agente A").await;
+    let (company_b, department_b, position_b, _) =
+        seed_employee(&db, "install-update-hierarchy", "Empresa B", "Departamento B", "Cargo B", "Agente B").await;
+
+    sqlx::query(
+        "INSERT INTO agent_model_profiles (employee_id, installation_id, company_id_at_approval, department_id_at_approval, position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&employee_a)
+    .bind("install-update-hierarchy")
+    .bind(&company_a)
+    .bind(&department_a)
+    .bind(&position_a)
+    .bind("nvidia/test-model")
+    .bind("owner")
+    .bind("owner-update-hierarchy")
+    .bind("initial approval")
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let result = sqlx::query(
+        "UPDATE agent_model_profiles SET company_id_at_approval = ?, department_id_at_approval = ?, position_id_at_approval = ? WHERE employee_id = ?",
+    )
+    .bind(&company_b)
+    .bind(&department_b)
+    .bind(&position_b)
+    .bind(&employee_a)
+    .execute(db.pool())
+    .await;
+
+    assert!(result.is_err());
+
+    let stored: (String, String, String) = sqlx::query_as(
+        "SELECT company_id_at_approval, department_id_at_approval, position_id_at_approval FROM agent_model_profiles WHERE employee_id = ?",
+    )
+    .bind(&employee_a)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(stored, (company_a, department_a, position_a));
+
+    let _ = std::fs::remove_file(path);
+}

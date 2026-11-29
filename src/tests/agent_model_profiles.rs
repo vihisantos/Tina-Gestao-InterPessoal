@@ -232,3 +232,34 @@ async fn executable_lookup_denies_wrong_owner_or_installation() {
 
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn missing_approved_profile_is_fail_closed() {
+    let (db, path) = setup("install-missing-profile", "owner-missing-profile").await;
+    let (_, _, _, employee) = seed_employee(
+        &db,
+        "install-missing-profile",
+        "Empresa",
+        "Departamento",
+        "Cargo",
+        "Agente",
+    )
+    .await;
+
+    let repository = crate::infra::AgentModelProfileRepository::new(db.pool());
+    let result = repository
+        .find_executable_for_employee(
+            "install-missing-profile",
+            "owner-missing-profile",
+            &employee,
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        result.is_none(),
+        "o dispatcher deve negar por padrão quando não há perfil aprovado"
+    );
+
+    let _ = std::fs::remove_file(path);
+}

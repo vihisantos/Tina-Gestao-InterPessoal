@@ -187,3 +187,48 @@ async fn owner_and_approval_constraints_are_enforced() {
 
     let _ = std::fs::remove_file(path);
 }
+
+
+#[tokio::test]
+async fn executable_lookup_denies_wrong_owner_or_installation() {
+    let (db, path) = setup("install-lookup", "owner-lookup").await;
+    let (company, department, position, employee) =
+        seed_employee(&db, "install-lookup", "Empresa", "Departamento", "Cargo", "Agente").await;
+
+    sqlx::query(
+        "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,          position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&employee)
+    .bind("install-lookup")
+    .bind(&company)
+    .bind(&department)
+    .bind(&position)
+    .bind("nvidia/test-model")
+    .bind("owner")
+    .bind("owner-lookup")
+    .bind("approved")
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let repository = crate::infra::AgentModelProfileRepository::new(db.pool());
+    let allowed = repository
+        .find_executable_for_employee("install-lookup", "owner-lookup", &employee)
+        .await
+        .unwrap();
+    assert!(allowed.is_some());
+
+    let wrong_owner = repository
+        .find_executable_for_employee("install-lookup", "other-owner", &employee)
+        .await
+        .unwrap();
+    assert!(wrong_owner.is_none());
+
+    let wrong_installation = repository
+        .find_executable_for_employee("other-installation", "owner-lookup", &employee)
+        .await
+        .unwrap();
+    assert!(wrong_installation.is_none());
+
+    let _ = std::fs::remove_file(path);
+}

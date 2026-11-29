@@ -284,7 +284,6 @@ async fn execute_step(
         // A plan step may prepare a proposal, but it must never self-approve
         // an owner-controlled side effect. Leave the proposal pending so the
         // authenticated owner can decide through the explicit approval path.
-        check_session()?;
         result["requires_owner_approval"] = Value::Bool(true);
         return Ok(result);
     }

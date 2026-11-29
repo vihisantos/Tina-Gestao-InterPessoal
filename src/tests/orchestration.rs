@@ -208,25 +208,43 @@ async fn authorized_plan_executes_in_order_and_resolves_symbolic_reference() {
     .await;
     let installation = &app.config().installation_id;
     let (authorized, _prepared) = create_authorized(&app, &session, &user, &two_step_calls()).await;
-    let (_tx, cancelled) = tokio::sync::watch::channel(false);
-    let summary = executor::execute_authorized(
-        app.database().pool(),
-        installation,
-        &app.config().owner_uuid,
-        &session,
-        &authorized.id,
-        authorized.authorized_fingerprint.as_deref().unwrap(),
-        cancelled,
-        |_, _| async { Ok("Plano executado.".to_owned()) },
-        ok_session(),
-    )
-    .await
-    .unwrap();
+    // Cada etapa prepara uma proposta e pausa; o plano só avança depois da
+    // decisão explícita do proprietário (nunca por autoaprovação).
+    let mut total_executed = 0;
+    let mut final_answer = None;
+    let mut final_state = String::new();
+    for _ in 0..3 {
+        let (_tx, cancelled) = tokio::sync::watch::channel(false);
+        let summary = executor::execute_authorized(
+            app.database().pool(),
+            installation,
+            &app.config().owner_uuid,
+            &session,
+            &authorized.id,
+            authorized.authorized_fingerprint.as_deref().unwrap(),
+            cancelled,
+            |_, _| async { Ok("Plano executado.".to_owned()) },
+            ok_session(),
+        )
+        .await
+        .unwrap();
+        assert!(summary.failed.is_empty());
+        total_executed += summary.executed;
+        final_state = summary.plan.state.clone();
+        final_answer = summary.final_answer.clone();
+        match app.owner_pending_department(&session).await.unwrap() {
+            Some(proposal) => {
+                app.owner_decide_department(&session, &proposal.id, true)
+                    .await
+                    .unwrap();
+            }
+            None => break,
+        }
+    }
 
-    assert_eq!(summary.executed, 2);
-    assert!(summary.failed.is_empty());
-    assert_eq!(summary.plan.state, "completed");
-    assert_eq!(summary.final_answer.as_deref(), Some("Plano executado."));
+    assert_eq!(total_executed, 2);
+    assert_eq!(final_state, "completed");
+    assert_eq!(final_answer.as_deref(), Some("Plano executado."));
 
     let companies: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM companies WHERE installation_id=? AND name='Empresa Teste'",
@@ -265,7 +283,9 @@ async fn authorized_plan_executes_in_order_and_resolves_symbolic_reference() {
     .fetch_one(app.database().pool())
     .await
     .unwrap();
-    assert_eq!(tool_results, 2);
+    // Cada etapa registra um resultado pendente e, após a decisão explícita,
+    // um resultado final: 2 mensagens por etapa, 4 no total.
+    assert_eq!(tool_results, 4);
 
     drop(app);
     let _ = std::fs::remove_file(path);
@@ -307,20 +327,36 @@ async fn failed_step_skips_dependents_and_preserves_completed_effects() {
         ),
     ];
     let (authorized, _prepared) = create_authorized(&app, &session, &user, &calls).await;
-    let (_tx, cancelled) = tokio::sync::watch::channel(false);
-    let summary = executor::execute_authorized(
-        app.database().pool(),
-        installation,
-        &app.config().owner_uuid,
-        &session,
-        &authorized.id,
-        authorized.authorized_fingerprint.as_deref().unwrap(),
-        cancelled,
-        |_, _| async { Ok(String::new()) },
-        ok_session(),
-    )
-    .await
-    .unwrap();
+    // A primeira etapa só é consumada após decisão do proprietário; a etapa
+    // inválida continua falhando e bloqueia quem depende dela.
+    let mut summary = None;
+    for _ in 0..2 {
+        let (_tx, cancelled) = tokio::sync::watch::channel(false);
+        summary = Some(
+            executor::execute_authorized(
+                app.database().pool(),
+                installation,
+                &app.config().owner_uuid,
+                &session,
+                &authorized.id,
+                authorized.authorized_fingerprint.as_deref().unwrap(),
+                cancelled,
+                |_, _| async { Ok(String::new()) },
+                ok_session(),
+            )
+            .await
+            .unwrap(),
+        );
+        match app.owner_pending_department(&session).await.unwrap() {
+            Some(proposal) => {
+                app.owner_decide_department(&session, &proposal.id, true)
+                    .await
+                    .unwrap();
+            }
+            None => break,
+        }
+    }
+    let summary = summary.expect("o plano deve ter sido executado");
 
     assert_eq!(summary.executed, 1);
     assert_eq!(summary.failed, vec!["call-dept".to_owned()]);
@@ -670,7 +706,8 @@ async fn planning_does_not_supersede_unrelated_pending_proposals() {
             "organization_kind": "business",
             "name": "Proposta independente",
             "reason": "Aguardar decisão explícita"
-        }),
+        })
+        .to_string(),
     )
     .await
     .unwrap();

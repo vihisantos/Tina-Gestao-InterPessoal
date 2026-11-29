@@ -1,5 +1,5 @@
 -- Ciclo de vida explícito das propostas do chat.
--- 016-018 estão reservadas para a PR empilhada de RH; esta migration é aditiva.
+-- 026-028 estão reservadas para a PR empilhada de RH; esta migration é aditiva.
 -- `status` permanece como coluna legada (pending/approved/rejected) para leitores
 -- antigos; `lifecycle_status` é a fonte autoritativa a partir de agora.
 ALTER TABLE chat_department_proposals

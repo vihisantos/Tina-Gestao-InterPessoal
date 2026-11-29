@@ -258,10 +258,10 @@ async fn upgrade_from_v12_backfills_company_kind_and_enforces_one_personal() {
 }
 
 #[tokio::test]
-async fn upgrade_from_v15_keeps_only_the_latest_pending_proposal_active() {
-    let dir = tmp("v15-proposals");
+async fn upgrade_from_v25_keeps_only_the_latest_pending_proposal_active() {
+    let dir = tmp("v25-proposals");
     let path = dir.join("tina.db");
-    seed_legacy_db(&path, 15).await;
+    seed_legacy_db(&path, 25).await;
     {
         let pool = raw_pool(&path).await;
         sqlx::query("INSERT INTO installations(id,name,root_path,version,owner_uuid) VALUES ('inst-legacy','Legacy','/tmp/legacy','0.1.0','owner-legacy')")
@@ -329,11 +329,14 @@ async fn upgrade_from_v15_keeps_only_the_latest_pending_proposal_active() {
 }
 
 #[tokio::test]
-async fn upgrade_from_v19_unifies_rh_proposal_lifecycle_after_019() {
-    let dir = tmp("v19-rh-lifecycle");
+async fn upgrade_from_v29_unifies_rh_proposal_lifecycle_after_029() {
+    let dir = tmp("v29-rh-lifecycle");
     let path = dir.join("tina.db");
-    seed_legacy_db(&path, 19).await;
-    assert_eq!(versions(&path).await, (1..=19).collect::<Vec<_>>());
+    seed_legacy_db(&path, 29).await;
+    assert_eq!(
+        versions(&path).await,
+        (1..=12).chain(23..=29).collect::<Vec<_>>()
+    );
     {
         let pool = raw_pool(&path).await;
         sqlx::query("INSERT INTO installations(id,name,root_path,version,owner_uuid) VALUES ('inst-legacy','Legacy','/tmp/legacy','0.1.0','owner-legacy')")
@@ -401,11 +404,14 @@ async fn upgrade_from_v19_unifies_rh_proposal_lifecycle_after_019() {
 }
 
 #[tokio::test]
-async fn upgrade_from_v20_creates_tool_orchestration_schema_preserving_chats() {
-    let dir = tmp("v20-tool-orchestration");
+async fn upgrade_from_v30_creates_tool_orchestration_schema_preserving_chats() {
+    let dir = tmp("v30-tool-orchestration");
     let path = dir.join("tina.db");
-    seed_legacy_db(&path, 20).await;
-    assert_eq!(versions(&path).await, (1..=20).collect::<Vec<_>>());
+    seed_legacy_db(&path, 30).await;
+    assert_eq!(
+        versions(&path).await,
+        (1..=12).chain(23..=30).collect::<Vec<_>>()
+    );
     {
         let pool = raw_pool(&path).await;
         sqlx::query("INSERT INTO installations(id,name,root_path,version,owner_uuid) VALUES ('inst-legacy','Legacy','/tmp/legacy','0.1.0','owner-legacy')")
@@ -449,7 +455,7 @@ async fn upgrade_from_v20_creates_tool_orchestration_schema_preserving_chats() {
 async fn startup_refuses_checksum_drift_and_explicit_repair_creates_backup() {
     let dir = tmp("eol");
     let path = dir.join("tina.db");
-    seed_legacy_db(&path, 13).await;
+    seed_legacy_db(&path, 23).await;
     {
         let pool = raw_pool(&path).await;
         sqlx::query("INSERT INTO installations(id,name,root_path,version,owner_uuid) VALUES ('inst-legacy','Legacy','/tmp/legacy','0.1.0','owner-legacy')")
@@ -458,8 +464,8 @@ async fn startup_refuses_checksum_drift_and_explicit_repair_creates_backup() {
     }
     std::fs::write(dir.join("tina.toml"), "sentinela = true\n").unwrap();
 
-    let m = migration(13);
-    set_checksum(&path, 13, &alternate_eol_checksum(&m)).await;
+    let m = migration(23);
+    set_checksum(&path, 23, &alternate_eol_checksum(&m)).await;
     let before = journal(&path).await;
 
     let err = Database::open(&path)
@@ -477,7 +483,7 @@ async fn startup_refuses_checksum_drift_and_explicit_repair_creates_backup() {
     assert_eq!(versions(&path).await, expected_versions());
     let after = journal(&path).await;
     assert_eq!(
-        after.iter().find(|(v, _, _)| *v == 13).unwrap().1,
+        after.iter().find(|(v, _, _)| *v == 23).unwrap().1,
         m.checksum.as_ref()
     );
     drop(db);

@@ -1,5 +1,5 @@
 -- Ciclo de vida unificado das cinco famílias de propostas do chat.
--- A migration 019 cobria apenas departamento e organização; 016-018 criaram
+-- A migration 029 cobria apenas departamento e organização; 026-028 criaram
 -- cargo, acesso a ferramentas e minuta com o `status` legado. Esta migration é
 -- aditiva e não altera migrations já publicadas.
 ALTER TABLE chat_position_proposals
@@ -34,7 +34,7 @@ UPDATE chat_position_proposals SET lifecycle_status = status;
 UPDATE chat_tool_access_proposals SET lifecycle_status = status;
 UPDATE chat_contract_drafts SET lifecycle_status = status;
 
--- Bancos que já aplicaram 016-018 podem ter mais de uma proposta pendente
+-- Bancos que já aplicaram 026-028 podem ter mais de uma proposta pendente
 -- na mesma família e sessão. Mantém apenas a mais recente de cada família;
 -- propostas de famílias diferentes permanecem independentes.
 

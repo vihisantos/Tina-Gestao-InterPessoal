@@ -246,6 +246,22 @@ impl TinaApp {
         })
     }
 
+    /// Resolve o perfil NVIDIA executável somente para o funcionário e contexto
+    /// autenticados. Ausência ou divergência de contexto retorna `None`.
+    pub async fn approved_agent_model_for_employee(
+        &self,
+        employee_id: &str,
+    ) -> Result<Option<infra::ApprovedAgentModelProfile>> {
+        self.require_owner(Operation::Read)?;
+        infra::AgentModelProfileRepository::new(self.database.pool())
+            .find_executable_for_employee(
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                employee_id,
+            )
+            .await
+    }
+
     /// Armazena a chave NVIDIA no cofre nativo apÃƒÂ³s autorizaÃƒÂ§ÃƒÂ£o.
     pub fn owner_set_nvidia_key(&self, key: &str) -> Result<()> {
         self.require_owner(Operation::Write)?;

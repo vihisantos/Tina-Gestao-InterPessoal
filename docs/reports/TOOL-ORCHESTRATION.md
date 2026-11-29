@@ -94,9 +94,10 @@ Estado das PRs verificado após a implementação: #74 `OPEN`, draft,
   automaticamente.
 - `chat_generation` é um mutex global com `try_lock`; plano e `chat_generate`
   simultâneos devem ainda passar por verificação manual na instância isolada.
-- O fingerprint usa `DefaultHasher`: é estável dentro da versão compilada e
-  suficiente para vincular a decisão ao plano apresentado, mas não é uma
-  assinatura criptográfica nem garantia de estabilidade entre versões.
+- O fingerprint usa SHA-256 (`sha2`) sobre a definição canônica das etapas:
+  é determinístico e resistente a colisões, mas não é uma assinatura com chave.
+  Planos autorizados com a primitiva anterior precisam de novo plano; a
+  serialização canônica depende da versão de `serde_json`.
 
 ## 5. Riscos e mitigções
 

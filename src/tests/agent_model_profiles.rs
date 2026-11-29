@@ -346,3 +346,68 @@ async fn updating_approved_profile_cannot_cross_hierarchy() {
 
     let _ = std::fs::remove_file(path);
 }
+
+
+#[tokio::test]
+async fn owner_approval_repository_persists_only_validated_context() {
+    let (db, path) =
+        setup("install-owner-approval", "owner-owner-approval").await;
+    let (company, department, position, employee) = seed_employee(
+        &db,
+        "install-owner-approval",
+        "Empresa",
+        "Departamento",
+        "Cargo",
+        "Agente",
+    )
+    .await;
+
+    let repository = crate::infra::AgentModelProfileRepository::new(db.pool());
+    let approved = repository
+        .approve_for_employee(
+            &employee,
+            "install-owner-approval",
+            "owner-owner-approval",
+            &company,
+            &department,
+            &position,
+            "nvidia/test-model",
+            "modelo aprovado para o cargo",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(approved.employee_id, employee);
+    assert_eq!(approved.nvidia_model_id, "nvidia/test-model");
+    assert_eq!(approved.owner_uuid, "owner-owner-approval");
+
+    let duplicate = repository
+        .approve_for_employee(
+            &approved.employee_id,
+            "install-owner-approval",
+            "owner-owner-approval",
+            &company,
+            &department,
+            &position,
+            "nvidia/other-model",
+            "não deve substituir aprovação existente",
+        )
+        .await;
+    assert!(duplicate.is_err(), "uma aprovação existente não pode ser sobrescrita implicitamente");
+
+    let invalid = repository
+        .approve_for_employee(
+            &employee,
+            "install-owner-approval",
+            "owner-owner-approval",
+            &company,
+            &department,
+            &position,
+            " nvidia/invalid ",
+            "modelo com espaços externos",
+        )
+        .await;
+    assert!(invalid.is_err());
+
+    let _ = std::fs::remove_file(path);
+}

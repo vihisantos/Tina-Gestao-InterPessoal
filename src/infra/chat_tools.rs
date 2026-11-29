@@ -1344,16 +1344,38 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(current.tool_name, "create_department");
+        // A migration 030 mantém as famílias independentes: criar um
+        // departamento não pode descartar a proposta de cargo pendente.
         let (state, by) = lifecycle(pool, "chat_position_proposals", &second.id).await;
-        assert_eq!(state, "superseded");
-        assert_eq!(by.as_deref(), Some(current.id.as_str()));
+        assert_eq!(state, "pending");
+        assert!(by.is_none());
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM chat_position_proposals WHERE installation_id='rh-life-install' AND lifecycle_status='pending'",
         )
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(pending, 0);
+        assert_eq!(pending, 1);
+
+        // A substituição continua valendo dentro da mesma família.
+        let user = append_user(&app, &session.id, "Ajuste a proposta de cargo").await;
+        propose(
+            pool,
+            "rh-life-install",
+            &session.id,
+            &user.id,
+            "create_position",
+            &format!(
+                r#"{{"organization_kind":"personal","company_name":"Pessoal","department_name":"{}","name":"Analista III","level":1,"description":"Ajuste","reason":"Nova proposta na mesma família"}}"#,
+                department.name
+            ),
+        )
+        .await
+        .unwrap();
+        let (state, by) = lifecycle(pool, "chat_position_proposals", &second.id).await;
+        assert_eq!(state, "superseded");
+        assert!(by.is_some());
+        assert_ne!(by.as_deref(), Some(current.id.as_str()));
         pool.close().await;
         let _ = std::fs::remove_file(path);
     }

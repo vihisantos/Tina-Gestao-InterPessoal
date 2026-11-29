@@ -262,6 +262,34 @@ impl TinaApp {
             .await
     }
 
+    /// Aprova explicitamente o modelo NVIDIA fixado para um funcionário.
+    ///
+    /// A sessão do proprietário e o escopo da instalação vêm do backend; os
+    /// IDs organizacionais são revalidados pela migration antes da gravação.
+    pub async fn owner_approve_agent_model(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+        department_id: &str,
+        position_id: &str,
+        nvidia_model_id: &str,
+        justification: &str,
+    ) -> Result<infra::ApprovedAgentModelProfile> {
+        self.require_owner(Operation::Write)?;
+        infra::AgentModelProfileRepository::new(self.database.pool())
+            .approve_for_employee(
+                employee_id,
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                company_id,
+                department_id,
+                position_id,
+                nvidia_model_id,
+                justification,
+            )
+            .await
+    }
+
     /// Armazena a chave NVIDIA no cofre nativo apÃƒÂ³s autorizaÃƒÂ§ÃƒÂ£o.
     pub fn owner_set_nvidia_key(&self, key: &str) -> Result<()> {
         self.require_owner(Operation::Write)?;

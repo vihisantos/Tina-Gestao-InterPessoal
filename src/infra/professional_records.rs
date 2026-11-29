@@ -33,18 +33,20 @@ pub(crate) async fn list_records(
     .bind(employee_id)
     .fetch_all(pool)
     .await?;
-    rows.into_iter().map(|row| {
-        Ok(ProfessionalRecord {
-            id: row.try_get("id")?,
-            category: row.try_get("category")?,
-            description: row.try_get("description")?,
-            evidence_ref: row.try_get("evidence_ref")?,
-            evidence_status: row.try_get("evidence_status")?,
-            supersedes_id: row.try_get("supersedes_id")?,
-            recorded_by: row.try_get("recorded_by")?,
-            recorded_at: row.try_get("recorded_at")?,
+    rows.into_iter()
+        .map(|row| {
+            Ok(ProfessionalRecord {
+                id: row.try_get("id")?,
+                category: row.try_get("category")?,
+                description: row.try_get("description")?,
+                evidence_ref: row.try_get("evidence_ref")?,
+                evidence_status: row.try_get("evidence_status")?,
+                supersedes_id: row.try_get("supersedes_id")?,
+                recorded_by: row.try_get("recorded_by")?,
+                recorded_at: row.try_get("recorded_at")?,
+            })
         })
-    }).collect()
+        .collect()
 }
 
 pub(crate) struct NewRecord<'a> {

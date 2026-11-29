@@ -39,12 +39,12 @@ O cartão do chat mostra a justificativa e oferece Confirmar, Recusar e Cancelar
 
 | Versão | Arquivo | Finalidade |
 |---:|---|---|
-| 13 | `013_company_kind.sql` | tipo explícito `personal`/`business`, no máximo uma organização pessoal por instalação. |
-| 14 | `014_chat_department_proposals.sql` | propostas de departamento persistidas por sessão. |
-| 15 | `015_proactive_organization_proposals.sql` | propostas de organização por iniciativa da Tina. |
-| 19 | `019_proposal_lifecycle.sql` | estados explícitos, substituição segura, cancelamento e índices de uma proposta ativa por sessão. |
+| 23 | `023_company_kind.sql` | tipo explícito `personal`/`business`, no máximo uma organização pessoal por instalação. |
+| 24 | `024_chat_department_proposals.sql` | propostas de departamento persistidas por sessão. |
+| 25 | `025_proactive_organization_proposals.sql` | propostas de organização por iniciativa da Tina. |
+| 29 | `029_proposal_lifecycle.sql` | estados explícitos, substituição segura, cancelamento e índices de uma proposta ativa por sessão. |
 
-As versões 16 a 18 ficam reservadas para a PR empilhada de RH e não são desta branch. As migrations publicadas não foram editadas; toda mudança de schema é aditiva e forward-only. O upgrade de bancos legados é validado a partir das próprias SQLs incorporadas, preservando dados e falhando em divergência real, versão futura ou migration marcada como falha. Nunca há reparo automático na inicialização.
+Pela numeração aditiva da Issue #87/F2, as versões 13 a 22 ficam com a pilha RH (#51, #53, #62-#69) e as versões 26 a 28 e 30 a 31 com a PR #74 empilhada. As migrations publicadas não foram editadas; toda mudança de schema é aditiva e forward-only, com o mesmo checksum SQL e apenas a versão do journal alterada. O upgrade de bancos legados é validado a partir das próprias SQLs incorporadas, preservando dados e falhando em divergência real, versão futura ou migration marcada como falha. Nunca há reparo automático na inicialização.
 
 ## Validação e pendências
 

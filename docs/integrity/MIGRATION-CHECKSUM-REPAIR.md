@@ -122,17 +122,19 @@ Migrations embutidas na versão final:
 | 10 | `010_chat_sessions.sql` |
 | 11 | `011_audit_owner_context.sql` |
 | 12 | `012_audit_extended_owner_context.sql` |
-| 13 | `013_company_kind.sql` |
-| 14 | `014_chat_department_proposals.sql` |
-| 15 | `015_proactive_organization_proposals.sql` |
-| 19 | `019_proposal_lifecycle.sql` |
+| 23 | `023_company_kind.sql` |
+| 24 | `024_chat_department_proposals.sql` |
+| 25 | `025_proactive_organization_proposals.sql` |
+| 29 | `029_proposal_lifecycle.sql` |
 
-As versões 16, 17 e 18 pertencem à PR #74 empilhada (`016_chat_position_proposals.sql`,
-`017_tool_app_grants.sql` e `018_chat_contract_drafts.sql`) e **não** fazem parte
-desta branch. A numeração 19 foi escolhida para não colidir com essa reserva.
-Nenhuma migration já publicada foi editada: 013 a 015 e 019 são aditivas e
-forward-only. A migration 019 preserva a coluna legada `status` e torna
-`lifecycle_status` a fonte autoritativa das propostas.
+As versões 26, 27 e 28 pertencem à PR #74 empilhada (`026_chat_position_proposals.sql`,
+`027_tool_app_grants.sql` e `028_chat_contract_drafts.sql`) e **não** fazem parte
+desta branch. Pela numeração aditiva da Issue #87/F2, as versões 13 a 22 ficam
+reservadas à pilha RH (#51, #53, #62-#69) e a pilha do chat usa 23 a 31.
+Nenhuma migration já publicada foi editada: 23 a 25 e 29 são aditivas e
+forward-only. A migration 29 preserva a coluna legada `status` e torna
+`lifecycle_status` a fonte autoritativa das propostas. O checksum SQL de cada
+arquivo permanece o mesmo; apenas a versão no journal muda.
 
 ## Cobertura automatizada de upgrade
 
@@ -143,7 +145,7 @@ incorporadas, limitando o `Migrator` até a versão desejada. Os testes cobrem:
   histórico e integridade do banco;
 - upgrade de v12 com backfill de `companies.kind` e unicidade de organização
   pessoal por instalação;
-- upgrade de v15 preservando apenas a proposta pendente mais recente como ativa
+- upgrade de v25 preservando apenas a proposta pendente mais recente como ativa
   e marcando a anterior como `superseded`;
 - divergência apenas LF/CRLF: startup falha sem tocar no banco; a ferramenta
   explícita cria backup verificado e repara somente o checksum;
@@ -160,8 +162,10 @@ Nenhum teste apaga `tina.db`, WAL/SHM, TOML ou credenciais reais.
 python -c "import os,sqlite3; p=os.path.join(os.environ['APPDATA'],'tina','tina.db'); c=sqlite3.connect('file:'+p.replace('\\\\','/')+'?mode=ro',uri=True); print(c.execute('PRAGMA integrity_check').fetchone()[0]); print(c.execute('SELECT version FROM _sqlx_migrations ORDER BY version').fetchall())"
 ```
 
-Nesta branch o journal esperado é `1..15` mais `19`. Se retornar `ok` com esse
-conjunto, o banco está consistente e não deve ser modificado. Bancos que ainda
-estão em `1..11` devem ser atualizados pela inicialização normal, com backup;
-um journal em `1..15` sem a versão 19 ainda precisa receber a migration aditiva
-de ciclo de vida. Versões 16 a 18 só aparecem se a PR #74 for integrada.
+Nesta branch o journal esperado é `1..12`, `23..25` e `29`. Se retornar `ok` com
+esse conjunto, o banco está consistente e não deve ser modificado. Bancos que
+ainda estão em `1..12` devem ser atualizados pela inicialização normal, com
+backup; um journal em `1..12` ainda precisa receber as migrations aditivas de
+contexto pessoal e ciclo de vida. Versões 26 a 28 e 30 a 31 só aparecem se a PR
+#74 for integrada. Bancos que já registraram as versões 13 a 21 do chat exigem
+decisão explícita de Vitor antes de qualquer sincronização (gate F2).

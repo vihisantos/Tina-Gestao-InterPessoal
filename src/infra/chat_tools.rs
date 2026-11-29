@@ -301,6 +301,61 @@ fn same_organization(p: &DepartmentProposal, args: &OrganizationArgs) -> bool {
         && p.reason.as_deref() == Some(args.reason.as_str())
 }
 
+/// Registra na mesma transação a supersessão feita pelo gatilho da migration 019.
+/// Não há ator autenticado nesta etapa: a troca é uma transição automática, como
+/// os eventos gerados pelos triggers de auditoria. A autoria `owner` continua
+/// restrita às decisões em `decide`/`cancel`.
+async fn record_supersession_audit(
+    tx: &mut Transaction<'_, Sqlite>,
+    installation: &str,
+    session: &str,
+    tool_name: &str,
+    new_proposal: &str,
+    company_id: Option<&str>,
+) -> Result<()> {
+    // Consulta o efeito real do gatilho: famílias diferentes não se substituem.
+    let superseded: Vec<String> = if tool_name == "create_department" {
+        sqlx::query_scalar(
+            "SELECT id FROM chat_department_proposals \
+             WHERE installation_id = ? AND session_id = ? \
+               AND lifecycle_status = 'superseded' AND superseded_by = ?",
+        )
+        .bind(installation)
+        .bind(session)
+        .bind(new_proposal)
+        .fetch_all(&mut **tx)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT id FROM chat_organization_proposals \
+             WHERE installation_id = ? AND session_id = ? \
+               AND lifecycle_status = 'superseded' AND superseded_by = ?",
+        )
+        .bind(installation)
+        .bind(session)
+        .bind(new_proposal)
+        .fetch_all(&mut **tx)
+        .await?
+    };
+    for old_proposal in superseded {
+        sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,metadata_json) VALUES (?,?,?,'tool',?,'supersede_proposal','success',?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(installation)
+            .bind(company_id)
+            .bind(new_proposal)
+            .bind(json!({
+                "proposal_id": new_proposal,
+                "superseded_proposal_id": old_proposal,
+                "session_id": session,
+                "decision": "superseded",
+                "tool_name": tool_name,
+            }).to_string())
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn propose(
     pool: &SqlitePool,
     installation: &str,
@@ -383,10 +438,20 @@ pub(crate) async fn propose(
     let response = assistant(&mut tx, installation, session,
         "Identifiquei uma possibilidade de organização. Posso criar este departamento? Revise a proposta e confirme ou recuse. Ainda não criei nada.").await?;
     // O gatilho da migration 019 marca a proposta anterior como `superseded`.
+    let proposal_id = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO chat_department_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,company_id,company_name,organization_kind,name,code,description,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-        .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
-        .bind(&response.id).bind(company_id).bind(company_name).bind(&args.organization_kind)
+        .bind(&proposal_id).bind(installation).bind(session).bind(user)
+        .bind(&response.id).bind(company_id.as_str()).bind(company_name).bind(&args.organization_kind)
         .bind(&args.name).bind(&args.code).bind(&args.description).bind(&args.reason).execute(&mut *tx).await?;
+    record_supersession_audit(
+        &mut tx,
+        installation,
+        session,
+        "create_department",
+        &proposal_id,
+        Some(&company_id),
+    )
+    .await?;
     tx.commit().await?;
     Ok(response)
 }
@@ -419,10 +484,20 @@ async fn propose_organization(
     let response = assistant(tx, installation, session,
         "Identifiquei uma oportunidade de organizar melhor sua rotina ou operação. Posso criar esta organização? Confira o motivo e os dados antes de autorizar.").await?;
     // O gatilho da migration 019 marca a proposta anterior como `superseded`.
+    let proposal_id = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO chat_organization_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,name,organization_kind,reason) VALUES (?,?,?,?,?,?,?,?)")
-        .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
+        .bind(&proposal_id).bind(installation).bind(session).bind(user)
         .bind(&response.id).bind(&args.name).bind(&args.organization_kind).bind(&args.reason)
         .execute(&mut **tx).await?;
+    record_supersession_audit(
+        tx,
+        installation,
+        session,
+        "create_organization",
+        &proposal_id,
+        None,
+    )
+    .await?;
     Ok(response)
 }
 
@@ -712,6 +787,29 @@ mod tests {
         sqlx::query_as(&sql).bind(id).fetch_one(pool).await.unwrap()
     }
 
+    #[derive(Debug, sqlx::FromRow)]
+    struct SupersedeEvent {
+        outcome: String,
+        entity_type: String,
+        entity_id: String,
+        company_id: Option<String>,
+        actor_type: Option<String>,
+        actor_id: Option<String>,
+        metadata_json: String,
+    }
+
+    async fn supersede_events(pool: &SqlitePool, installation: &str) -> Vec<SupersedeEvent> {
+        sqlx::query_as::<_, SupersedeEvent>(
+            "SELECT outcome, entity_type, entity_id, company_id, actor_type, actor_id, metadata_json \
+             FROM organizational_audit_events \
+             WHERE installation_id = ? AND action = 'supersede_proposal' ORDER BY rowid",
+        )
+        .bind(installation)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
     #[test]
     fn definitions_expose_both_proactive_tools() {
         let tools = definitions();
@@ -960,6 +1058,221 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 1);
+        app.database().pool().close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn supersession_records_audit_with_old_and_new_proposal_ids() {
+        let path = temp_path("supersede-audit");
+        let install = "supersede-audit-install";
+        let app = crate::TinaApp::initialize_at(&path, install, "supersede-audit-owner")
+            .await
+            .unwrap();
+        app.unlock_owner_for_test().unwrap();
+        let company = app
+            .owner_create_company_with_kind("Pessoal", "personal")
+            .await
+            .unwrap();
+        let session = app
+            .owner_create_chat("Substituição auditada")
+            .await
+            .unwrap();
+
+        let first_user = append_user(&app, &session.id, "Crie Finanças").await;
+        propose(
+            app.database().pool(),
+            install,
+            &session.id,
+            &first_user.id,
+            "create_department",
+            r#"{"organization_kind":"personal","name":"Finanças","code":"FIN","reason":"Separar contas"}"#,
+        )
+        .await
+        .unwrap();
+        let first = app
+            .owner_pending_department(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let next_user = append_user(&app, &session.id, "Na verdade, crie Operações").await;
+        propose(
+            app.database().pool(),
+            install,
+            &session.id,
+            &next_user.id,
+            "create_department",
+            r#"{"organization_kind":"personal","name":"Operações","code":"OPS","reason":"Rotina operacional"}"#,
+        )
+        .await
+        .unwrap();
+        let second = app
+            .owner_pending_department(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let events = supersede_events(app.database().pool(), install).await;
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.outcome, "success");
+        assert_eq!(event.entity_type, "tool");
+        assert_eq!(event.entity_id, second.id);
+        assert_eq!(event.company_id.as_deref(), Some(company.id.as_str()));
+        assert!(event.actor_type.is_none());
+        assert!(event.actor_id.is_none());
+        let metadata: Value = serde_json::from_str(&event.metadata_json).unwrap();
+        assert_eq!(metadata["proposal_id"].as_str(), Some(second.id.as_str()));
+        assert_eq!(
+            metadata["superseded_proposal_id"].as_str(),
+            Some(first.id.as_str())
+        );
+        assert_eq!(metadata["session_id"].as_str(), Some(session.id.as_str()));
+        assert_eq!(metadata["decision"].as_str(), Some("superseded"));
+        assert_eq!(metadata["tool_name"].as_str(), Some("create_department"));
+
+        // Proposta idêntica não cria duplicata nem outro evento de supersessão.
+        let same_user = append_user(&app, &session.id, "Crie Operações novamente").await;
+        propose(
+            app.database().pool(),
+            install,
+            &session.id,
+            &same_user.id,
+            "create_department",
+            r#"{"organization_kind":"personal","name":"Operações","code":"OPS","reason":"Rotina operacional"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            supersede_events(app.database().pool(), install).await.len(),
+            1
+        );
+
+        // Decisão repetida não duplica eventos; a proposta antiga continua inválida.
+        let first_decision = app
+            .owner_decide_department(&session.id, &second.id, true)
+            .await
+            .unwrap();
+        let again = app
+            .owner_decide_department(&session.id, &second.id, true)
+            .await
+            .unwrap();
+        assert_eq!(first_decision.id, again.id);
+        assert!(app
+            .owner_decide_department(&session.id, &first.id, true)
+            .await
+            .is_err());
+        assert_eq!(
+            supersede_events(app.database().pool(), install).await.len(),
+            1
+        );
+        let decisions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM organizational_audit_events \
+             WHERE installation_id = ? AND action = 'create_department' AND actor_id = ?",
+        )
+        .bind(install)
+        .bind("supersede-audit-owner")
+        .fetch_one(app.database().pool())
+        .await
+        .unwrap();
+        assert_eq!(decisions, 1);
+
+        app.database().pool().close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn organization_supersession_is_audited_and_other_families_are_not() {
+        let path = temp_path("org-supersede-audit");
+        let install = "org-supersede-audit-install";
+        let app = crate::TinaApp::initialize_at(&path, install, "org-supersede-audit-owner")
+            .await
+            .unwrap();
+        app.unlock_owner_for_test().unwrap();
+        let session = app
+            .owner_create_chat("Substituição de organização")
+            .await
+            .unwrap();
+
+        let first_user = append_user(&app, &session.id, "Organize minha rotina").await;
+        propose(
+            app.database().pool(),
+            install,
+            &session.id,
+            &first_user.id,
+            "create_organization",
+            r#"{"organization_kind":"personal","name":"Rotina","reason":"Separar compromissos"}"#,
+        )
+        .await
+        .unwrap();
+        let first = app
+            .owner_pending_department(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let next_user = append_user(&app, &session.id, "Organize minha família").await;
+        propose(
+            app.database().pool(),
+            install,
+            &session.id,
+            &next_user.id,
+            "create_organization",
+            r#"{"organization_kind":"personal","name":"Família","reason":"Separar a família"}"#,
+        )
+        .await
+        .unwrap();
+        let second = app
+            .owner_pending_department(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let events = supersede_events(app.database().pool(), install).await;
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.entity_id, second.id);
+        assert_eq!(event.company_id, None);
+        assert!(event.actor_type.is_none());
+        assert!(event.actor_id.is_none());
+        let metadata: Value = serde_json::from_str(&event.metadata_json).unwrap();
+        assert_eq!(metadata["proposal_id"].as_str(), Some(second.id.as_str()));
+        assert_eq!(
+            metadata["superseded_proposal_id"].as_str(),
+            Some(first.id.as_str())
+        );
+        assert_eq!(metadata["tool_name"].as_str(), Some("create_organization"));
+
+        // Família diferente: proposta de departamento não substitui a de
+        // organização e, portanto, não gera novo evento de auditoria.
+        app.owner_create_company_with_kind("Pessoal", "personal")
+            .await
+            .unwrap();
+        let dept_user = append_user(&app, &session.id, "Crie Finanças").await;
+        propose(
+            app.database().pool(),
+            install,
+            &session.id,
+            &dept_user.id,
+            "create_department",
+            r#"{"organization_kind":"personal","name":"Finanças","code":"FIN","reason":"Separar contas"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            supersede_events(app.database().pool(), install).await.len(),
+            1
+        );
+        let org_state: String = sqlx::query_scalar(
+            "SELECT lifecycle_status FROM chat_organization_proposals WHERE id = ?",
+        )
+        .bind(&second.id)
+        .fetch_one(app.database().pool())
+        .await
+        .unwrap();
+        assert_eq!(org_state, "pending");
+
         app.database().pool().close().await;
         let _ = std::fs::remove_file(path);
     }

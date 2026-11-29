@@ -8,14 +8,16 @@ pub(crate) fn generate() -> SigningKey {
 
 pub(crate) fn verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     VerifyingKey::from_bytes(public)
-        .map(|key| key.verify_strict(message, &Signature::from_bytes(signature)).is_ok())
+        .map(|key| {
+            key.verify_strict(message, &Signature::from_bytes(signature))
+                .is_ok()
+        })
         .unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn store_key(id: uuid::Uuid, key: &SigningKey) -> Result<(), keyring::Error> {
-    keyring::Entry::new("Tina.AgentSigning.v1", &id.to_string())?
-        .set_secret(key.as_bytes())
+    keyring::Entry::new("Tina.AgentSigning.v1", &id.to_string())?.set_secret(key.as_bytes())
 }
 
 #[cfg(target_os = "windows")]
@@ -41,8 +43,20 @@ mod tests {
         let key = generate();
         let other = generate();
         let signature = sign(&key, b"tina-action-v1");
-        assert!(verify(&key.verifying_key().to_bytes(), b"tina-action-v1", &signature));
-        assert!(!verify(&key.verifying_key().to_bytes(), b"modified", &signature));
-        assert!(!verify(&other.verifying_key().to_bytes(), b"tina-action-v1", &signature));
+        assert!(verify(
+            &key.verifying_key().to_bytes(),
+            b"tina-action-v1",
+            &signature
+        ));
+        assert!(!verify(
+            &key.verifying_key().to_bytes(),
+            b"modified",
+            &signature
+        ));
+        assert!(!verify(
+            &other.verifying_key().to_bytes(),
+            b"tina-action-v1",
+            &signature
+        ));
     }
 }

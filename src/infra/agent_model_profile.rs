@@ -31,7 +31,6 @@ pub struct ApprovedAgentModelProfile {
     pub owner_uuid: String,
     /// Instante da aprovação.
     pub approved_at: String,
-
 }
 
 /// Repositório de leitura para o ponto de execução do agente.

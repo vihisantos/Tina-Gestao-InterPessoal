@@ -8,11 +8,17 @@ use crate::Database;
 use std::path::Path;
 
 async fn setup(name: &str, owner: &str) -> (Database, String) {
-    let path = std::env::temp_dir().join(format!("tina-agent-profile-{name}-{}.db", uuid::Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!(
+        "tina-agent-profile-{name}-{}.db",
+        uuid::Uuid::new_v4()
+    ));
     let path_string = path.to_string_lossy().to_string();
     let db = Database::open(Path::new(&path)).await.unwrap();
     let installations = InstallationRepository::new(db.pool());
-    installations.create_with_id(name, name, owner).await.unwrap();
+    installations
+        .create_with_id(name, name, owner)
+        .await
+        .unwrap();
     (db, path_string)
 }
 
@@ -48,10 +54,24 @@ async fn approved_profile_is_visible_only_for_matching_installation_context() {
     let (db_a, path_a) = setup("install-a", "owner-a").await;
     let (db_b, path_b) = setup("install-b", "owner-b").await;
 
-    let (_, _, position_a, employee_a) =
-        seed_employee(&db_a, "install-a", "Empresa A", "Depto A", "Cargo A", "Agente A").await;
-    let (company_b, department_b, position_b, employee_b) =
-        seed_employee(&db_b, "install-b", "Empresa B", "Depto B", "Cargo B", "Agente B").await;
+    let (_, _, position_a, employee_a) = seed_employee(
+        &db_a,
+        "install-a",
+        "Empresa A",
+        "Depto A",
+        "Cargo A",
+        "Agente A",
+    )
+    .await;
+    let (company_b, department_b, position_b, employee_b) = seed_employee(
+        &db_b,
+        "install-b",
+        "Empresa B",
+        "Depto B",
+        "Cargo B",
+        "Agente B",
+    )
+    .await;
 
     sqlx::query(
         "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,           position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -101,8 +121,15 @@ async fn approved_profile_is_visible_only_for_matching_installation_context() {
 #[tokio::test]
 async fn profile_is_invalidated_when_position_or_organization_becomes_inactive() {
     let (db, path) = setup("install-status", "owner-status").await;
-    let (company, department, position, employee) =
-        seed_employee(&db, "install-status", "Empresa", "Departamento", "Cargo", "Agente").await;
+    let (company, department, position, employee) = seed_employee(
+        &db,
+        "install-status",
+        "Empresa",
+        "Departamento",
+        "Cargo",
+        "Agente",
+    )
+    .await;
 
     sqlx::query(
         "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,           position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -150,8 +177,15 @@ async fn profile_is_invalidated_when_position_or_organization_becomes_inactive()
 #[tokio::test]
 async fn owner_and_approval_constraints_are_enforced() {
     let (db, path) = setup("install-constraints", "owner-constraints").await;
-    let (company, department, position, employee) =
-        seed_employee(&db, "install-constraints", "Empresa", "Departamento", "Cargo", "Agente").await;
+    let (company, department, position, employee) = seed_employee(
+        &db,
+        "install-constraints",
+        "Empresa",
+        "Departamento",
+        "Cargo",
+        "Agente",
+    )
+    .await;
 
     let bad_owner = sqlx::query(
         "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,           position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -188,12 +222,18 @@ async fn owner_and_approval_constraints_are_enforced() {
     let _ = std::fs::remove_file(path);
 }
 
-
 #[tokio::test]
 async fn executable_lookup_denies_wrong_owner_or_installation() {
     let (db, path) = setup("install-lookup", "owner-lookup").await;
-    let (company, department, position, employee) =
-        seed_employee(&db, "install-lookup", "Empresa", "Departamento", "Cargo", "Agente").await;
+    let (company, department, position, employee) = seed_employee(
+        &db,
+        "install-lookup",
+        "Empresa",
+        "Departamento",
+        "Cargo",
+        "Agente",
+    )
+    .await;
 
     sqlx::query(
         "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,          position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -264,14 +304,27 @@ async fn missing_approved_profile_is_fail_closed() {
     let _ = std::fs::remove_file(path);
 }
 
-
 #[tokio::test]
 async fn approval_rejects_forged_hierarchy_even_when_ids_exist() {
     let (db, path) = setup("install-hierarchy", "owner-hierarchy").await;
-    let (_, _, position_a, employee_a) =
-        seed_employee(&db, "install-hierarchy", "Empresa A", "Departamento A", "Cargo A", "Agente A").await;
-    let (company_b, department_b, position_b, _) =
-        seed_employee(&db, "install-hierarchy", "Empresa B", "Departamento B", "Cargo B", "Agente B").await;
+    let (_, _, position_a, employee_a) = seed_employee(
+        &db,
+        "install-hierarchy",
+        "Empresa A",
+        "Departamento A",
+        "Cargo A",
+        "Agente A",
+    )
+    .await;
+    let (company_b, department_b, position_b, _) = seed_employee(
+        &db,
+        "install-hierarchy",
+        "Empresa B",
+        "Departamento B",
+        "Cargo B",
+        "Agente B",
+    )
+    .await;
 
     let result = sqlx::query(
         "INSERT INTO agent_model_profiles (employee_id, installation_id, company_id_at_approval, department_id_at_approval, position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -298,14 +351,27 @@ async fn approval_rejects_forged_hierarchy_even_when_ids_exist() {
     let _ = std::fs::remove_file(path);
 }
 
-
 #[tokio::test]
 async fn updating_approved_profile_cannot_cross_hierarchy() {
     let (db, path) = setup("install-update-hierarchy", "owner-update-hierarchy").await;
-    let (company_a, department_a, position_a, employee_a) =
-        seed_employee(&db, "install-update-hierarchy", "Empresa A", "Departamento A", "Cargo A", "Agente A").await;
-    let (company_b, department_b, position_b, _) =
-        seed_employee(&db, "install-update-hierarchy", "Empresa B", "Departamento B", "Cargo B", "Agente B").await;
+    let (company_a, department_a, position_a, employee_a) = seed_employee(
+        &db,
+        "install-update-hierarchy",
+        "Empresa A",
+        "Departamento A",
+        "Cargo A",
+        "Agente A",
+    )
+    .await;
+    let (company_b, department_b, position_b, _) = seed_employee(
+        &db,
+        "install-update-hierarchy",
+        "Empresa B",
+        "Departamento B",
+        "Cargo B",
+        "Agente B",
+    )
+    .await;
 
     sqlx::query(
         "INSERT INTO agent_model_profiles (employee_id, installation_id, company_id_at_approval, department_id_at_approval, position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -347,11 +413,9 @@ async fn updating_approved_profile_cannot_cross_hierarchy() {
     let _ = std::fs::remove_file(path);
 }
 
-
 #[tokio::test]
 async fn owner_approval_repository_persists_only_validated_context() {
-    let (db, path) =
-        setup("install-owner-approval", "owner-owner-approval").await;
+    let (db, path) = setup("install-owner-approval", "owner-owner-approval").await;
     let (company, department, position, employee) = seed_employee(
         &db,
         "install-owner-approval",
@@ -393,7 +457,10 @@ async fn owner_approval_repository_persists_only_validated_context() {
             "não deve substituir aprovação existente",
         )
         .await;
-    assert!(duplicate.is_err(), "uma aprovação existente não pode ser sobrescrita implicitamente");
+    assert!(
+        duplicate.is_err(),
+        "uma aprovação existente não pode ser sobrescrita implicitamente"
+    );
 
     let invalid = repository
         .approve_for_employee(

@@ -1,0 +1,189 @@
+//! Testes de escopo e invalidação dos perfis aprovados de modelo NVIDIA.
+
+use crate::infra::{
+    CompanyRepository, DepartmentRepository, EmployeeRepository, InstallationRepository,
+    PositionRepository,
+};
+use crate::Database;
+use std::path::Path;
+
+async fn setup(name: &str, owner: &str) -> (Database, String) {
+    let path = std::env::temp_dir().join(format!("tina-agent-profile-{name}-{}.db", uuid::Uuid::new_v4()));
+    let path_string = path.to_string_lossy().to_string();
+    let db = Database::open(Path::new(&path)).await.unwrap();
+    let installations = InstallationRepository::new(db.pool());
+    installations.create_with_id(name, name, owner).await.unwrap();
+    (db, path_string)
+}
+
+async fn seed_employee(
+    db: &Database,
+    installation_id: &str,
+    company_name: &str,
+    department_name: &str,
+    position_name: &str,
+    employee_name: &str,
+) -> (String, String, String, String) {
+    let company = CompanyRepository::new(db.pool())
+        .create(installation_id, company_name)
+        .await
+        .unwrap();
+    let department = DepartmentRepository::new(db.pool())
+        .create(&company.id, "D-1", department_name, None)
+        .await
+        .unwrap();
+    let position = PositionRepository::new(db.pool())
+        .create(&department.id, position_name, 1, 1, None)
+        .await
+        .unwrap();
+    let employee = EmployeeRepository::new(db.pool())
+        .create(&position.id, employee_name, None, None)
+        .await
+        .unwrap();
+    (company.id, department.id, position.id, employee.id)
+}
+
+#[tokio::test]
+async fn approved_profile_is_visible_only_for_matching_installation_context() {
+    let (db_a, path_a) = setup("install-a", "owner-a").await;
+    let (db_b, path_b) = setup("install-b", "owner-b").await;
+
+    let (_, _, position_a, employee_a) =
+        seed_employee(&db_a, "install-a", "Empresa A", "Depto A", "Cargo A", "Agente A").await;
+    let (company_b, department_b, position_b, employee_b) =
+        seed_employee(&db_b, "install-b", "Empresa B", "Depto B", "Cargo B", "Agente B").await;
+
+    sqlx::query(
+        "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,           position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&employee_a)
+    .bind("install-a")
+    .bind("unused-company")
+    .bind("unused-dept")
+    .bind(&position_a)
+    .bind("nvidia/test-model")
+    .bind("owner")
+    .bind("owner-a")
+    .bind("approved for test")
+    .execute(db_a.pool())
+    .await
+    .expect_err("foreign keys must reject unrelated company context");
+
+    sqlx::query(
+        "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,           position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&employee_b)
+    .bind("install-b")
+    .bind(&company_b)
+    .bind(&department_b)
+    .bind(&position_b)
+    .bind("nvidia/test-model")
+    .bind("owner")
+    .bind("owner-b")
+    .bind("approved for test")
+    .execute(db_b.pool())
+    .await
+    .unwrap();
+
+    let visible: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM approved_active_agent_models WHERE employee_id = ?",
+    )
+    .bind(&employee_b)
+    .fetch_one(db_b.pool())
+    .await
+    .unwrap();
+    assert_eq!(visible, 1);
+
+    let _ = std::fs::remove_file(path_a);
+    let _ = std::fs::remove_file(path_b);
+}
+
+#[tokio::test]
+async fn profile_is_invalidated_when_position_or_organization_becomes_inactive() {
+    let (db, path) = setup("install-status", "owner-status").await;
+    let (company, department, position, employee) =
+        seed_employee(&db, "install-status", "Empresa", "Departamento", "Cargo", "Agente").await;
+
+    sqlx::query(
+        "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,           position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&employee)
+    .bind("install-status")
+    .bind(&company)
+    .bind(&department)
+    .bind(&position)
+    .bind("nvidia/test-model")
+    .bind("owner")
+    .bind("owner-status")
+    .bind("approved for status test")
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM approved_active_agent_models WHERE employee_id = ?",
+    )
+    .bind(&employee)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(before, 1);
+
+    sqlx::query("UPDATE positions SET status = 'inactive' WHERE id = ?")
+        .bind(&position)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM approved_active_agent_models WHERE employee_id = ?",
+    )
+    .bind(&employee)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(after, 0);
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn owner_and_approval_constraints_are_enforced() {
+    let (db, path) = setup("install-constraints", "owner-constraints").await;
+    let (company, department, position, employee) =
+        seed_employee(&db, "install-constraints", "Empresa", "Departamento", "Cargo", "Agente").await;
+
+    let bad_owner = sqlx::query(
+        "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,           position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&employee)
+    .bind("install-constraints")
+    .bind(&company)
+    .bind(&department)
+    .bind(&position)
+    .bind("nvidia/test-model")
+    .bind("agent")
+    .bind("owner-constraints")
+    .bind("must fail")
+    .execute(db.pool())
+    .await;
+    assert!(bad_owner.is_err());
+
+    let bad_model = sqlx::query(
+        "INSERT INTO agent_model_profiles          (employee_id, installation_id, company_id_at_approval, department_id_at_approval,           position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification)          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&employee)
+    .bind("install-constraints")
+    .bind(&company)
+    .bind(&department)
+    .bind(&position)
+    .bind("  ")
+    .bind("owner")
+    .bind("owner-constraints")
+    .bind("must fail")
+    .execute(db.pool())
+    .await;
+    assert!(bad_model.is_err());
+
+    let _ = std::fs::remove_file(path);
+}

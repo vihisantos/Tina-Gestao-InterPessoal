@@ -1,3 +1,4 @@
+mod agent_model_profiles;
 //! Testes organizacionais de integração
 
 mod assignment;

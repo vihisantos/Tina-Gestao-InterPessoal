@@ -495,7 +495,7 @@ async fn propose_in(
     }
     let response = assistant(tx, installation, session,
         "Identifiquei uma possibilidade de organização. Posso criar este departamento? Revise a proposta e confirme ou recuse. Ainda não criei nada.").await?;
-    // O gatilho da migration 019 marca a proposta anterior como `superseded`.
+    // O gatilho da migration 029 marca a proposta anterior como `superseded`.
     sqlx::query("INSERT INTO chat_department_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,company_id,company_name,organization_kind,name,code,description,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
         .bind(&response.id).bind(company_id).bind(company_name).bind(&args.organization_kind)
@@ -530,7 +530,7 @@ async fn propose_organization(
     }
     let response = assistant(tx, installation, session,
         "Identifiquei uma oportunidade de organizar melhor sua rotina ou operação. Posso criar esta organização? Confira o motivo e os dados antes de autorizar.").await?;
-    // O gatilho da migration 019 marca a proposta anterior como `superseded`.
+    // O gatilho da migration 029 marca a proposta anterior como `superseded`.
     sqlx::query("INSERT INTO chat_organization_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,name,organization_kind,reason) VALUES (?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
         .bind(&response.id).bind(&args.name).bind(&args.organization_kind).bind(&args.reason)

@@ -34,8 +34,8 @@ por este trabalho.
 - Cartão de plano na UI com ações, justificativas/efeitos, dependências e
   limites; aprovação vinculada ao fingerprint. Mensagens internas de protocolo
   são rotuladas na UI, sem exibir JSON bruto.
-- Migration `021_tool_orchestration.sql`, aditiva e forward-only; nenhuma
-  migration publicada `001`–`020` foi editada.
+- Migration `031_tool_orchestration.sql`, aditiva e forward-only; nenhuma
+  migration publicada `001`–`012` e `023`–`030` foi editada.
 
 ## 2. Decisões Relevantes
 
@@ -72,7 +72,7 @@ Testes específicos do orquestrador cobrem: fingerprint imutável e plano ativo
 único; execução em ordem com referência simbólica; falha parcial com efeitos
 preservados e dependentes bloqueados; cancelamento explícito e por sinal;
 retomada sem repetir etapas; isolamento por instalação; e compatibilidade do
-histórico com o protocolo NIM. O teste de upgrade `v20 → v21` preserva conversas
+histórico com o protocolo NIM. O teste de upgrade `v30 → v31` preserva conversas
 antigas e valida `integrity_check = ok`.
 
 Estado das PRs verificado após a implementação: #74 `OPEN`, draft,

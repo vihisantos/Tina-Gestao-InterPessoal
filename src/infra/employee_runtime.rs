@@ -16,11 +16,10 @@ struct Scope {
     department_id: String,
     name: String,
     position: String,
-    model: String,
 }
 
 async fn scope(pool: &SqlitePool, installation: &str, employee: &str) -> Result<Scope> {
-    sqlx::query_as("SELECT c.id AS company_id,d.id AS department_id,e.name,p.name AS position,e.model_config AS model FROM employees e JOIN positions p ON p.id=e.position_id JOIN departments d ON d.id=p.department_id JOIN companies c ON c.id=d.company_id WHERE c.installation_id=? AND e.id=? AND e.status='active' AND p.status='active' AND d.status='active' AND c.status='active'")
+    sqlx::query_as("SELECT c.id AS company_id,d.id AS department_id,e.name,p.name AS position FROM employees e JOIN positions p ON p.id=e.position_id JOIN departments d ON d.id=p.department_id JOIN companies c ON c.id=d.company_id WHERE c.installation_id=? AND e.id=? AND e.status='active' AND p.status='active' AND d.status='active' AND c.status='active'")
         .bind(installation).bind(employee).fetch_optional(pool).await?
         .ok_or_else(|| TinaError::Unauthorized("funcionário ativo não encontrado nesta instalação".into()))
 }
@@ -123,6 +122,17 @@ impl crate::TinaApp {
             let installation = &self.config.installation_id;
             let initial = scope(pool, installation, employee).await?;
             let actor = context(installation, employee, &initial);
+            // O modelo executável vem somente do perfil aprovado no escopo
+            // autenticado (instalação + owner), nunca de `employees.model_config`.
+            let profile = self
+                .approved_agent_model_for_employee(employee)
+                .await?
+                .ok_or_else(|| {
+                    TinaError::Unauthorized(
+                        "perfil NVIDIA aprovado ausente para o funcionário nesta instalação".into(),
+                    )
+                })?;
+            let model = profile.nvidia_model_id;
             let can_read = match super::tool_access::check_employee_tool(
                 pool,
                 &actor,
@@ -146,7 +156,7 @@ impl crate::TinaApp {
                 json!({"role":"user","content":format!("Nome cadastrado: {}. Cargo: {}. Tarefa do proprietário: {}",initial.name,initial.position,task)}),
             ];
             let mut payload =
-                json!({"model":initial.model,"messages":messages,"max_tokens":1024,"stream":false});
+                json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false});
             if can_read {
                 payload["tools"] = json!([{"type":"function","function":{"name":LIST,"description":"Consulta até 50 cargos ativos do próprio departamento.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}]);
                 payload["tool_choice"] = json!("auto");
@@ -207,7 +217,7 @@ impl crate::TinaApp {
                 .await?;
                 check_session()?;
                 let (final_output, elapsed) = super::nvidia_evaluation::complete(&client, &key,
-                    json!({"model":initial.model,"messages":messages,"max_tokens":1024,"stream":false})).await?;
+                    json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false})).await?;
                 output = final_output;
                 inference_ms = inference_ms.saturating_add(elapsed);
                 used = Some(LIST.to_owned());
@@ -246,11 +256,11 @@ impl crate::TinaApp {
             sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'employee',?,'experimental_run','success','owner',?,?)")
                 .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
                 .bind(employee).bind(&self.config.owner_uuid)
-                .bind(json!({"model":initial.model,"tool":used,"inference_ms":inference_ms}).to_string())
+                .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms}).to_string())
                 .execute(pool).await?;
             Ok(EmployeeRun {
                 answer,
-                model: initial.model,
+                model: model.clone(),
                 tool: used,
                 inference_ms,
             })

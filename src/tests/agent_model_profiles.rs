@@ -445,7 +445,10 @@ async fn owner_approval_repository_persists_only_validated_context() {
     assert_eq!(approved.nvidia_model_id, "nvidia/test-model");
     assert_eq!(approved.owner_uuid, "owner-owner-approval");
 
-    let duplicate = repository
+    // A aprovação explícita cria uma nova revisão (modelo do #96): a
+    // substituição não é implícita — só acontece por nova aprovação do
+    // proprietário, e a leitura fail-closed expõe apenas a revisão corrente.
+    let reapproved = repository
         .approve_for_employee(
             &approved.employee_id,
             "install-owner-approval",
@@ -454,13 +457,12 @@ async fn owner_approval_repository_persists_only_validated_context() {
             &department,
             &position,
             "nvidia/other-model",
-            "não deve substituir aprovação existente",
+            "nova aprovação explícita do proprietário",
         )
-        .await;
-    assert!(
-        duplicate.is_err(),
-        "uma aprovação existente não pode ser sobrescrita implicitamente"
-    );
+        .await
+        .expect("nova aprovação explícita deve criar revisão");
+    assert_eq!(reapproved.revision, 2);
+    assert_eq!(reapproved.nvidia_model_id, "nvidia/other-model");
 
     let invalid = repository
         .approve_for_employee(
@@ -475,6 +477,94 @@ async fn owner_approval_repository_persists_only_validated_context() {
         )
         .await;
     assert!(invalid.is_err());
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn transfer_invalidates_profile_until_explicit_reapproval() {
+    let (db, path) = setup("install-transfer", "owner-transfer").await;
+    let (company_a, department_a, position_a, employee) = seed_employee(
+        &db,
+        "install-transfer",
+        "Empresa Origem",
+        "Departamento Origem",
+        "Cargo Origem",
+        "Agente Transferido",
+    )
+    .await;
+
+    let repository = crate::infra::AgentModelProfileRepository::new(db.pool());
+    repository
+        .approve_for_employee(
+            &employee,
+            "install-transfer",
+            "owner-transfer",
+            &company_a,
+            &department_a,
+            &position_a,
+            "nvidia/model-origem",
+            "aprovação no cargo de origem",
+        )
+        .await
+        .unwrap();
+
+    let before = repository
+        .find_executable_for_employee("install-transfer", "owner-transfer", &employee)
+        .await
+        .unwrap();
+    assert!(before.is_some());
+
+    // Transferência de cargo: o perfil antigo deixa de ser executável.
+    let company_b = CompanyRepository::new(db.pool())
+        .create("install-transfer", "Empresa Destino")
+        .await
+        .unwrap();
+    let department_b = DepartmentRepository::new(db.pool())
+        .create(&company_b.id, "D-2", "Departamento Destino", None)
+        .await
+        .unwrap();
+    let position_b = PositionRepository::new(db.pool())
+        .create(&department_b.id, "Cargo Destino", 1, 1, None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE employees SET position_id = ? WHERE id = ?")
+        .bind(&position_b.id)
+        .bind(&employee)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let after_transfer = repository
+        .find_executable_for_employee("install-transfer", "owner-transfer", &employee)
+        .await
+        .unwrap();
+    assert!(
+        after_transfer.is_none(),
+        "perfil antigo não pode executar após transferência"
+    );
+
+    // Caminho de re-aprovação explícito restaura a execução no novo cargo.
+    repository
+        .approve_for_employee(
+            &employee,
+            "install-transfer",
+            "owner-transfer",
+            &company_b.id,
+            &department_b.id,
+            &position_b.id,
+            "nvidia/model-destino",
+            "re-aprovação após transferência",
+        )
+        .await
+        .unwrap();
+    let reapproved = repository
+        .find_executable_for_employee("install-transfer", "owner-transfer", &employee)
+        .await
+        .unwrap()
+        .expect("re-aprovação deve restaurar a execução");
+    assert_eq!(reapproved.position_id_at_approval, position_b.id);
+    assert_eq!(reapproved.nvidia_model_id, "nvidia/model-destino");
 
     let _ = std::fs::remove_file(path);
 }

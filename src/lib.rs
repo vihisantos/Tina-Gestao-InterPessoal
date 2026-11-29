@@ -275,7 +275,7 @@ impl TinaApp {
         nvidia_model_id: &str,
         justification: &str,
     ) -> Result<infra::ApprovedAgentModelProfile> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner(Operation::ManagePermissions)?;
         infra::AgentModelProfileRepository::new(self.database.pool())
             .approve_for_employee(
                 employee_id,

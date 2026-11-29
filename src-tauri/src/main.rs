@@ -119,6 +119,41 @@ fn chat_limits(app: State<'_, TinaApp>) -> Result<tina::infra::chat::ChatLimits,
     Ok(app.chat_limits())
 }
 
+/// Aprova o modelo executável de um funcionário. Instalação, sessão e
+/// proprietário são resolvidos no backend; o IPC envia apenas seletores.
+#[tauri::command]
+async fn chat_approve_agent_model(
+    app: State<'_, TinaApp>,
+    employee_id: String,
+    company_id: String,
+    department_id: String,
+    position_id: String,
+    nvidia_model_id: String,
+    justification: String,
+) -> Result<tina::infra::ApprovedAgentModelProfile, String> {
+    app.owner_approve_agent_model(
+        &employee_id,
+        &company_id,
+        &department_id,
+        &position_id,
+        &nvidia_model_id,
+        &justification,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Modelo executável já aprovado, fail-closed, para o funcionário informado.
+#[tauri::command]
+async fn chat_employee_approved_model(
+    app: State<'_, TinaApp>,
+    employee_id: String,
+) -> Result<Option<tina::infra::ApprovedAgentModelProfile>, String> {
+    app.approved_agent_model_for_employee(&employee_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 struct ActiveRun {
     id: String,
     cancel: tokio::sync::watch::Sender<bool>,
@@ -269,6 +304,8 @@ fn main() {
             chat_generate,
             chat_cancel,
             chat_limits,
+            chat_approve_agent_model,
+            chat_employee_approved_model,
             chat_set_key,
             chat_has_key,
             chat_delete_key,

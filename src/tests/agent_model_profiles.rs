@@ -263,3 +263,37 @@ async fn missing_approved_profile_is_fail_closed() {
 
     let _ = std::fs::remove_file(path);
 }
+
+
+#[tokio::test]
+async fn approval_rejects_forged_hierarchy_even_when_ids_exist() {
+    let (db, path) = setup("install-hierarchy", "owner-hierarchy").await;
+    let (_, _, position_a, employee_a) =
+        seed_employee(&db, "install-hierarchy", "Empresa A", "Departamento A", "Cargo A", "Agente A").await;
+    let (company_b, department_b, position_b, _) =
+        seed_employee(&db, "install-hierarchy", "Empresa B", "Departamento B", "Cargo B", "Agente B").await;
+
+    let result = sqlx::query(
+        "INSERT INTO agent_model_profiles (employee_id, installation_id, company_id_at_approval, department_id_at_approval, position_id_at_approval, nvidia_model_id, approved_by, owner_uuid, justification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&employee_a)
+    .bind("install-hierarchy")
+    .bind(&company_b)
+    .bind(&department_b)
+    .bind(&position_b)
+    .bind("nvidia/test-model")
+    .bind("owner")
+    .bind("owner-hierarchy")
+    .bind("must reject forged chain")
+    .execute(db.pool())
+    .await;
+
+    assert!(result.is_err());
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_model_profiles")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let _ = position_a;
+    let _ = std::fs::remove_file(path);
+}

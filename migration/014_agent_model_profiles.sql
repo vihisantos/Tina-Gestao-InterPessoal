@@ -29,6 +29,9 @@ CREATE INDEX idx_agent_model_profiles_installation
 CREATE INDEX idx_agent_model_profiles_context
     ON agent_model_profiles(company_id_at_approval, department_id_at_approval, position_id_at_approval);
 
+CREATE UNIQUE INDEX IF NOT EXISTS ux_installations_id_owner_uuid
+    ON installations(id, owner_uuid);
+
 -- Sem perfil aprovado e compatível com o cargo atual, o agente não deve executar tarefas.
 -- Uma transferência de cargo/departamento/empresa invalida o perfil até nova aprovação.
 CREATE VIEW approved_active_agent_models AS
@@ -54,6 +57,7 @@ JOIN departments d
  AND d.company_id = a.company_id_at_approval
 JOIN companies c
   ON c.id = a.company_id_at_approval
+ AND c.installation_id = a.installation_id
 JOIN installations i
   ON i.id = a.installation_id
  AND i.owner_uuid = a.owner_uuid

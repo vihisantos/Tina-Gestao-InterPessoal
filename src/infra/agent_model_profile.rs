@@ -31,6 +31,86 @@ pub struct ApprovedAgentModelProfile {
     pub owner_uuid: String,
     /// Instante da aprovação.
     pub approved_at: String,
+
+    /// Persiste uma aprovação realizada pelo proprietário.
+    ///
+    /// A instalação e o proprietário são recebidos do contexto autenticado pelo
+    /// chamador; os gatilhos SQLite ainda revalidam toda a cadeia organizacional.
+    pub async fn approve_for_employee(
+        &self,
+        employee_id: &str,
+        installation_id: &str,
+        owner_uuid: &str,
+        company_id_at_approval: &str,
+        department_id_at_approval: &str,
+        position_id_at_approval: &str,
+        nvidia_model_id: &str,
+        justification: &str,
+    ) -> Result<ApprovedAgentModelProfile> {
+        if employee_id.trim().is_empty()
+            || installation_id.trim().is_empty()
+            || owner_uuid.trim().is_empty()
+            || company_id_at_approval.trim().is_empty()
+            || department_id_at_approval.trim().is_empty()
+            || position_id_at_approval.trim().is_empty()
+            || nvidia_model_id.trim().is_empty()
+            || justification.trim().is_empty()
+            || nvidia_model_id != nvidia_model_id.trim()
+        {
+            return Err(crate::error::TinaError::Validation(
+                "perfil NVIDIA inválido".into(),
+            ));
+        }
+
+        let id = sqlx::query(
+            r#"
+            INSERT INTO agent_model_profiles (
+                employee_id,
+                installation_id,
+                company_id_at_approval,
+                department_id_at_approval,
+                position_id_at_approval,
+                nvidia_model_id,
+                approved_by,
+                owner_uuid,
+                justification
+            ) VALUES (?, ?, ?, ?, ?, ?, 'owner', ?, ?)
+            "#,
+        )
+        .bind(employee_id)
+        .bind(installation_id)
+        .bind(company_id_at_approval)
+        .bind(department_id_at_approval)
+        .bind(position_id_at_approval)
+        .bind(nvidia_model_id)
+        .bind(owner_uuid)
+        .bind(justification.trim())
+        .execute(self.pool)
+        .await?;
+
+        if id.rows_affected() != 1 {
+            return Err(crate::error::TinaError::Other(
+                "aprovação NVIDIA não persistida".into(),
+            ));
+        }
+
+        sqlx::query_as::<_, ApprovedAgentModelProfile>(
+            r#"
+            SELECT employee_id, nvidia_model_id, revision, installation_id,
+                   company_id_at_approval, department_id_at_approval,
+                   position_id_at_approval, owner_uuid, approved_at
+            FROM agent_model_profiles
+            WHERE employee_id = ? AND installation_id = ? AND owner_uuid = ?
+            "#,
+        )
+        .bind(employee_id)
+        .bind(installation_id)
+        .bind(owner_uuid)
+        .fetch_one(self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
 }
 
 /// Repositório de leitura para o ponto de execução do agente.

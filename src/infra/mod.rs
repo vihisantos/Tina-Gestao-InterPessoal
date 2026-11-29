@@ -1,5 +1,6 @@
 //! Infrastructure - database, telemetry, etc.
 
+mod agent_model_profile;
 mod assignment;
 pub mod audit;
 pub mod chat;
@@ -27,6 +28,7 @@ pub(crate) use audit::begin_owner_write;
 pub(crate) use audit::commit_owner_write;
 pub(crate) use audit::record_denied_owner_audit_write;
 
+pub use agent_model_profile::*;
 pub use assignment::*;
 pub use company::*;
 pub use db::*;

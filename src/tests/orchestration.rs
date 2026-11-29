@@ -670,7 +670,8 @@ async fn planning_does_not_supersede_unrelated_pending_proposals() {
             "organization_kind": "business",
             "name": "Proposta independente",
             "reason": "Aguardar decisão explícita"
-        }),
+        })
+        .to_string(),
     )
     .await
     .unwrap();

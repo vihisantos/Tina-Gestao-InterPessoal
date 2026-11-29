@@ -31,6 +31,18 @@ pub struct ApprovedAgentModelProfile {
     pub owner_uuid: String,
     /// Instante da aprovação.
     pub approved_at: String,
+}
+
+/// Repositório de leitura para o ponto de execução do agente.
+pub struct AgentModelProfileRepository<'a> {
+    pool: &'a SqlitePool,
+}
+
+impl<'a> AgentModelProfileRepository<'a> {
+    /// Cria um repositório vinculado ao banco local já migrado.
+    pub(crate) fn new(pool: &'a SqlitePool) -> Self {
+        Self { pool }
+    }
 
     /// Persiste uma aprovação realizada pelo proprietário.
     ///
@@ -109,19 +121,6 @@ pub struct ApprovedAgentModelProfile {
         .fetch_one(self.pool)
         .await
         .map_err(Into::into)
-    }
-
-}
-
-/// Repositório de leitura para o ponto de execução do agente.
-pub struct AgentModelProfileRepository<'a> {
-    pool: &'a SqlitePool,
-}
-
-impl<'a> AgentModelProfileRepository<'a> {
-    /// Cria um repositório vinculado ao banco local já migrado.
-    pub(crate) fn new(pool: &'a SqlitePool) -> Self {
-        Self { pool }
     }
 
     /// Obtém o perfil executável para o funcionário no escopo autenticado.

@@ -23,6 +23,51 @@ CREATE TABLE agent_model_profiles (
     UNIQUE(employee_id, revision)
 );
 
+
+
+-- A aprovação não pode capturar uma hierarquia forjada ou cruzar instalações.
+-- As FKs individuais garantem existência, mas não garantem que os IDs formem
+-- uma cadeia coerente; estes gatilhos tornam essa invariável explícita.
+CREATE TRIGGER agent_model_profiles_validate_context_insert
+BEFORE INSERT ON agent_model_profiles
+BEGIN
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1
+        FROM employees e
+        JOIN positions p ON p.id = e.position_id
+        JOIN departments d ON d.id = p.department_id
+        JOIN companies c ON c.id = d.company_id
+        JOIN installations i ON i.id = c.installation_id
+        WHERE e.id = NEW.employee_id
+          AND e.position_id = NEW.position_id_at_approval
+          AND p.department_id = NEW.department_id_at_approval
+          AND d.company_id = NEW.company_id_at_approval
+          AND c.installation_id = NEW.installation_id
+          AND i.owner_uuid = NEW.owner_uuid
+    ) THEN RAISE(ABORT, 'perfil NVIDIA fora do contexto organizacional') END;
+END;
+
+CREATE TRIGGER agent_model_profiles_validate_context_update
+BEFORE UPDATE OF employee_id, installation_id, company_id_at_approval,
+    department_id_at_approval, position_id_at_approval, owner_uuid
+ON agent_model_profiles
+BEGIN
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1
+        FROM employees e
+        JOIN positions p ON p.id = e.position_id
+        JOIN departments d ON d.id = p.department_id
+        JOIN companies c ON c.id = d.company_id
+        JOIN installations i ON i.id = c.installation_id
+        WHERE e.id = NEW.employee_id
+          AND e.position_id = NEW.position_id_at_approval
+          AND p.department_id = NEW.department_id_at_approval
+          AND d.company_id = NEW.company_id_at_approval
+          AND c.installation_id = NEW.installation_id
+          AND i.owner_uuid = NEW.owner_uuid
+    ) THEN RAISE(ABORT, 'perfil NVIDIA fora do contexto organizacional') END;
+END;
+
 CREATE INDEX idx_agent_model_profiles_installation
     ON agent_model_profiles(installation_id);
 

@@ -1230,7 +1230,6 @@ async fn test_employee_status_is_active_consistency() {
     cleanup_test_db(&path);
 }
 
-
 #[tokio::test]
 async fn test_employee_permanent_identity() {
     let (db, path) = setup_test_db("permanent_identity").await;

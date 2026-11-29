@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 const LEGACY_MODEL: &str = "nvidia/modelo-legado-sem-aprovacao";
 const APPROVED_MODEL: &str = "nvidia/modelo-aprovado";
+const REAPPROVED_MODEL: &str = "nvidia/modelo-aprovado-apos-transferencia";
 
 struct Fixture {
     app: TinaApp,
@@ -78,15 +79,19 @@ impl Fixture {
     }
 
     async fn approve(&self) {
-        AgentModelProfileRepository::new(self.app.database().pool())
-            .approve_for_employee(
+        // Caminho de produção: o comando do proprietário resolve sessão,
+        // instalação e owner no backend antes de gravar o perfil.
+        self.approve_model(APPROVED_MODEL, &self.position).await;
+    }
+
+    async fn approve_model(&self, model: &str, position: &str) {
+        self.app
+            .owner_approve_agent_model(
                 &self.employee,
-                &self.installation,
-                &self.owner,
                 &self.company,
                 &self.department,
-                &self.position,
-                APPROVED_MODEL,
+                position,
+                model,
                 "aprovação explícita em teste isolado",
             )
             .await
@@ -232,5 +237,85 @@ async fn executor_denies_when_profile_context_diverges_from_authenticated_contex
         .unwrap()
         .unwrap();
     assert_eq!(resolved.nvidia_model_id, APPROVED_MODEL);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn owner_approval_requires_unlocked_owner_session() {
+    let fixture = Fixture::new("aprovacao-sessao").await;
+    fixture.app.lock_owner().unwrap();
+
+    let denied = fixture
+        .app
+        .owner_approve_agent_model(
+            &fixture.employee,
+            &fixture.company,
+            &fixture.department,
+            &fixture.position,
+            APPROVED_MODEL,
+            "aprovação com sessão bloqueada",
+        )
+        .await;
+    assert!(
+        denied.is_err(),
+        "sessão bloqueada não pode aprovar modelo executável"
+    );
+
+    fixture.app.unlock_owner_for_test().unwrap();
+    fixture.approve().await;
+    let resolved = fixture
+        .app
+        .approved_agent_model_for_employee(&fixture.employee)
+        .await
+        .unwrap()
+        .expect("aprovação após desbloqueio deve ser executável");
+    assert_eq!(resolved.nvidia_model_id, APPROVED_MODEL);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn reapproval_after_transfer_creates_a_new_revision_and_replaces_the_model() {
+    let fixture = Fixture::new("reaprovacao").await;
+    fixture.approve().await;
+
+    let new_position = PositionRepository::new(fixture.app.database().pool())
+        .create(&fixture.department, "Cargo após transferência", 2, 2, None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE employees SET position_id = ? WHERE id = ?")
+        .bind(&new_position.id)
+        .bind(&fixture.employee)
+        .execute(fixture.app.database().pool())
+        .await
+        .unwrap();
+
+    // O perfil antigo deixa de ser executável, mas uma nova aprovação no
+    // contexto atual deve ser possível (e virar a revisão corrente).
+    assert!(fixture
+        .app
+        .approved_agent_model_for_employee(&fixture.employee)
+        .await
+        .unwrap()
+        .is_none());
+    fixture
+        .approve_model(REAPPROVED_MODEL, &new_position.id)
+        .await;
+
+    let resolved = fixture
+        .app
+        .approved_agent_model_for_employee(&fixture.employee)
+        .await
+        .unwrap()
+        .expect("nova aprovação deve ser executável");
+    assert_eq!(resolved.nvidia_model_id, REAPPROVED_MODEL);
+    assert_eq!(resolved.revision, 2);
+
+    let revisions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_model_profiles WHERE employee_id = ?")
+            .bind(&fixture.employee)
+            .fetch_one(fixture.app.database().pool())
+            .await
+            .unwrap();
+    assert_eq!(revisions, 2);
     fixture.cleanup().await;
 }

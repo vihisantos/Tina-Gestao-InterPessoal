@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 use crate::error::Result;
 
 /// Perfil de modelo fixado para um funcionário.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
 pub struct ApprovedAgentModelProfile {
     /// Funcionário ao qual o perfil pertence.
     pub employee_id: String,
@@ -74,6 +74,23 @@ impl<'a> AgentModelProfileRepository<'a> {
             ));
         }
 
+        // Uma nova aprovação cria uma revisão: transferências de cargo,
+        // departamento ou empresa invalidam a revisão anterior, mas não podem
+        // impedir uma aprovação posterior (a PK antiga por employee_id impedia
+        // exatamente isso).
+        let revision: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(MAX(revision), 0) + 1
+            FROM agent_model_profiles
+            WHERE employee_id = ? AND installation_id = ? AND owner_uuid = ?
+            "#,
+        )
+        .bind(employee_id)
+        .bind(installation_id)
+        .bind(owner_uuid)
+        .fetch_one(self.pool)
+        .await?;
+
         let id = sqlx::query(
             r#"
             INSERT INTO agent_model_profiles (
@@ -85,8 +102,9 @@ impl<'a> AgentModelProfileRepository<'a> {
                 nvidia_model_id,
                 approved_by,
                 owner_uuid,
-                justification
-            ) VALUES (?, ?, ?, ?, ?, ?, 'owner', ?, ?)
+                justification,
+                revision
+            ) VALUES (?, ?, ?, ?, ?, ?, 'owner', ?, ?, ?)
             "#,
         )
         .bind(employee_id)
@@ -97,6 +115,7 @@ impl<'a> AgentModelProfileRepository<'a> {
         .bind(nvidia_model_id)
         .bind(owner_uuid)
         .bind(justification.trim())
+        .bind(revision)
         .execute(self.pool)
         .await?;
 
@@ -113,6 +132,8 @@ impl<'a> AgentModelProfileRepository<'a> {
                    position_id_at_approval, owner_uuid, approved_at
             FROM agent_model_profiles
             WHERE employee_id = ? AND installation_id = ? AND owner_uuid = ?
+            ORDER BY revision DESC
+            LIMIT 1
             "#,
         )
         .bind(employee_id)

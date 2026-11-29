@@ -103,6 +103,28 @@ fn chat_set_key(app: State<'_, TinaApp>, key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn chat_approve_agent_model(
+    app: State<'_, TinaApp>,
+    employee_id: String,
+    company_id: String,
+    department_id: String,
+    position_id: String,
+    nvidia_model_id: String,
+    justification: String,
+) -> Result<tina::infra::ApprovedAgentModelProfile, String> {
+    app.owner_approve_agent_model(
+        &employee_id,
+        &company_id,
+        &department_id,
+        &position_id,
+        &nvidia_model_id,
+        &justification,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn run_employee(
     app: State<'_, TinaApp>,
     employee_id: String,
@@ -523,6 +545,7 @@ fn main() {
             chat_limits,
             chat_open_link,
             chat_set_key,
+            chat_approve_agent_model,
             chat_has_key,
             nvidia_models,
             run_employee,

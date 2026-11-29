@@ -9,7 +9,7 @@
 -- As cláusulas IF NOT EXISTS evitam duplicação caso as duas linhas sejam integradas.
 
 CREATE TABLE IF NOT EXISTS agent_model_profiles (
-    employee_id TEXT PRIMARY KEY NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+    employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
     installation_id TEXT NOT NULL REFERENCES installations(id) ON DELETE CASCADE,
     company_id_at_approval TEXT NOT NULL REFERENCES companies(id) ON DELETE RESTRICT,
     department_id_at_approval TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
@@ -109,7 +109,16 @@ JOIN companies c
 JOIN installations i
   ON i.id = a.installation_id
  AND i.owner_uuid = a.owner_uuid
-WHERE e.is_active = 1
+-- `employees.status` é a fonte de verdade desde a migration 004; `is_active`
+-- é apenas um espelho sem trigger de sincronização.
+WHERE e.status = 'active'
+  AND a.revision = (
+      SELECT MAX(b.revision)
+      FROM agent_model_profiles b
+      WHERE b.employee_id = a.employee_id
+        AND b.installation_id = a.installation_id
+        AND b.owner_uuid = a.owner_uuid
+  )
   AND p.status = 'active'
   AND d.status = 'active'
   AND c.status = 'active';

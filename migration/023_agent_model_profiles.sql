@@ -1,10 +1,17 @@
--- Perfis aprovados são separados do valor provisório legado.
+-- Perfis NVIDIA aprovados são separados do valor provisório legado.
 -- A aprovação é vinculada ao proprietário e ao contexto organizacional
--- observado no momento da aprovação. O dispatcher deve negar por padrão se
--- não houver um registro compatível com a posição atual do funcionário.
+-- observado no momento da aprovação. O executor deve negar por padrão se
+-- não houver um registro compatível com o cargo atual.
+--
+-- Sequência canônica definida por Vitor na Issue #87: 013-021 pertencem à
+-- pilha #73/#74, 022 ao #51, 023 a esta migration do #53, 024-031 ao #62-#69
+-- e 032 ao perfil do executor do #96. Este arquivo substitui a antiga 014,
+-- que colidia com 014_chat_department_proposals.sql da pilha do chat.
+-- O schema é idêntico ao da 032 do #96 (revisão + view filtrada), de modo que
+-- a 032, com IF NOT EXISTS, não sobrescreve nem contradiz esta definição.
 
-CREATE TABLE agent_model_profiles (
-    employee_id TEXT PRIMARY KEY NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS agent_model_profiles (
+    employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
     installation_id TEXT NOT NULL REFERENCES installations(id) ON DELETE CASCADE,
     company_id_at_approval TEXT NOT NULL REFERENCES companies(id) ON DELETE RESTRICT,
     department_id_at_approval TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
@@ -20,15 +27,18 @@ CREATE TABLE agent_model_profiles (
     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
     FOREIGN KEY (installation_id, owner_uuid)
         REFERENCES installations(id, owner_uuid),
-    UNIQUE(employee_id, revision)
+    -- A revisão é monotônica por contexto organizacional
+    -- (employee_id, installation_id, owner_uuid): uma transferência do
+    -- funcionário para outra instalação começa novamente em 1 sem colidir
+    -- com o histórico da instalação anterior, e nenhum contexto pode
+    -- sobrescrever a revisão de outro.
+    UNIQUE(employee_id, installation_id, owner_uuid, revision)
 );
-
-
 
 -- A aprovação não pode capturar uma hierarquia forjada ou cruzar instalações.
 -- As FKs individuais garantem existência, mas não garantem que os IDs formem
 -- uma cadeia coerente; estes gatilhos tornam essa invariável explícita.
-CREATE TRIGGER agent_model_profiles_validate_context_insert
+CREATE TRIGGER IF NOT EXISTS agent_model_profiles_validate_context_insert
 BEFORE INSERT ON agent_model_profiles
 BEGIN
     SELECT CASE WHEN NOT EXISTS (
@@ -47,7 +57,7 @@ BEGIN
     ) THEN RAISE(ABORT, 'perfil NVIDIA fora do contexto organizacional') END;
 END;
 
-CREATE TRIGGER agent_model_profiles_validate_context_update
+CREATE TRIGGER IF NOT EXISTS agent_model_profiles_validate_context_update
 BEFORE UPDATE OF employee_id, installation_id, company_id_at_approval,
     department_id_at_approval, position_id_at_approval, owner_uuid
 ON agent_model_profiles
@@ -68,10 +78,10 @@ BEGIN
     ) THEN RAISE(ABORT, 'perfil NVIDIA fora do contexto organizacional') END;
 END;
 
-CREATE INDEX idx_agent_model_profiles_installation
+CREATE INDEX IF NOT EXISTS idx_agent_model_profiles_installation
     ON agent_model_profiles(installation_id);
 
-CREATE INDEX idx_agent_model_profiles_context
+CREATE INDEX IF NOT EXISTS idx_agent_model_profiles_context
     ON agent_model_profiles(company_id_at_approval, department_id_at_approval, position_id_at_approval);
 
 CREATE UNIQUE INDEX IF NOT EXISTS ux_installations_id_owner_uuid
@@ -79,7 +89,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_installations_id_owner_uuid
 
 -- Sem perfil aprovado e compatível com o cargo atual, o agente não deve executar tarefas.
 -- Uma transferência de cargo/departamento/empresa invalida o perfil até nova aprovação.
-CREATE VIEW approved_active_agent_models AS
+CREATE VIEW IF NOT EXISTS approved_active_agent_models AS
 SELECT
     a.employee_id,
     a.nvidia_model_id,
@@ -106,7 +116,16 @@ JOIN companies c
 JOIN installations i
   ON i.id = a.installation_id
  AND i.owner_uuid = a.owner_uuid
-WHERE e.is_active = 1
+-- `employees.status` é a fonte de verdade desde a migration 004; `is_active`
+-- é apenas um espelho sem trigger de sincronização.
+WHERE e.status = 'active'
+  AND a.revision = (
+      SELECT MAX(b.revision)
+      FROM agent_model_profiles b
+      WHERE b.employee_id = a.employee_id
+        AND b.installation_id = a.installation_id
+        AND b.owner_uuid = a.owner_uuid
+  )
   AND p.status = 'active'
   AND d.status = 'active'
   AND c.status = 'active';

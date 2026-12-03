@@ -27,7 +27,12 @@ CREATE TABLE IF NOT EXISTS agent_model_profiles (
     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
     FOREIGN KEY (installation_id, owner_uuid)
         REFERENCES installations(id, owner_uuid),
-    UNIQUE(employee_id, revision)
+    -- A revisão é monotônica por contexto organizacional
+    -- (employee_id, installation_id, owner_uuid): uma transferência do
+    -- funcionário para outra instalação começa novamente em 1 sem colidir
+    -- com o histórico da instalação anterior, e nenhum contexto pode
+    -- sobrescrever a revisão de outro.
+    UNIQUE(employee_id, installation_id, owner_uuid, revision)
 );
 
 -- A aprovação não pode capturar uma hierarquia forjada ou cruzar instalações.

@@ -568,3 +568,95 @@ async fn transfer_invalidates_profile_until_explicit_reapproval() {
 
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn cross_installation_transfer_starts_revision_context_independently() {
+    let (db, path) = setup("install-cross", "owner-cross").await;
+    let (company_a, department_a, position_a, employee) = seed_employee(
+        &db,
+        "install-cross",
+        "Empresa Origem",
+        "Departamento Origem",
+        "Cargo Origem",
+        "Agente Migrante",
+    )
+    .await;
+
+    let repository = crate::infra::AgentModelProfileRepository::new(db.pool());
+    repository
+        .approve_for_employee(
+            &employee,
+            "install-cross",
+            "owner-cross",
+            &company_a,
+            &department_a,
+            &position_a,
+            "nvidia/model-origem",
+            "aprovação na instalação de origem",
+        )
+        .await
+        .unwrap();
+
+    // Transferência para OUTRA instalação (nova empresa/departamento/cargo):
+    // a nova aprovação começa na revisão 1 deste contexto e não pode colidir
+    // com o histórico da instalação anterior (findings ALTA do Auditor nos
+    // PRs #96/#98/#99: UNIQUE precisava incluir installation_id/owner_uuid).
+    InstallationRepository::new(db.pool())
+        .create_with_id("install-cross-2", "install-cross-2", "owner-cross")
+        .await
+        .unwrap();
+    let company_b = CompanyRepository::new(db.pool())
+        .create("install-cross-2", "Empresa Destino")
+        .await
+        .unwrap();
+    let department_b = DepartmentRepository::new(db.pool())
+        .create(&company_b.id, "D-9", "Departamento Destino", None)
+        .await
+        .unwrap();
+    let position_b = PositionRepository::new(db.pool())
+        .create(&department_b.id, "Cargo Destino", 1, 1, None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE employees SET position_id = ? WHERE id = ?")
+        .bind(&position_b.id)
+        .bind(&employee)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let migrated = repository
+        .approve_for_employee(
+            &employee,
+            "install-cross-2",
+            "owner-cross",
+            &company_b.id,
+            &department_b.id,
+            &position_b.id,
+            "nvidia/model-destino",
+            "aprovação na instalação de destino",
+        )
+        .await
+        .expect("aprovação em outra instalação não pode colidir com o histórico anterior");
+    assert_eq!(migrated.revision, 1);
+    assert_eq!(migrated.installation_id, "install-cross-2");
+
+    // A leitura fail-closed do novo contexto retorna o perfil novo...
+    let executable = repository
+        .find_executable_for_employee("install-cross-2", "owner-cross", &employee)
+        .await
+        .unwrap()
+        .expect("perfil da nova instalação deve ser executável");
+    assert_eq!(executable.nvidia_model_id, "nvidia/model-destino");
+
+    // ...e o contexto antigo fica negado (a view exige a cadeia atual).
+    let old_context = repository
+        .find_executable_for_employee("install-cross", "owner-cross", &employee)
+        .await
+        .unwrap();
+    assert!(
+        old_context.is_none(),
+        "perfil da instalação de origem não pode executar após transferência"
+    );
+
+    let _ = std::fs::remove_file(path);
+}

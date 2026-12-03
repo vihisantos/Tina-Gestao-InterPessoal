@@ -182,4 +182,31 @@ impl<'a> AgentModelProfileRepository<'a> {
 
         Ok(row)
     }
+
+    /// Indica se o funcionário já possui algum perfil aprovado no contexto
+    /// autenticado, mesmo que a view fail-closed o exclua hoje. Usado apenas
+    /// para diagnosticar a negação: `true` significa que uma aprovação
+    /// anterior existe, mas deixou de ser compatível com o cargo ou a
+    /// organização atual; `false` significa que nunca houve aprovação.
+    pub async fn has_any_profile_for_employee(
+        &self,
+        installation_id: &str,
+        owner_uuid: &str,
+        employee_id: &str,
+    ) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM agent_model_profiles
+            WHERE employee_id = ? AND installation_id = ? AND owner_uuid = ?
+            "#,
+        )
+        .bind(employee_id)
+        .bind(installation_id)
+        .bind(owner_uuid)
+        .fetch_one(self.pool)
+        .await?;
+
+        Ok(count > 0)
+    }
 }

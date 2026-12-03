@@ -28,4 +28,4 @@ pub use position::*;
 pub use redis::*;
 pub use telemetry::*;
 
-mod professional_records;
+pub(crate) mod professional_records;

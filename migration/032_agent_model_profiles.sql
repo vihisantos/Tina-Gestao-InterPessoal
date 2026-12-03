@@ -3,10 +3,12 @@
 -- observado no momento da aprovação. O executor deve negar por padrão se
 -- não houver um registro compatível com o cargo atual.
 --
--- Conteúdo adaptado da migration 014 do fluxo de perfis NVIDIA para a linha
--- aditiva da Issue #87/F2: 014-021 são da linha R-5, 022-031 ficam reservadas
--- para a pilha do chat, e as novas migrations do executor começam em 032.
--- As cláusulas IF NOT EXISTS evitam duplicação caso as duas linhas sejam integradas.
+-- Sequência canônica definida por Vitor na Issue #87: 013-021 pertencem à
+-- pilha #73/#74, 022 ao #51, 023 à migration do #53 (mesma tabela, com
+-- conteúdo idêntico a este) e 032 a esta migration do #96. As cláusulas
+-- IF NOT EXISTS fazem desta definição uma guarda sem efeito quando a 023 já
+-- foi aplicada; o SQL é mantido idêntico de propósito para que a ordem de
+-- integração não altere o resultado.
 
 CREATE TABLE IF NOT EXISTS agent_model_profiles (
     employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
@@ -25,7 +27,12 @@ CREATE TABLE IF NOT EXISTS agent_model_profiles (
     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
     FOREIGN KEY (installation_id, owner_uuid)
         REFERENCES installations(id, owner_uuid),
-    UNIQUE(employee_id, revision)
+    -- A revisão é monotônica por contexto organizacional
+    -- (employee_id, installation_id, owner_uuid): uma transferência do
+    -- funcionário para outra instalação começa novamente em 1 sem colidir
+    -- com o histórico da instalação anterior, e nenhum contexto pode
+    -- sobrescrever a revisão de outro.
+    UNIQUE(employee_id, installation_id, owner_uuid, revision)
 );
 
 -- A aprovação não pode capturar uma hierarquia forjada ou cruzar instalações.

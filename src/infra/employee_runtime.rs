@@ -124,14 +124,28 @@ impl crate::TinaApp {
             let actor = context(installation, employee, &initial);
             // O modelo executável vem somente do perfil aprovado no escopo
             // autenticado (instalação + owner), nunca de `employees.model_config`.
-            let profile = self
-                .approved_agent_model_for_employee(employee)
-                .await?
-                .ok_or_else(|| {
-                    TinaError::Unauthorized(
-                        "perfil NVIDIA aprovado ausente para o funcionário nesta instalação".into(),
-                    )
-                })?;
+            let profile = match self.approved_agent_model_for_employee(employee).await? {
+                Some(profile) => profile,
+                None => {
+                    // Falha fechada com diagnóstico: sem nenhum perfil no
+                    // contexto, o funcionário nunca foi aprovado; com perfil
+                    // existente fora da view, transferência ou mudança
+                    // organizacional invalidou a aprovação anterior e uma
+                    // nova aprovação é exigida.
+                    let reapprovable = super::AgentModelProfileRepository::new(pool)
+                        .has_any_profile_for_employee(
+                            installation,
+                            &self.config.owner_uuid,
+                            employee,
+                        )
+                        .await?;
+                    return Err(TinaError::Unauthorized(if reapprovable {
+                        "perfil NVIDIA aprovado anteriormente não é mais compatível com o cargo ou a organização atual do funcionário; requer nova aprovação do proprietário".into()
+                    } else {
+                        "nenhum perfil NVIDIA aprovado para o funcionário nesta instalação; requer aprovação do proprietário".into()
+                    }));
+                }
+            };
             let model = profile.nvidia_model_id;
             let can_read = match super::tool_access::check_employee_tool(
                 pool,

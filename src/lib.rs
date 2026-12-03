@@ -285,6 +285,54 @@ impl TinaApp {
         })
     }
 
+    /// Resolve o perfil NVIDIA executável somente para o funcionário e contexto
+    /// autenticados. Ausência ou divergência de contexto retorna `None`.
+    pub async fn approved_agent_model_for_employee(
+        &self,
+        employee_id: &str,
+    ) -> Result<Option<infra::ApprovedAgentModelProfile>> {
+        self.require_owner(Operation::Read)?;
+        infra::AgentModelProfileRepository::new(self.database.pool())
+            .find_executable_for_employee(
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                employee_id,
+            )
+            .await
+    }
+
+    /// Aprova explicitamente o modelo NVIDIA fixado para um funcionário.
+    ///
+    /// Sessão, instalação e proprietário vêm do contexto autenticado do
+    /// backend; a hierarquia informada é revalidada pela migration antes da
+    /// gravação. Sem esta via, o executor fail-closed negaria para sempre os
+    /// funcionários que nunca tiveram um perfil aprovado.
+    pub async fn owner_approve_agent_model(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+        department_id: &str,
+        position_id: &str,
+        nvidia_model_id: &str,
+        justification: &str,
+    ) -> Result<infra::ApprovedAgentModelProfile> {
+        // Aprovar um modelo executável é uma concessão sensível, da mesma
+        // natureza de change_tool_access (ver abaixo), não uma escrita comum.
+        self.require_owner(Operation::ManagePermissions)?;
+        infra::AgentModelProfileRepository::new(self.database.pool())
+            .approve_for_employee(
+                employee_id,
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                company_id,
+                department_id,
+                position_id,
+                nvidia_model_id,
+                justification,
+            )
+            .await
+    }
+
     /// Consulta o diretório de pessoal da instalação autenticada, somente leitura.
     pub async fn owner_employee_directory(&self) -> Result<Vec<infra::EmployeeDirectoryEntry>> {
         let db = self.owner_database(Operation::Read)?;

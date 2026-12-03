@@ -1,0 +1,109 @@
+import { fireEvent, render, waitFor } from '@testing-library/svelte';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import EmployeeRun from '../src/lib/components/EmployeeRun.svelte';
+
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+
+const profile = {
+  employee_id: 'emp-1',
+  nvidia_model_id: 'nvidia/modelo-aprovado',
+  revision: 1
+};
+const runResult = {
+  answer: 'Cargos listados.',
+  model: 'nvidia/modelo-aprovado',
+  tool: 'list_positions',
+  inference_ms: 12
+};
+
+function props(overrides: Record<string, string> = {}) {
+  return {
+    props: {
+      employeeId: 'emp-1',
+      companyId: 'co-1',
+      departmentId: 'dep-1',
+      positionId: 'pos-1',
+      ...overrides
+    }
+  };
+}
+
+beforeEach(() => {
+  invokeMock.mockReset();
+  invokeMock.mockImplementation((command: string) => {
+    if (command === 'chat_approve_agent_model') return Promise.resolve(profile);
+    if (command === 'run_employee') return Promise.resolve(runResult);
+    return Promise.resolve(undefined);
+  });
+});
+
+describe('EmployeeRun', () => {
+  it('aprova o modelo pelo backend sem enviar proprietário ou instalação no IPC', async () => {
+    const view = render(EmployeeRun, props());
+    expect(view.getByText(/somente o perfil NVIDIA aprovado/i)).toBeTruthy();
+
+    await fireEvent.input(view.getByLabelText('Modelo NVIDIA'), {
+      target: { value: '  nvidia/modelo-aprovado  ' }
+    });
+    await fireEvent.input(view.getByLabelText('Justificativa'), {
+      target: { value: '  Projeto autorizado  ' }
+    });
+    await fireEvent.click(view.getByRole('button', { name: 'Aprovar modelo' }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('chat_approve_agent_model', {
+        employeeId: 'emp-1',
+        companyId: 'co-1',
+        departmentId: 'dep-1',
+        positionId: 'pos-1',
+        nvidiaModelId: 'nvidia/modelo-aprovado',
+        justification: 'Projeto autorizado'
+      })
+    );
+    const payload = invokeMock.mock.calls.find(([command]) => command === 'chat_approve_agent_model')?.[1];
+    expect(Object.keys(payload).sort()).toEqual([
+      'companyId', 'departmentId', 'employeeId', 'justification', 'nvidiaModelId', 'positionId'
+    ]);
+    expect(JSON.stringify(payload)).not.toMatch(/owner|installation/i);
+    await waitFor(() => expect(view.getByRole('status').textContent).toContain('revisão 1'));
+  });
+
+  it('executa a tarefa pelo comando autenticado e exibe o perfil aprovado', async () => {
+    const view = render(EmployeeRun, props());
+    await fireEvent.input(view.getByLabelText('Instrução'), { target: { value: 'Liste os cargos' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Executar tarefa' }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('run_employee', {
+        employeeId: 'emp-1',
+        task: 'Liste os cargos'
+      })
+    );
+    await waitFor(() => expect(view.getByText(/Modelo: nvidia\/modelo-aprovado/)).toBeTruthy());
+  });
+
+  it('mostra a falha de aprovação sem anunciar modelo aprovado', async () => {
+    invokeMock.mockImplementation((command: string) =>
+      command === 'chat_approve_agent_model'
+        ? Promise.reject(new Error('sessão bloqueada'))
+        : Promise.resolve(undefined)
+    );
+    const view = render(EmployeeRun, props());
+    await fireEvent.input(view.getByLabelText('Modelo NVIDIA'), { target: { value: 'nvidia/modelo' } });
+    await fireEvent.input(view.getByLabelText('Justificativa'), { target: { value: 'Aprovação negada' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Aprovar modelo' }));
+
+    await waitFor(() => expect(view.getByRole('alert').textContent).toContain('sessão bloqueada'));
+    expect(view.queryByRole('status')).toBeNull();
+  });
+
+  it('não envia aprovação sem o contexto organizacional completo', async () => {
+    const view = render(EmployeeRun, props({ positionId: '' }));
+    await fireEvent.input(view.getByLabelText('Modelo NVIDIA'), { target: { value: 'nvidia/modelo' } });
+    await fireEvent.input(view.getByLabelText('Justificativa'), { target: { value: 'Contexto incompleto' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Aprovar modelo' }));
+
+    expect(invokeMock).not.toHaveBeenCalledWith('chat_approve_agent_model', expect.anything());
+  });
+});

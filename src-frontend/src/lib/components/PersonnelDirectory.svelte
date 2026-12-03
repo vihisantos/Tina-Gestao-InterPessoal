@@ -43,7 +43,7 @@
   <EmployeeProfile name={selected.name} position={selected.position} department={selected.department}
     company={selected.company} active={selected.active} supervisor={selected.supervisor ?? undefined}
     responsibilities={selected.responsibilities ?? undefined} />
-  {#if selected.active}{#key selected.id}<EmployeeRun employeeId={selected.id} />{/key}{/if}
+  {#if selected.active}{#key selected.id}<EmployeeRun employeeId={selected.id} companyId={selected.companyId} departmentId={selected.departmentId} positionId={selected.positionId} />{/key}{/if}
 {:else}
   <EmployeeSpace {employees} {loading} {error} onopen={id => (selectedId = id)} />
 {/if}

@@ -4,11 +4,11 @@
 //! resultados e auditoria nunca entram no fingerprint: ele identifica
 //! exatamente o que o proprietário autorizou.
 
-use std::collections::{hash_map::DefaultHasher, BTreeSet, HashMap};
-use std::hash::{Hash, Hasher};
+use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 
 use crate::error::{Result, TinaError};
@@ -307,9 +307,8 @@ pub fn fingerprint_of(steps: &[PreparedStep]) -> String {
         })
         .collect::<Vec<_>>();
     let encoded = serde_json::to_string(&canonical).unwrap_or_default();
-    let mut hasher = DefaultHasher::new();
-    encoded.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let digest = Sha256::digest(encoded.as_bytes());
+    format!("{digest:x}")
 }
 
 /// Descrição legível dos efeitos de uma etapa, exibida antes da autorização.
@@ -401,4 +400,66 @@ pub fn result_map(steps: &[PlanStep]) -> HashMap<String, Value> {
                 .map(|value| (step.tool_call_id.clone(), value))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_steps() -> Vec<PreparedStep> {
+        vec![PreparedStep {
+            original_index: 0,
+            step_index: 0,
+            tool_call_id: "call-1".to_owned(),
+            tool_name: "create_organization".to_owned(),
+            arguments_json: r#"{"name":"Acme"}"#.to_owned(),
+            depends_on: Vec::new(),
+            effects: vec!["Justificativa: teste".to_owned()],
+            idempotency_key: String::new(),
+        }]
+    }
+
+    #[test]
+    fn fingerprint_is_deterministic_and_matches_sha256_of_canonical_definition() {
+        let first = fingerprint_of(&sample_steps());
+        let second = fingerprint_of(&sample_steps());
+
+        assert_eq!(first, second);
+        // SHA-256 da definição canônica, calculado fora do código sob teste.
+        assert_eq!(
+            first,
+            "b09dbcf85472aad30f227f8ec0219e38b67be261169c0f86e9b7383d19a87e69"
+        );
+        assert_eq!(first.len(), 64);
+    }
+
+    #[test]
+    fn different_definitions_produce_different_fingerprints() {
+        let original = fingerprint_of(&sample_steps());
+        let mut changed = sample_steps();
+        changed[0].arguments_json = r#"{"name":"Outra"}"#.to_owned();
+
+        assert_ne!(fingerprint_of(&changed), original);
+    }
+
+    #[test]
+    fn modified_definition_cannot_reuse_previous_fingerprint() {
+        let authorized = fingerprint_of(&sample_steps());
+        let mut modified = sample_steps();
+        modified[0].tool_name = "revoke_tool".to_owned();
+        modified[0].effects.push("Revogar chave".to_owned());
+        let recomputed = fingerprint_of(&modified);
+
+        // authorize_plan e start_plan comparam o fingerprint recebido com o
+        // registrado; uma definição alterada não pode reaproveitar o antigo.
+        assert_ne!(recomputed, authorized);
+    }
+
+    #[test]
+    fn fingerprint_path_does_not_use_a_non_cryptographic_hasher() {
+        let source = include_str!("plan.rs");
+        let forbidden = ["Default", "Hasher"].concat();
+
+        assert!(!source.contains(&forbidden));
+    }
 }

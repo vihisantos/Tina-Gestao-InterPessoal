@@ -39,16 +39,16 @@ O cartão do chat mostra a justificativa e oferece Confirmar criação, Recusar 
 
 | Versão | Arquivo | Finalidade |
 |---:|---|---|
-| 13 | `013_company_kind.sql` | tipo explícito `personal`/`business`, no máximo uma organização pessoal por instalação. |
-| 14 | `014_chat_department_proposals.sql` | propostas de departamento persistidas por sessão. |
-| 15 | `015_proactive_organization_proposals.sql` | propostas de organização por iniciativa da Tina. |
-| 16 | `016_chat_position_proposals.sql` | propostas de cargo, sem contratação automática. |
-| 17 | `017_tool_app_grants.sql` | propostas de atribuição e revogação de ferramentas. |
-| 18 | `018_chat_contract_drafts.sql` | minutas operacionais aguardando autorização. |
-| 19 | `019_proposal_lifecycle.sql` | estados explícitos, substituição segura, cancelamento e índices de uma proposta ativa por sessão. |
-| 20 | `020_proposal_lifecycle_rh.sql` | ciclo de vida unificado das cinco famílias de propostas após a integração das PRs #73 e #74. |
+| 23 | `023_company_kind.sql` | tipo explícito `personal`/`business`, no máximo uma organização pessoal por instalação. |
+| 24 | `024_chat_department_proposals.sql` | propostas de departamento persistidas por sessão. |
+| 25 | `025_proactive_organization_proposals.sql` | propostas de organização por iniciativa da Tina. |
+| 26 | `026_chat_position_proposals.sql` | propostas de cargo, sem contratação automática. |
+| 27 | `027_tool_app_grants.sql` | propostas de atribuição e revogação de ferramentas. |
+| 28 | `028_chat_contract_drafts.sql` | minutas operacionais aguardando autorização. |
+| 29 | `029_proposal_lifecycle.sql` | estados explícitos, substituição segura, cancelamento e índices de uma proposta ativa por sessão. |
+| 30 | `030_proposal_lifecycle_rh.sql` | ciclo de vida unificado das cinco famílias de propostas após a integração das PRs #73 e #74. |
 
-As versões 16 a 18 vieram da PR #74 e a 20 foi adicionada na integração, sem
+As versões 26 a 28 vieram da PR #74 e a 30 foi adicionada na integração, sem
 rebase nem force push. As migrations publicadas não foram editadas; toda mudança
 de schema é aditiva e forward-only. O upgrade de bancos legados é validado a
 partir das próprias SQLs incorporadas, preservando dados e falhando em

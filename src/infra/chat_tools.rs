@@ -495,7 +495,7 @@ async fn propose_in(
     }
     let response = assistant(tx, installation, session,
         "Identifiquei uma possibilidade de organização. Posso criar este departamento? Revise a proposta e confirme ou recuse. Ainda não criei nada.").await?;
-    // O gatilho da migration 019 marca a proposta anterior como `superseded`.
+    // O gatilho da migration 029 marca a proposta anterior como `superseded`.
     sqlx::query("INSERT INTO chat_department_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,company_id,company_name,organization_kind,name,code,description,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
         .bind(&response.id).bind(company_id).bind(company_name).bind(&args.organization_kind)
@@ -530,7 +530,7 @@ async fn propose_organization(
     }
     let response = assistant(tx, installation, session,
         "Identifiquei uma oportunidade de organizar melhor sua rotina ou operação. Posso criar esta organização? Confira o motivo e os dados antes de autorizar.").await?;
-    // O gatilho da migration 019 marca a proposta anterior como `superseded`.
+    // O gatilho da migration 029 marca a proposta anterior como `superseded`.
     sqlx::query("INSERT INTO chat_organization_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,name,organization_kind,reason) VALUES (?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
         .bind(&response.id).bind(&args.name).bind(&args.organization_kind).bind(&args.reason)
@@ -1344,16 +1344,38 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(current.tool_name, "create_department");
+        // A migration 030 mantém as famílias independentes: criar um
+        // departamento não pode descartar a proposta de cargo pendente.
         let (state, by) = lifecycle(pool, "chat_position_proposals", &second.id).await;
-        assert_eq!(state, "superseded");
-        assert_eq!(by.as_deref(), Some(current.id.as_str()));
+        assert_eq!(state, "pending");
+        assert!(by.is_none());
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM chat_position_proposals WHERE installation_id='rh-life-install' AND lifecycle_status='pending'",
         )
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(pending, 0);
+        assert_eq!(pending, 1);
+
+        // A substituição continua valendo dentro da mesma família.
+        let user = append_user(&app, &session.id, "Ajuste a proposta de cargo").await;
+        propose(
+            pool,
+            "rh-life-install",
+            &session.id,
+            &user.id,
+            "create_position",
+            &format!(
+                r#"{{"organization_kind":"personal","company_name":"Pessoal","department_name":"{}","name":"Analista III","level":1,"description":"Ajuste","reason":"Nova proposta na mesma família"}}"#,
+                department.name
+            ),
+        )
+        .await
+        .unwrap();
+        let (state, by) = lifecycle(pool, "chat_position_proposals", &second.id).await;
+        assert_eq!(state, "superseded");
+        assert!(by.is_some());
+        assert_ne!(by.as_deref(), Some(current.id.as_str()));
         pool.close().await;
         let _ = std::fs::remove_file(path);
     }

@@ -268,6 +268,7 @@ pub(super) async fn propose(
     user: &str,
     action: &str,
     input: &str,
+    plan_id: Option<&str>,
 ) -> Result<ChatMessage> {
     if input.len() > 16_384 {
         return Err(TinaError::Validation("argumentos extensos".into()));
@@ -309,11 +310,11 @@ pub(super) async fn propose(
         ));
     }
     let response = assistant(tx,installation,session,"Preparei uma alteração de ferramentas do funcionário. Confira o escopo, as ferramentas e o motivo antes de autorizar.").await?;
-    sqlx::query("INSERT INTO chat_tool_access_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,employee_id,employee_name,company_id,company_name,organization_kind,department_id,department_name,action,tool_keys,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO chat_tool_access_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,employee_id,employee_name,company_id,company_name,organization_kind,department_id,department_name,action,tool_keys,reason,plan_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user).bind(&response.id)
         .bind(&t.employee_id).bind(&t.employee_name).bind(&t.company_id).bind(&t.company_name).bind(&t.organization_kind)
         .bind(&t.department_id).bind(&t.department_name).bind(action).bind(json!(keys).to_string()).bind(a.reason.trim())
-        .execute(&mut **tx).await?;
+        .bind(plan_id).execute(&mut **tx).await?;
     Ok(response)
 }
 

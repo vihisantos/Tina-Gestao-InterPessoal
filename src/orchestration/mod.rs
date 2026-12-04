@@ -20,3 +20,10 @@ pub mod history;
 pub mod plan;
 /// Persistência transacional de planos, etapas e auditoria.
 pub mod store;
+
+/// Status autoritativo de uma proposta efetivada pelo proprietário.
+pub(crate) const PROPOSAL_APPROVED: &str = "approved";
+/// Status autoritativo de uma proposta que ainda aguarda decisão.
+pub(crate) const PROPOSAL_PENDING: &str = "pending";
+/// Status de um resultado de etapa gravado diretamente em testes/optimizações.
+pub(crate) const RESULT_CREATED: &str = "created";

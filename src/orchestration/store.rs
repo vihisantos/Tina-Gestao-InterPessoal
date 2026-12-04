@@ -9,9 +9,10 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::error::{Result, TinaError};
-use crate::infra::{begin_owner_write, commit_owner_write};
+use crate::infra::{begin_owner_write, chat_tools, commit_owner_write};
 
 use super::plan::{PlanCard, PlanLimits, PlanStep, PreparedPlan, PreparedStep, ToolPlan};
+use super::{PROPOSAL_APPROVED, PROPOSAL_PENDING};
 
 const PLAN_SELECT: &str = "SELECT id,installation_id,session_id,user_message_id,state,\
      fingerprint,authorized_fingerprint,calls_json,steps_count,max_calls,max_rounds,\
@@ -214,6 +215,11 @@ pub async fn load_card(
 }
 
 /// Registra a decisão do proprietário, vinculada ao fingerprint autorizado.
+///
+/// A validação da sessão acontece dentro da mesma transação que grava a
+/// autorização: se a sessão expirar antes do commit, nada é persistido.
+/// `session_generation` identifica a sessão que tomou a decisão para que a
+/// retomada não ignore uma troca/reautenticação posterior.
 pub async fn authorize_plan(
     pool: &SqlitePool,
     installation: &str,
@@ -222,6 +228,8 @@ pub async fn authorize_plan(
     plan_id: &str,
     fingerprint: &str,
     approved: bool,
+    session_generation: u64,
+    check_session: impl Fn() -> Result<()>,
 ) -> Result<ToolPlan> {
     let mut tx = begin_owner_write(pool, installation, owner_id).await?;
     let plan: ToolPlan = sqlx::query_as::<_, ToolPlan>(&format!(
@@ -244,12 +252,15 @@ pub async fn authorize_plan(
             "o plano foi alterado após a apresentação; nova autorização necessária".into(),
         ));
     }
+    // Revalidação imediatamente antes da escrita: uma sessão expirada aqui
+    // aborta a transação e não deixa o plano em estado executável.
+    check_session()?;
     let (state, step_state) = if approved {
         ("authorized", "authorized")
     } else {
         ("cancelled", "cancelled")
     };
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE chat_tool_plans SET state=?, authorized_fingerprint=?, decided_at=datetime('now'), \
          finished_at=CASE WHEN ?='cancelled' THEN datetime('now') ELSE NULL END, \
          updated_at=datetime('now') WHERE id=? AND installation_id=? AND fingerprint=?",
@@ -262,6 +273,11 @@ pub async fn authorize_plan(
     .bind(fingerprint)
     .execute(&mut *tx)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(TinaError::Other(
+            "plano mudou antes da autorização; tente novamente".into(),
+        ));
+    }
     sqlx::query(
         "UPDATE chat_tool_plan_steps SET state=? WHERE plan_id=? AND installation_id=? AND state='planned'",
     )
@@ -275,7 +291,7 @@ pub async fn authorize_plan(
         plan_id,
         installation,
         if approved { "authorized" } else { "rejected" },
-        &json!({"fingerprint": fingerprint}),
+        &json!({"fingerprint": fingerprint, "sessionGeneration": session_generation}),
     )
     .await?;
     sqlx::query(
@@ -287,13 +303,42 @@ pub async fn authorize_plan(
     .bind(plan_id)
     .bind(if approved { "authorize_plan" } else { "reject_plan" })
     .bind(owner_id)
-    .bind(json!({"fingerprint": fingerprint}).to_string())
+    .bind(
+        json!({"fingerprint": fingerprint, "sessionGeneration": session_generation}).to_string(),
+    )
     .execute(&mut *tx)
     .await?;
     commit_owner_write(tx, installation).await?;
     load_plan(pool, installation, session, plan_id)
         .await?
         .ok_or_else(|| TinaError::Other("plano não encontrado após decisão".into()))
+}
+
+/// Recupera a geração da sessão que autorizou o plano.
+///
+/// Ausência ou dado inválido é devolvida como `None`: a retomada deve falhar
+/// fechado em vez de aceitar uma autorização sem marca de sessão.
+pub async fn plan_session_generation(
+    pool: &SqlitePool,
+    installation: &str,
+    plan_id: &str,
+) -> Result<Option<u64>> {
+    let detail: Option<String> = sqlx::query_scalar(
+        "SELECT detail_json FROM chat_tool_plan_events \
+         WHERE plan_id=? AND installation_id=? AND action='authorized' \
+         ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(plan_id)
+    .bind(installation)
+    .fetch_optional(pool)
+    .await?;
+    let Some(detail) = detail else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_str(&detail).map_err(|_| {
+        TinaError::Other("evento de autorização do plano com metadados inválidos".into())
+    })?;
+    Ok(value.get("sessionGeneration").and_then(Value::as_u64))
 }
 
 async fn record_event_in(
@@ -303,17 +348,29 @@ async fn record_event_in(
     action: &str,
     detail: &Value,
 ) -> Result<()> {
-    sqlx::query(
+    // Mesmo com a trigger da migration 023, a aplicação também prova o vínculo
+    // antes de gravar: um chamador interno nunca deve conseguir anexar um evento
+    // de uma instalação a um plano de outra.
+    let result = sqlx::query(
         "INSERT INTO chat_tool_plan_events(id,plan_id,installation_id,action,detail_json) \
-         VALUES (?,?,?,?,?)",
+         SELECT ?,?,?,?,? \
+         WHERE EXISTS (SELECT 1 FROM chat_tool_plans p \
+                       WHERE p.id = ? AND p.installation_id = ?)",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(plan_id)
     .bind(installation)
     .bind(action)
     .bind(detail.to_string())
+    .bind(plan_id)
+    .bind(installation)
     .execute(&mut **tx)
     .await?;
+    if result.rows_affected() == 0 {
+        return Err(TinaError::Unauthorized(
+            "plano não pertence à instalação".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -333,8 +390,9 @@ pub async fn record_event(
 
 /// Marca o plano como em execução, com verificação de fingerprint.
 ///
-/// Planos já `running` também são aceitos para retomada após interrupção: as
-/// etapas concluídas permanecem gravadas e não são repetidas.
+/// Planos já `running` também são aceitos para retomada após interrupção, e
+/// planos `failed` podem ser tentados novamente: etapas concluídas não são
+/// repetidas e o resultado da etapa falha é atualizado, nunca duplicado.
 pub async fn start_plan(
     pool: &SqlitePool,
     installation: &str,
@@ -345,7 +403,7 @@ pub async fn start_plan(
     let result = sqlx::query(
         "UPDATE chat_tool_plans SET state='running', updated_at=datetime('now') \
          WHERE id=? AND installation_id=? AND session_id=? \
-           AND state IN ('authorized','running') AND authorized_fingerprint=?",
+           AND state IN ('authorized','running','failed') AND authorized_fingerprint=?",
     )
     .bind(plan_id)
     .bind(installation)
@@ -379,18 +437,27 @@ pub async fn claim_step(
     .fetch_optional(pool)
     .await?;
     match current.as_deref() {
-        Some("executed" | "failed" | "skipped" | "cancelled") => Ok(false),
-        Some("authorized") | Some("running") => {
-            sqlx::query(
+        Some("executed" | "cancelled") => Ok(false),
+        // `failed` e `skipped` podem ser tentados novamente na mesma sessão:
+        // a mensagem `tool result` é atualizada, nunca duplicada. Etapas
+        // canceladas permanecem bloqueadas.
+        Some("authorized") | Some("running") | Some("failed") | Some("skipped") => {
+            let updated = sqlx::query(
                 "UPDATE chat_tool_plan_steps SET state='running', attempts=attempts+1, \
                  started_at=COALESCE(started_at,datetime('now')), error=NULL \
-                 WHERE id=? AND plan_id=? AND installation_id=? AND state IN ('authorized','running')",
+                 WHERE id=? AND plan_id=? AND installation_id=? \
+                 AND state IN ('authorized','running','failed','skipped')",
             )
             .bind(step_id)
             .bind(plan_id)
             .bind(installation)
             .execute(pool)
             .await?;
+            if updated.rows_affected() != 1 {
+                return Err(TinaError::Other(
+                    "etapa mudou de estado antes da execução".into(),
+                ));
+            }
             Ok(true)
         }
         Some(state) => Err(TinaError::ToolError(format!(
@@ -409,7 +476,7 @@ pub async fn complete_step(
     result: &Value,
     result_message_id: &str,
 ) -> Result<()> {
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE chat_tool_plan_steps SET state='executed', result_json=?, \
          result_message_id=?, finished_at=datetime('now'), error=NULL \
          WHERE id=? AND plan_id=? AND installation_id=?",
@@ -421,6 +488,9 @@ pub async fn complete_step(
     .bind(installation)
     .execute(pool)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(TinaError::Other("etapa não encontrada ao concluir".into()));
+    }
     Ok(())
 }
 
@@ -433,7 +503,7 @@ pub async fn pause_step_for_approval(
     result: &Value,
     result_message_id: &str,
 ) -> Result<()> {
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE chat_tool_plan_steps SET state='authorized', result_json=?,          result_message_id=?, finished_at=NULL, error=NULL          WHERE id=? AND plan_id=? AND installation_id=?",
     )
     .bind(result.to_string())
@@ -443,6 +513,9 @@ pub async fn pause_step_for_approval(
     .bind(installation)
     .execute(pool)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(TinaError::Other("etapa não encontrada ao pausar".into()));
+    }
     Ok(())
 }
 
@@ -473,7 +546,7 @@ pub async fn record_failed_result(
     result: &Value,
     result_message_id: &str,
 ) -> Result<()> {
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE chat_tool_plan_steps SET result_json=?, result_message_id=?, \
          finished_at=datetime('now') WHERE id=? AND plan_id=? AND installation_id=?",
     )
@@ -484,6 +557,11 @@ pub async fn record_failed_result(
     .bind(installation)
     .execute(pool)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(TinaError::Other(
+            "etapa não encontrada ao registrar falha".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -495,7 +573,7 @@ pub async fn set_step_proposal_message(
     step_id: &str,
     proposal_message_id: &str,
 ) -> Result<()> {
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE chat_tool_plan_steps SET proposal_message_id=? \
          WHERE id=? AND plan_id=? AND installation_id=?",
     )
@@ -505,6 +583,11 @@ pub async fn set_step_proposal_message(
     .bind(installation)
     .execute(pool)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(TinaError::Other(
+            "etapa não encontrada ao vincular proposta".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -516,7 +599,7 @@ pub async fn fail_step(
     step_id: &str,
     error: &str,
 ) -> Result<()> {
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE chat_tool_plan_steps SET state='failed', error=?, finished_at=datetime('now') \
          WHERE id=? AND plan_id=? AND installation_id=?",
     )
@@ -526,6 +609,9 @@ pub async fn fail_step(
     .bind(installation)
     .execute(pool)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(TinaError::Other("etapa não encontrada ao falhar".into()));
+    }
     Ok(())
 }
 
@@ -633,6 +719,10 @@ pub async fn cancel_plan(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| TinaError::Unauthorized("plano inexistente".into()))?;
+    if plan.state == "cancelled" {
+        // Cancelamento repetido não altera efeitos nem recria propostas.
+        return Ok(plan);
+    }
     if !matches!(
         plan.state.as_str(),
         "awaiting_authorization" | "authorized" | "running"
@@ -661,12 +751,21 @@ pub async fn cancel_plan(
     .bind(installation)
     .execute(&mut *tx)
     .await?;
+    let cancelled_proposals = chat_tools::cancel_plan_proposals_in(
+        &mut tx,
+        installation,
+        owner_id,
+        session,
+        plan_id,
+        reason,
+    )
+    .await?;
     record_event_in(
         &mut tx,
         plan_id,
         installation,
         "cancelled",
-        &json!({"reason": reason}),
+        &json!({"reason": reason, "proposals": cancelled_proposals}),
     )
     .await?;
     sqlx::query(
@@ -677,7 +776,7 @@ pub async fn cancel_plan(
     .bind(installation)
     .bind(plan_id)
     .bind(owner_id)
-    .bind(json!({"reason": reason}).to_string())
+    .bind(json!({"reason": reason, "proposals": cancelled_proposals}).to_string())
     .execute(&mut *tx)
     .await?;
     commit_owner_write(tx, installation).await?;
@@ -716,27 +815,39 @@ pub async fn supersede_plan(
     }
     sqlx::query(
         "UPDATE chat_tool_plans SET state='superseded', superseded_by=?, \
-         finished_at=datetime('now'), cancel_reason=?, updated_at=datetime('now') WHERE id=?",
+         finished_at=datetime('now'), cancel_reason=?, updated_at=datetime('now') \
+         WHERE id=? AND installation_id=?",
     )
     .bind(&replacement)
     .bind(reason)
     .bind(plan_id)
+    .bind(installation)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         "UPDATE chat_tool_plan_steps SET state='cancelled', error=?, finished_at=datetime('now') \
-         WHERE plan_id=? AND state NOT IN ('executed','failed')",
+         WHERE plan_id=? AND installation_id=? AND state NOT IN ('executed','failed')",
     )
     .bind(reason)
     .bind(plan_id)
+    .bind(installation)
     .execute(&mut *tx)
+    .await?;
+    let cancelled_proposals = chat_tools::cancel_plan_proposals_in(
+        &mut tx,
+        installation,
+        owner_id,
+        session,
+        plan_id,
+        reason,
+    )
     .await?;
     record_event_in(
         &mut tx,
         plan_id,
         installation,
         "superseded",
-        &json!({"reason": reason, "replacement": replacement}),
+        &json!({"reason": reason, "replacement": replacement, "proposals": cancelled_proposals}),
     )
     .await?;
     sqlx::query(
@@ -747,7 +858,10 @@ pub async fn supersede_plan(
     .bind(installation)
     .bind(plan_id)
     .bind(owner_id)
-    .bind(json!({"reason": reason, "replacement": replacement}).to_string())
+    .bind(
+        json!({"reason": reason, "replacement": replacement, "proposals": cancelled_proposals})
+            .to_string(),
+    )
     .execute(&mut *tx)
     .await?;
     commit_owner_write(tx, installation).await?;
@@ -805,17 +919,83 @@ pub async fn proposal_result(
         .bind(proposal_message_id)
         .fetch_optional(pool)
         .await?;
-    Ok(row.map(|(id, tool, company, name, code, status)| {
-        (
-            id.clone(),
-            json!({
-                "id": id,
-                "tool": tool,
-                "company_id": company,
-                "name": name,
-                "code": code,
-                "status": status
-            }),
-        )
-    }))
+    match row {
+        Some((id, tool, company, name, code, status)) => match status.as_str() {
+            // `pending` é um resultado válido para a etapa que acabou de criar
+            // a proposta: ela deve pausar e aguardar a decisão do proprietário.
+            PROPOSAL_APPROVED | PROPOSAL_PENDING => Ok(Some((
+                id.clone(),
+                json!({
+                    "id": id,
+                    "tool": tool,
+                    "company_id": company,
+                    "name": name,
+                    "code": code,
+                    "status": status
+                }),
+            ))),
+            // `rejected`, `cancelled`, `superseded` ou qualquer estado futuro:
+            // nenhum resultado utilizável para esta etapa.
+            _ => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Resultado autoritativo de uma proposta já vinculada a uma etapa do plano.
+///
+/// Diferente de `proposal_result`, esta consulta não aceita `pending`: uma
+/// retomada deve continuar aguardando a decisão explícita do proprietário. O
+/// status vem de `lifecycle_status`, e estados desconhecidos falham fechado.
+pub async fn staged_proposal_result(
+    pool: &SqlitePool,
+    installation: &str,
+    session: &str,
+    proposal_message_id: &str,
+) -> Result<Option<(String, Value)>> {
+    let query = "SELECT id,'create_department' AS tool,company_id,name,code,lifecycle_status FROM chat_department_proposals WHERE installation_id=? AND session_id=? AND proposal_message_id=? \
+        UNION ALL SELECT id,'create_organization','',name,'',lifecycle_status FROM chat_organization_proposals WHERE installation_id=? AND session_id=? AND proposal_message_id=? \
+        UNION ALL SELECT id,'create_position',company_id,name,'',lifecycle_status FROM chat_position_proposals WHERE installation_id=? AND session_id=? AND proposal_message_id=? \
+        UNION ALL SELECT id,action,company_id,employee_name,'',lifecycle_status FROM chat_tool_access_proposals WHERE installation_id=? AND session_id=? AND proposal_message_id=? \
+        UNION ALL SELECT id,'generate_contract',company_id,name,'',lifecycle_status FROM chat_contract_drafts WHERE installation_id=? AND session_id=? AND proposal_message_id=? LIMIT 1";
+    let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(query)
+        .bind(installation)
+        .bind(session)
+        .bind(proposal_message_id)
+        .bind(installation)
+        .bind(session)
+        .bind(proposal_message_id)
+        .bind(installation)
+        .bind(session)
+        .bind(proposal_message_id)
+        .bind(installation)
+        .bind(session)
+        .bind(proposal_message_id)
+        .bind(installation)
+        .bind(session)
+        .bind(proposal_message_id)
+        .fetch_optional(pool)
+        .await?;
+    match row {
+        Some((id, tool, company, name, code, status)) => match status.as_str() {
+            PROPOSAL_APPROVED => Ok(Some((
+                id.clone(),
+                json!({
+                    "id": id,
+                    "tool": tool,
+                    "company_id": company,
+                    "name": name,
+                    "code": code,
+                    "status": status
+                }),
+            ))),
+            PROPOSAL_PENDING => Ok(None),
+            other => Err(TinaError::ToolError(format!(
+                "proposta da etapa não foi efetivada: {other}"
+            ))),
+        },
+        None => Err(TinaError::ToolError(
+            "proposta da etapa não encontrada; nova autorização necessária".into(),
+        )),
+    }
 }

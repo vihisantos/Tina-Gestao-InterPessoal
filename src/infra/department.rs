@@ -45,6 +45,9 @@ pub struct DepartmentRepository<'a> {
     pool: &'a SqlitePool,
 }
 
+// Helpers sem escopo são internos ao crate e ficam disponíveis apenas para
+// testes/rotas já autorizadas; não fazem parte da API pública.
+#[allow(dead_code)]
 impl<'a> DepartmentRepository<'a> {
     /// Cria um novo repositório de departamentos
     pub(crate) fn new(pool: &'a SqlitePool) -> Self {
@@ -58,7 +61,7 @@ impl<'a> DepartmentRepository<'a> {
     /// * `code` - Código único do departamento
     /// * `name` - Nome do departamento
     /// * `description` - Descrição opcional
-    pub async fn create(
+    pub(crate) async fn create(
         &self,
         company_id: &str,
         code: &str,
@@ -85,7 +88,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Busca departamento pelo ID
-    pub async fn find_by_id(&self, id: &str) -> Result<Department> {
+    pub(crate) async fn find_by_id(&self, id: &str) -> Result<Department> {
         let row: DepartmentRow = sqlx::query_as(
             "SELECT id, company_id, code, name, description, status, created_at FROM departments WHERE id = ?"
         )
@@ -96,8 +99,28 @@ impl<'a> DepartmentRepository<'a> {
         Ok(row.into())
     }
 
+    /// Busca departamento pelo ID restrito à instalação autenticada.
+    pub async fn find_by_id_in_installation(
+        &self,
+        id: &str,
+        installation_id: &str,
+    ) -> Result<Department> {
+        let row: DepartmentRow = sqlx::query_as(
+            "SELECT d.id, d.company_id, d.code, d.name, d.description, d.status, d.created_at \
+             FROM departments d JOIN companies c ON d.company_id = c.id \
+             WHERE d.id = ? AND c.installation_id = ? AND d.status = 'active' AND c.status = 'active'",
+        )
+        .bind(id)
+        .bind(installation_id)
+        .fetch_optional(self.pool)
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("departamento não pertence à instalação".into()))?;
+
+        Ok(row.into())
+    }
+
     /// Busca departamento pelo ID (opcional)
-    pub async fn find_by_id_optional(&self, id: &str) -> Result<Option<Department>> {
+    pub(crate) async fn find_by_id_optional(&self, id: &str) -> Result<Option<Department>> {
         let row: Option<DepartmentRow> = sqlx::query_as(
             "SELECT id, company_id, code, name, description, status, created_at FROM departments WHERE id = ?"
         )
@@ -109,7 +132,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Lista departamentos de uma empresa
-    pub async fn list_by_company(&self, company_id: &str) -> Result<Vec<Department>> {
+    pub(crate) async fn list_by_company(&self, company_id: &str) -> Result<Vec<Department>> {
         let rows: Vec<DepartmentRow> = sqlx::query_as(
             "SELECT id, company_id, code, name, description, status, created_at FROM departments WHERE company_id = ? AND status = 'active' ORDER BY code, name"
         )
@@ -120,8 +143,33 @@ impl<'a> DepartmentRepository<'a> {
         Ok(rows.into_iter().map(|r| r.into()).collect())
     }
 
+    /// Lista departamentos de uma empresa restrita à instalação autenticada.
+    pub async fn list_by_company_in_installation(
+        &self,
+        company_id: &str,
+        installation_id: &str,
+    ) -> Result<Vec<Department>> {
+        let rows: Vec<DepartmentRow> = sqlx::query_as(
+            "SELECT d.id, d.company_id, d.code, d.name, d.description, d.status, d.created_at \
+             FROM departments d JOIN companies c ON d.company_id = c.id \
+             WHERE d.company_id = ? AND c.installation_id = ? \
+               AND d.status = 'active' AND c.status = 'active' \
+             ORDER BY d.code, d.name",
+        )
+        .bind(company_id)
+        .bind(installation_id)
+        .fetch_all(self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(|r| r.into()).collect())
+    }
+
     /// Verifica se departamento pertence à empresa
-    pub async fn belongs_to_company(&self, department_id: &str, company_id: &str) -> Result<bool> {
+    pub(crate) async fn belongs_to_company(
+        &self,
+        department_id: &str,
+        company_id: &str,
+    ) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM departments WHERE id = ? AND company_id = ? AND status = 'active'"
         )
@@ -134,7 +182,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Verifica se departamento existe
-    pub async fn exists(&self, department_id: &str) -> Result<bool> {
+    pub(crate) async fn exists(&self, department_id: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM departments WHERE id = ?")
             .bind(department_id)
             .fetch_one(self.pool)
@@ -144,7 +192,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Atualiza o nome do departamento
-    pub async fn update_name(&self, department_id: &str, new_name: &str) -> Result<()> {
+    pub(crate) async fn update_name(&self, department_id: &str, new_name: &str) -> Result<()> {
         sqlx::query("UPDATE departments SET name = ? WHERE id = ?")
             .bind(new_name)
             .bind(department_id)
@@ -155,7 +203,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Atualiza a descrição do departamento
-    pub async fn update_description(
+    pub(crate) async fn update_description(
         &self,
         department_id: &str,
         new_description: Option<&str>,
@@ -170,7 +218,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Arquiva um departamento
-    pub async fn archive(&self, department_id: &str) -> Result<()> {
+    pub(crate) async fn archive(&self, department_id: &str) -> Result<()> {
         sqlx::query("UPDATE departments SET status = 'inactive' WHERE id = ?")
             .bind(department_id)
             .execute(self.pool)
@@ -180,7 +228,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Verifica se departamento pode ser arquivado (sem cargos ativos)
-    pub async fn can_archive(&self, department_id: &str) -> Result<bool> {
+    pub(crate) async fn can_archive(&self, department_id: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM positions WHERE department_id = ? AND status = 'active'",
         )
@@ -192,7 +240,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Atualiza o nome do departamento com escopo aplicado atomicamente no SQL.
-    pub async fn update_name_with_scope(
+    pub(crate) async fn update_name_with_scope(
         &self,
         department_id: &str,
         installation_id: &str,
@@ -229,7 +277,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Atualiza a descrição do departamento com escopo aplicado atomicamente no SQL.
-    pub async fn update_description_with_scope(
+    pub(crate) async fn update_description_with_scope(
         &self,
         department_id: &str,
         installation_id: &str,
@@ -266,7 +314,7 @@ impl<'a> DepartmentRepository<'a> {
     }
 
     /// Arquiva um departamento com escopo aplicado atomicamente no SQL.
-    pub async fn archive_with_scope(
+    pub(crate) async fn archive_with_scope(
         &self,
         department_id: &str,
         installation_id: &str,

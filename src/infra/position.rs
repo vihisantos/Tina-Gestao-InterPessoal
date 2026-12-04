@@ -47,6 +47,9 @@ pub struct PositionRepository<'a> {
     pool: &'a SqlitePool,
 }
 
+// Helpers sem escopo são internos ao crate e ficam disponíveis apenas para
+// testes/rotas já autorizadas; não fazem parte da API pública.
+#[allow(dead_code)]
 impl<'a> PositionRepository<'a> {
     /// Cria um novo repositório de cargos
     pub(crate) fn new(pool: &'a SqlitePool) -> Self {
@@ -61,7 +64,7 @@ impl<'a> PositionRepository<'a> {
     /// * `level` - Nível hierárquico
     /// * `authority_level` - Nível de autoridade
     /// * `description` - Descrição opcional
-    pub async fn create(
+    pub(crate) async fn create(
         &self,
         department_id: &str,
         name: &str,
@@ -90,7 +93,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Busca cargo pelo ID
-    pub async fn find_by_id(&self, id: &str) -> Result<Position> {
+    pub(crate) async fn find_by_id(&self, id: &str) -> Result<Position> {
         let row: PositionRow = sqlx::query_as(
             "SELECT id, department_id, name, level, authority_level, description, status, created_at FROM positions WHERE id = ?"
         )
@@ -101,8 +104,32 @@ impl<'a> PositionRepository<'a> {
         Ok(row.into())
     }
 
+    /// Busca cargo pelo ID restrito à instalação autenticada.
+    pub async fn find_by_id_in_installation(
+        &self,
+        id: &str,
+        installation_id: &str,
+    ) -> Result<Position> {
+        let row: PositionRow = sqlx::query_as(
+            "SELECT p.id, p.department_id, p.name, p.level, p.authority_level, \
+                    p.description, p.status, p.created_at \
+             FROM positions p \
+             JOIN departments d ON p.department_id = d.id \
+             JOIN companies c ON d.company_id = c.id \
+             WHERE p.id = ? AND c.installation_id = ? \
+               AND p.status = 'active' AND d.status = 'active' AND c.status = 'active'",
+        )
+        .bind(id)
+        .bind(installation_id)
+        .fetch_optional(self.pool)
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("cargo não pertence à instalação".into()))?;
+
+        Ok(row.into())
+    }
+
     /// Busca cargo pelo ID (opcional)
-    pub async fn find_by_id_optional(&self, id: &str) -> Result<Option<Position>> {
+    pub(crate) async fn find_by_id_optional(&self, id: &str) -> Result<Option<Position>> {
         let row: Option<PositionRow> = sqlx::query_as(
             "SELECT id, department_id, name, level, authority_level, description, status, created_at FROM positions WHERE id = ?"
         )
@@ -114,7 +141,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Lista cargos de um departamento
-    pub async fn list_by_department(&self, department_id: &str) -> Result<Vec<Position>> {
+    pub(crate) async fn list_by_department(&self, department_id: &str) -> Result<Vec<Position>> {
         let rows: Vec<PositionRow> = sqlx::query_as(
             "SELECT id, department_id, name, level, authority_level, description, status, created_at FROM positions WHERE department_id = ? AND status = 'active' ORDER BY level, name"
         )
@@ -125,8 +152,32 @@ impl<'a> PositionRepository<'a> {
         Ok(rows.into_iter().map(|r| r.into()).collect())
     }
 
+    /// Lista cargos de um departamento restrito à instalação autenticada.
+    pub async fn list_by_department_in_installation(
+        &self,
+        department_id: &str,
+        installation_id: &str,
+    ) -> Result<Vec<Position>> {
+        let rows: Vec<PositionRow> = sqlx::query_as(
+            "SELECT p.id, p.department_id, p.name, p.level, p.authority_level, \
+                    p.description, p.status, p.created_at \
+             FROM positions p \
+             JOIN departments d ON p.department_id = d.id \
+             JOIN companies c ON d.company_id = c.id \
+             WHERE p.department_id = ? AND c.installation_id = ? \
+               AND p.status = 'active' AND d.status = 'active' AND c.status = 'active' \
+             ORDER BY p.level, p.name",
+        )
+        .bind(department_id)
+        .bind(installation_id)
+        .fetch_all(self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(|r| r.into()).collect())
+    }
+
     /// Verifica se cargo pertence ao departamento
-    pub async fn belongs_to_department(
+    pub(crate) async fn belongs_to_department(
         &self,
         position_id: &str,
         department_id: &str,
@@ -143,7 +194,11 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Verifica se cargo pertence a empresa (via cadeia)
-    pub async fn belongs_to_company(&self, position_id: &str, company_id: &str) -> Result<bool> {
+    pub(crate) async fn belongs_to_company(
+        &self,
+        position_id: &str,
+        company_id: &str,
+    ) -> Result<bool> {
         let exists: bool = sqlx::query_scalar(
             r#"
             SELECT COUNT(*) = 1 
@@ -161,7 +216,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Verifica se cargo existe
-    pub async fn exists(&self, position_id: &str) -> Result<bool> {
+    pub(crate) async fn exists(&self, position_id: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM positions WHERE id = ?")
             .bind(position_id)
             .fetch_one(self.pool)
@@ -171,7 +226,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Atualiza o nome do cargo
-    pub async fn update_name(&self, position_id: &str, new_name: &str) -> Result<()> {
+    pub(crate) async fn update_name(&self, position_id: &str, new_name: &str) -> Result<()> {
         sqlx::query("UPDATE positions SET name = ? WHERE id = ?")
             .bind(new_name)
             .bind(position_id)
@@ -182,7 +237,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Atualiza a descrição do cargo
-    pub async fn update_description(
+    pub(crate) async fn update_description(
         &self,
         position_id: &str,
         new_description: Option<&str>,
@@ -197,7 +252,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Arquiva um cargo
-    pub async fn archive(&self, position_id: &str) -> Result<()> {
+    pub(crate) async fn archive(&self, position_id: &str) -> Result<()> {
         sqlx::query("UPDATE positions SET status = 'inactive' WHERE id = ?")
             .bind(position_id)
             .execute(self.pool)
@@ -207,7 +262,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Verifica se cargo pode ser arquivado (sem funcionários ativos)
-    pub async fn can_archive(&self, position_id: &str) -> Result<bool> {
+    pub(crate) async fn can_archive(&self, position_id: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM employees WHERE position_id = ? AND status = 'active'",
         )
@@ -219,7 +274,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Busca cargo com cadeia de pertencimento (departamento → empresa)
-    pub async fn find_with_company_validation(
+    pub(crate) async fn find_with_company_validation(
         &self,
         position_id: &str,
         company_id: &str,
@@ -241,7 +296,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Atualiza o nome do cargo com escopo aplicado atomicamente no SQL.
-    pub async fn update_name_with_scope(
+    pub(crate) async fn update_name_with_scope(
         &self,
         position_id: &str,
         installation_id: &str,
@@ -280,7 +335,7 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Atualiza a descrição do cargo com escopo aplicado atomicamente no SQL.
-    pub async fn update_description_with_scope(
+    pub(crate) async fn update_description_with_scope(
         &self,
         position_id: &str,
         installation_id: &str,
@@ -319,7 +374,11 @@ impl<'a> PositionRepository<'a> {
     }
 
     /// Arquiva um cargo com escopo aplicado atomicamente no SQL.
-    pub async fn archive_with_scope(&self, position_id: &str, installation_id: &str) -> Result<()> {
+    pub(crate) async fn archive_with_scope(
+        &self,
+        position_id: &str,
+        installation_id: &str,
+    ) -> Result<()> {
         let result = sqlx::query(
             r#"
             UPDATE positions

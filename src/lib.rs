@@ -797,6 +797,11 @@ impl TinaApp {
             .owner_access
             .session_marker()?
             .ok_or_else(|| TinaError::Unauthorized("sessão bloqueada".into()))?;
+        let generation = self
+            .owner_access
+            .session_generation()?
+            .ok_or_else(|| TinaError::Unauthorized("sessão bloqueada".into()))?;
+        let check_session = || self.assert_plan_session(marker);
 
         let plan = orchestration::store::authorize_plan(
             self.database.pool(),
@@ -806,6 +811,8 @@ impl TinaApp {
             plan_id,
             fingerprint,
             approved,
+            generation,
+            check_session,
         )
         .await?;
         self.assert_plan_session(marker)?;
@@ -832,9 +839,7 @@ impl TinaApp {
 
         let authorized = plan
             .authorized_fingerprint
-            .as_deref()
-            .unwrap_or(&plan.fingerprint)
-            .to_owned();
+            .ok_or_else(|| TinaError::Unauthorized("plano sem autorização registrada".into()))?;
         let cancelled = self.plan_cancel_signal(plan_id).subscribe();
         let summary = self
             .execute_plan(session_id, plan_id, &authorized, marker, cancelled)
@@ -877,11 +882,30 @@ impl TinaApp {
             .owner_access
             .session_marker()?
             .ok_or_else(|| TinaError::Unauthorized("sessão bloqueada".into()))?;
+        // A retomada não pode ignorar a decisão tomada na sessão original:
+        // expiração, bloqueio ou nova autenticação exigem uma autorização nova.
+        let generation = self
+            .owner_access
+            .session_generation()?
+            .ok_or_else(|| TinaError::Unauthorized("sessão bloqueada".into()))?;
+        let authorized_generation = orchestration::store::plan_session_generation(
+            self.database.pool(),
+            &self.config.installation_id,
+            plan_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            TinaError::Unauthorized("plano sem registro da sessão que o autorizou".into())
+        })?;
+        if generation != authorized_generation {
+            return Err(TinaError::Unauthorized(
+                "sessão diferente da que autorizou o plano".into(),
+            ));
+        }
+        self.assert_plan_session(marker)?;
         let authorized = plan
             .authorized_fingerprint
-            .as_deref()
-            .unwrap_or(&plan.fingerprint)
-            .to_owned();
+            .ok_or_else(|| TinaError::Unauthorized("plano sem autorização registrada".into()))?;
         let cancelled = self.plan_cancel_signal(plan_id).subscribe();
         let summary = self
             .execute_plan(session_id, plan_id, &authorized, marker, cancelled)
@@ -1000,6 +1024,8 @@ impl TinaApp {
         marker: std::time::Instant,
         cancelled: watch::Receiver<bool>,
     ) -> Result<orchestration::executor::ExecutionSummary> {
+        // Nenhuma etapa é executada se a sessão mudou depois da decisão.
+        self.assert_plan_session(marker)?;
         let app = self;
         let resume_cancel = cancelled.clone();
         orchestration::executor::execute_authorized(
@@ -1197,6 +1223,48 @@ impl TinaApp {
     pub fn unlock_owner_for_test(&self) -> Result<()> {
         self.owner_access
             .unlock_for_test(self.config.security.session_timeout_seconds)
+    }
+
+    /// Resolve a empresa de um funcionário **dentro da instalação autenticada**.
+    ///
+    /// Um `employee_id` recebido do frontend nunca é suficiente para escolher o
+    /// escopo: ele é resolvido pela cadeia funcionário → cargo → departamento →
+    /// empresa → instalação. A falha é registrada como negação na auditoria da
+    /// própria instalação, sem revelar se o ID existe em outra instalação.
+    async fn owner_company_for_employee(&self, employee_id: &str, action: &str) -> Result<String> {
+        let pool = self.database.pool();
+        let installation_id = &self.config.installation_id;
+        let company_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT c.id
+            FROM employees e
+            JOIN positions p ON e.position_id = p.id
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.id = ? AND c.installation_id = ? AND c.status = 'active'
+            "#,
+        )
+        .bind(employee_id)
+        .bind(installation_id)
+        .fetch_optional(pool)
+        .await?;
+
+        match company_id {
+            Some(id) => Ok(id),
+            None => {
+                let _ = infra::audit::record_denied_owner_audit_write(
+                    pool,
+                    installation_id,
+                    "employee",
+                    employee_id,
+                    action,
+                )
+                .await;
+                Err(TinaError::Unauthorized(
+                    "Funcionário não encontrado".to_string(),
+                ))
+            }
+        }
     }
 
     /// Cria empresa com auditoria de autoria transacional
@@ -1424,23 +1492,9 @@ impl TinaApp {
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        // Obter company_id
-        let company_id: Option<String> = sqlx::query_scalar(
-            r#"
-            SELECT c.id
-            FROM employees e
-            JOIN positions p ON e.position_id = p.id
-            JOIN departments d ON p.department_id = d.id
-            JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
-            "#,
-        )
-        .bind(employee_id)
-        .fetch_optional(self.database.pool())
-        .await?;
-
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .owner_company_for_employee(employee_id, "supervisor_change")
+            .await?;
 
         infra::EmployeeRepository::new(self.database.pool())
             .update_supervisor_as_owner(
@@ -1488,23 +1542,9 @@ impl TinaApp {
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        // Obter company_id
-        let company_id: Option<String> = sqlx::query_scalar(
-            r#"
-            SELECT c.id
-            FROM employees e
-            JOIN positions p ON e.position_id = p.id
-            JOIN departments d ON p.department_id = d.id
-            JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
-            "#,
-        )
-        .bind(employee_id)
-        .fetch_optional(self.database.pool())
-        .await?;
-
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .owner_company_for_employee(employee_id, "employee_info_update")
+            .await?;
 
         infra::EmployeeRepository::new(self.database.pool())
             .update_info_as_owner(
@@ -1528,23 +1568,9 @@ impl TinaApp {
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        // Obter company_id
-        let company_id: Option<String> = sqlx::query_scalar(
-            r#"
-            SELECT c.id
-            FROM employees e
-            JOIN positions p ON e.position_id = p.id
-            JOIN departments d ON p.department_id = d.id
-            JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
-            "#,
-        )
-        .bind(employee_id)
-        .fetch_optional(self.database.pool())
-        .await?;
-
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .owner_company_for_employee(employee_id, "responsibilities_update")
+            .await?;
 
         infra::EmployeeRepository::new(self.database.pool())
             .update_responsibilities_as_owner(
@@ -1563,23 +1589,9 @@ impl TinaApp {
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        // Obter company_id
-        let company_id: Option<String> = sqlx::query_scalar(
-            r#"
-            SELECT c.id
-            FROM employees e
-            JOIN positions p ON e.position_id = p.id
-            JOIN departments d ON p.department_id = d.id
-            JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
-            "#,
-        )
-        .bind(employee_id)
-        .fetch_optional(self.database.pool())
-        .await?;
-
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .owner_company_for_employee(employee_id, "employee_deactivate")
+            .await?;
 
         infra::EmployeeRepository::new(self.database.pool())
             .deactivate_as_owner(employee_id, installation_id, owner_id, &company_id)
@@ -1614,23 +1626,9 @@ impl TinaApp {
 
         let owner_id = &self.config.owner_uuid;
 
-        // Obter company_id
-        let company_id: Option<String> = sqlx::query_scalar(
-            r#"
-            SELECT c.id
-            FROM employees e
-            JOIN positions p ON e.position_id = p.id
-            JOIN departments d ON p.department_id = d.id
-            JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
-            "#,
-        )
-        .bind(employee_id)
-        .fetch_optional(self.database.pool())
-        .await?;
-
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .owner_company_for_employee(employee_id, "position_change")
+            .await?;
 
         infra::EmployeeRepository::new(self.database.pool())
             .change_position_with_owner_as_owner(
@@ -1650,23 +1648,9 @@ impl TinaApp {
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        // Obter company_id
-        let company_id: Option<String> = sqlx::query_scalar(
-            r#"
-            SELECT c.id
-            FROM employees e
-            JOIN positions p ON e.position_id = p.id
-            JOIN departments d ON p.department_id = d.id
-            JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ?
-            "#,
-        )
-        .bind(employee_id)
-        .fetch_optional(self.database.pool())
-        .await?;
-
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .owner_company_for_employee(employee_id, "employee_reactivate")
+            .await?;
 
         infra::EmployeeRepository::new(self.database.pool())
             .reactivate_as_owner(employee_id, installation_id, owner_id, &company_id)

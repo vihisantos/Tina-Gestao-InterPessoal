@@ -879,6 +879,50 @@ beta_features = true
     }
 
     #[tokio::test]
+    async fn ambiguous_installation_without_config_id_fails_closed() {
+        let dir = unique_temp_dir("ambiguous-installation");
+        let db_path = dir.join("tina.db");
+        let pool = create_test_db(&db_path).await;
+        insert_installation(&pool, "inst-a", "owner-a").await;
+        insert_installation(&pool, "inst-b", "owner-b").await;
+        pool.close().await;
+
+        let config_path = dir.join("tina.toml");
+        let original = legacy_config_toml(&dir, &db_path, false, false);
+        std::fs::write(&config_path, &original).expect("write config");
+
+        let err = load_config_at(&config_path)
+            .await
+            .expect_err("múltiplas instalações sem installation_id são ambíguas");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ambiguidade de identidade"),
+            "unexpected error: {msg}"
+        );
+        let after = std::fs::read_to_string(&config_path).expect("read config");
+        assert_eq!(after, original, "config não pode ser sobrescrita");
+        assert!(backup_files(&config_path).is_empty());
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(false),
+            )
+            .await
+            .expect("open db");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installations")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(count, 2, "nenhuma instalação pode ser apagada");
+        pool.close().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn fails_on_invalid_toml_without_changes() {
         let dir = unique_temp_dir("invalid-toml");
         let config_path = dir.join("tina.toml");

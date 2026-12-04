@@ -118,18 +118,11 @@ pub async fn get_employee(
     let repo = db.employees();
     let installation_id = get_installation_id(&state);
 
+    // A consulta já nasce escopada: um ID de outra instalação não é lido.
     let employee = repo
-        .find_by_id(&employee_id)
+        .find_by_id_in_installation(&employee_id, &installation_id)
         .await
-        .map_err(|e| e.to_string())?;
-
-    if !repo
-        .belongs_to_installation(&employee_id, &installation_id)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        return Err("Funcionário não pertence à instalação atual".to_string());
-    }
+        .map_err(|_| "Funcionário não pertence à instalação atual".to_string())?;
 
     Ok(EmployeeDto::from(employee))
 }
@@ -152,7 +145,7 @@ pub async fn list_employees_by_company(
     }
 
     let employees = repo
-        .list_by_company(&company_id, false)
+        .list_by_company_in_installation(&company_id, &installation_id, false)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -177,7 +170,12 @@ pub async fn list_employees_by_department(
     }
 
     let employees = repo
-        .list_by_department(&department_id, false)
+        .list_by_department_in_installation(
+            &department_id,
+            &company_id_for_department(&db, &department_id, &installation_id).await?,
+            &installation_id,
+            false,
+        )
         .await
         .map_err(|e| e.to_string())?;
 
@@ -352,6 +350,29 @@ async fn department_belongs_to_installation(
     .map_err(|e| e.to_string())?;
 
     Ok(count > 0)
+}
+
+/// Obtém o `company_id` de um departamento já validado na instalação atual.
+async fn company_id_for_department(
+    db: &tina::AuthorizedOwnerDatabase<'_>,
+    department_id: &str,
+    installation_id: &str,
+) -> Result<String, String> {
+    let row: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT c.id
+        FROM departments d
+        JOIN companies c ON d.company_id = c.id
+        WHERE d.id = ? AND c.installation_id = ?
+        "#,
+    )
+    .bind(department_id)
+    .bind(installation_id)
+    .fetch_optional(db.pool())
+    .await
+    .map_err(|e| e.to_string())?;
+
+    row.ok_or_else(|| "Departamento não pertence à instalação atual".to_string())
 }
 
 /// Obtém o company_id de um funcionário via cadeia completa, validando instalação

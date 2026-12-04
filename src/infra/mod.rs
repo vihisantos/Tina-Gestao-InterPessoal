@@ -15,13 +15,19 @@ mod hierarchy;
 mod hr_contracts;
 mod hr_tools;
 mod installation;
+/// Compatibilidade explícita e auditável com a `001_initial.sql` de `d42d7e1`.
+pub mod legacy_001;
 /// Catálogo e testes sintéticos NVIDIA.
 pub mod nvidia_evaluation;
 mod position;
 mod redis;
+/// Validação de consistência entre journal de migrations e schema real.
+pub mod schema_guard;
 mod telemetry;
 /// Catálogo de aplicativos e controle de ferramentas por funcionário.
 pub mod tool_access;
+/// Preparação explícita do histórico append-only para a migration 023.
+pub mod upgrade_preflight;
 
 pub(crate) use audit::begin_owner_write;
 pub(crate) use audit::commit_owner_write;

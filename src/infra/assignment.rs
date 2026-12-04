@@ -48,11 +48,13 @@ impl From<AssignmentHistoryRecord> for AssignmentHistoryEntry {
 pub struct AssignmentRepository;
 
 impl AssignmentRepository {
-    /// Lê cargo e departamento atuais de um funcionário dentro da empresa.
+    /// Lê cargo e departamento atuais de um funcionário dentro da empresa
+    /// **e da instalação informada**.
     pub(crate) async fn current_assignment(
         conn: &mut SqliteConnection,
         employee_id: &str,
         company_id: &str,
+        installation_id: &str,
     ) -> Result<Option<(String, String)>> {
         let row: Option<(String, String)> = sqlx::query_as(
             r#"
@@ -60,50 +62,76 @@ impl AssignmentRepository {
             FROM employees e
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
-            WHERE e.id = ? AND d.company_id = ?
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.id = ? AND d.company_id = ? AND c.installation_id = ?
             "#,
         )
         .bind(employee_id)
         .bind(company_id)
+        .bind(installation_id)
         .fetch_optional(&mut *conn)
         .await?;
 
         Ok(row)
     }
 
-    /// Valida o novo cargo e retorna seu departamento.
+    /// Valida o novo cargo e retorna seu departamento, exigindo a mesma
+    /// empresa e a mesma instalação do funcionário.
     pub(crate) async fn active_position_department(
         conn: &mut SqliteConnection,
         position_id: &str,
         company_id: &str,
+        installation_id: &str,
     ) -> Result<Option<String>> {
         let department_id: Option<String> = sqlx::query_scalar(
             r#"
             SELECT p.department_id
             FROM positions p
             JOIN departments d ON p.department_id = d.id
-            WHERE p.id = ? AND p.status = 'active' AND d.status = 'active' AND d.company_id = ?
+            JOIN companies c ON d.company_id = c.id
+            WHERE p.id = ? AND p.status = 'active' AND d.status = 'active'
+              AND d.company_id = ? AND c.installation_id = ?
             "#,
         )
         .bind(position_id)
         .bind(company_id)
+        .bind(installation_id)
         .fetch_optional(&mut *conn)
         .await?;
 
         Ok(department_id)
     }
 
-    /// Atualiza o cargo atual. Retorna `false` se o funcionário não existir.
+    /// Atualiza o cargo atual apenas se o funcionário pertencer à empresa e
+    /// à instalação informadas.
     pub(crate) async fn update_position(
         conn: &mut SqliteConnection,
         employee_id: &str,
         new_position_id: &str,
+        company_id: &str,
+        installation_id: &str,
     ) -> Result<bool> {
         let result = sqlx::query(
-            "UPDATE employees SET position_id = ?, updated_at = datetime('now') WHERE id = ?",
+            r#"
+            UPDATE employees
+            SET position_id = ?, updated_at = datetime('now')
+            WHERE id = ?
+              AND EXISTS (
+                  SELECT 1
+                  FROM employees e
+                  JOIN positions p ON e.position_id = p.id
+                  JOIN departments d ON p.department_id = d.id
+                  JOIN companies c ON d.company_id = c.id
+                  WHERE e.id = employees.id
+                    AND d.company_id = ?
+                    AND c.installation_id = ?
+              )
+            "#,
         )
         .bind(new_position_id)
         .bind(employee_id)
+        .bind(company_id)
+        .bind(installation_id)
         .execute(&mut *conn)
         .await?;
 
@@ -114,6 +142,7 @@ impl AssignmentRepository {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_history(
         conn: &mut SqliteConnection,
+        installation_id: &str,
         employee_id: &str,
         previous_position_id: &str,
         new_position_id: &str,
@@ -125,13 +154,14 @@ impl AssignmentRepository {
         sqlx::query(
             r#"
             INSERT INTO employee_assignment_history
-                (id, employee_id, previous_position_id, new_position_id,
+                (id, installation_id, employee_id, previous_position_id, new_position_id,
                  previous_department_id, new_department_id,
                  reason, author_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
             "#,
         )
         .bind(Uuid::new_v4().to_string())
+        .bind(installation_id)
         .bind(employee_id)
         .bind(previous_position_id)
         .bind(new_position_id)
@@ -174,6 +204,38 @@ impl<'a> AssignmentService<'a> {
         reason: Option<&str>,
         author_id: Option<&str>,
     ) -> Result<PositionChange> {
+        // Chamadores sem sessão autenticada não informam instalação: ela é
+        // lida da empresa persistida, nunca confiada ao identificador recebido.
+        let installation_id: Option<String> =
+            sqlx::query_scalar("SELECT installation_id FROM companies WHERE id = ?")
+                .bind(company_id)
+                .fetch_optional(self.pool)
+                .await?;
+        let installation_id = installation_id.ok_or_else(|| {
+            TinaError::Unauthorized("empresa não encontrada ou fora da instalação".into())
+        })?;
+
+        self.change_position_in_installation(
+            employee_id,
+            company_id,
+            &installation_id,
+            new_position_id,
+            reason,
+            author_id,
+        )
+        .await
+    }
+
+    /// Variante que exige a instalação autenticada explicitamente.
+    pub(crate) async fn change_position_in_installation(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+        installation_id: &str,
+        new_position_id: &str,
+        reason: Option<&str>,
+        author_id: Option<&str>,
+    ) -> Result<PositionChange> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
@@ -182,6 +244,7 @@ impl<'a> AssignmentService<'a> {
                 &mut conn,
                 employee_id,
                 company_id,
+                installation_id,
                 new_position_id,
                 reason,
                 author_id,
@@ -205,26 +268,35 @@ impl<'a> AssignmentService<'a> {
         conn: &mut SqliteConnection,
         employee_id: &str,
         company_id: &str,
+        installation_id: &str,
         new_position_id: &str,
         reason: Option<&str>,
         author_id: Option<&str>,
     ) -> Result<PositionChange> {
         let (previous_position_id, previous_department_id) =
-            AssignmentRepository::current_assignment(conn, employee_id, company_id)
-                .await?
-                .ok_or_else(|| {
-                    TinaError::Other("Employee not found or doesn't belong to company".to_string())
-                })?;
+            AssignmentRepository::current_assignment(
+                conn,
+                employee_id,
+                company_id,
+                installation_id,
+            )
+            .await?
+            .ok_or_else(|| {
+                TinaError::Other("Employee not found or doesn't belong to company".to_string())
+            })?;
 
-        let new_department_id =
-            AssignmentRepository::active_position_department(conn, new_position_id, company_id)
-                .await?
-                .ok_or_else(|| {
-                    TinaError::Other(
-                        "Position not found, inactive, or doesn't belong to the same company"
-                            .to_string(),
-                    )
-                })?;
+        let new_department_id = AssignmentRepository::active_position_department(
+            conn,
+            new_position_id,
+            company_id,
+            installation_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            TinaError::Other(
+                "Position not found, inactive, or doesn't belong to the same company".to_string(),
+            )
+        })?;
 
         if previous_position_id == new_position_id {
             return Ok(PositionChange {
@@ -237,8 +309,14 @@ impl<'a> AssignmentService<'a> {
             });
         }
 
-        let updated =
-            AssignmentRepository::update_position(conn, employee_id, new_position_id).await?;
+        let updated = AssignmentRepository::update_position(
+            conn,
+            employee_id,
+            new_position_id,
+            company_id,
+            installation_id,
+        )
+        .await?;
 
         if !updated {
             return Err(TinaError::Other("Employee not found".to_string()));
@@ -246,6 +324,7 @@ impl<'a> AssignmentService<'a> {
 
         AssignmentRepository::insert_history(
             conn,
+            installation_id,
             employee_id,
             &previous_position_id,
             new_position_id,
@@ -273,6 +352,26 @@ impl<'a> AssignmentService<'a> {
         employee_id: &str,
         company_id: &str,
     ) -> Result<Vec<AssignmentHistoryEntry>> {
+        let installation_id: Option<String> =
+            sqlx::query_scalar("SELECT installation_id FROM companies WHERE id = ?")
+                .bind(company_id)
+                .fetch_optional(self.pool)
+                .await?;
+        let installation_id = installation_id.ok_or_else(|| {
+            TinaError::Unauthorized("empresa não encontrada ou fora da instalação".into())
+        })?;
+
+        self.history_in_installation(employee_id, company_id, &installation_id)
+            .await
+    }
+
+    /// Variante explícita para chamadores com sessão autenticada.
+    pub(crate) async fn history_in_installation(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+        installation_id: &str,
+    ) -> Result<Vec<AssignmentHistoryEntry>> {
         let rows: Vec<AssignmentHistoryRecord> = sqlx::query_as(
             r#"
             SELECT h.id, h.employee_id, h.previous_position_id, h.new_position_id,
@@ -282,12 +381,14 @@ impl<'a> AssignmentService<'a> {
             JOIN employees e ON e.id = h.employee_id
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
-            WHERE h.employee_id = ? AND d.company_id = ?
+            JOIN companies c ON d.company_id = c.id
+            WHERE h.employee_id = ? AND d.company_id = ? AND c.installation_id = ?
             ORDER BY h.created_at, h.rowid
             "#,
         )
         .bind(employee_id)
         .bind(company_id)
+        .bind(installation_id)
         .fetch_all(self.pool)
         .await?;
 
@@ -338,6 +439,7 @@ impl<'a> AssignmentService<'a> {
                 &mut tx,
                 employee_id,
                 company_id,
+                installation_id,
                 new_position_id,
                 reason,
                 Some(owner_uuid),
@@ -377,26 +479,35 @@ impl<'a> AssignmentService<'a> {
         conn: &mut SqliteConnection,
         employee_id: &str,
         company_id: &str,
+        installation_id: &str,
         new_position_id: &str,
         reason: Option<&str>,
         author_id: Option<&str>,
     ) -> Result<PositionChange> {
         let (previous_position_id, previous_department_id) =
-            AssignmentRepository::current_assignment(conn, employee_id, company_id)
-                .await?
-                .ok_or_else(|| {
-                    TinaError::Other("Employee not found or doesn't belong to company".to_string())
-                })?;
+            AssignmentRepository::current_assignment(
+                conn,
+                employee_id,
+                company_id,
+                installation_id,
+            )
+            .await?
+            .ok_or_else(|| {
+                TinaError::Other("Employee not found or doesn't belong to company".to_string())
+            })?;
 
-        let new_department_id =
-            AssignmentRepository::active_position_department(conn, new_position_id, company_id)
-                .await?
-                .ok_or_else(|| {
-                    TinaError::Other(
-                        "Position not found, inactive, or doesn't belong to the same company"
-                            .to_string(),
-                    )
-                })?;
+        let new_department_id = AssignmentRepository::active_position_department(
+            conn,
+            new_position_id,
+            company_id,
+            installation_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            TinaError::Other(
+                "Position not found, inactive, or doesn't belong to the same company".to_string(),
+            )
+        })?;
 
         if previous_position_id == new_position_id {
             return Ok(PositionChange {
@@ -409,8 +520,14 @@ impl<'a> AssignmentService<'a> {
             });
         }
 
-        let updated =
-            AssignmentRepository::update_position(conn, employee_id, new_position_id).await?;
+        let updated = AssignmentRepository::update_position(
+            conn,
+            employee_id,
+            new_position_id,
+            company_id,
+            installation_id,
+        )
+        .await?;
 
         if !updated {
             return Err(TinaError::Other("Employee not found".to_string()));
@@ -418,6 +535,7 @@ impl<'a> AssignmentService<'a> {
 
         AssignmentRepository::insert_history(
             conn,
+            installation_id,
             employee_id,
             &previous_position_id,
             new_position_id,

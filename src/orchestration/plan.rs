@@ -15,6 +15,7 @@ use crate::error::{Result, TinaError};
 use crate::orchestration::calls::ToolCall;
 
 use super::dependencies::{symbolic_references, topological_order, validate_against_database};
+use super::{PROPOSAL_APPROVED, RESULT_CREATED};
 
 /// Limites padrão aplicados a cada plano persistido.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -394,11 +395,14 @@ pub fn plan_card(plan: &ToolPlan, steps: &[PlanStep]) -> PlanCard {
 pub fn result_map(steps: &[PlanStep]) -> HashMap<String, Value> {
     steps
         .iter()
+        .filter(|step| step.state == "executed")
         .filter_map(|step| {
-            step.result_json
-                .as_ref()
-                .and_then(|json| serde_json::from_str::<Value>(json).ok())
-                .map(|value| (step.tool_call_id.clone(), value))
+            let value: Value = serde_json::from_str(step.result_json.as_deref()?).ok()?;
+            let effective = value
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status == PROPOSAL_APPROVED || status == RESULT_CREATED);
+            effective.then_some((step.tool_call_id.clone(), value))
         })
         .collect()
 }

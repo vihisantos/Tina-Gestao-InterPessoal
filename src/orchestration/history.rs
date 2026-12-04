@@ -57,10 +57,7 @@ pub async fn append_tool_result_message(
     tool_call_id: &str,
     result: &Value,
 ) -> Result<ChatMessage> {
-    let mut content = result.to_string();
-    if content.len() > 100_000 {
-        content.truncate(100_000);
-    }
+    let content = tool_result_content(result);
     insert_message(
         pool,
         installation,
@@ -70,6 +67,57 @@ pub async fn append_tool_result_message(
         None,
     )
     .await
+}
+
+/// Atualiza o resultado de uma etapa que havia sido pausada para aprovação.
+///
+/// A retomada não deve duplicar a mensagem `role: tool` da mesma chamada: o
+/// payload NIM espera um resultado por `tool_call_id`.
+pub async fn update_tool_result_message(
+    pool: &SqlitePool,
+    installation: &str,
+    session: &str,
+    message_id: &str,
+    result: &Value,
+) -> Result<ChatMessage> {
+    let content = tool_result_content(result);
+    let mut tx = pool.begin().await?;
+    // `session_id` faz parte da chave: uma mensagem de outra sessão (ou de
+    // outra instalação) nunca pode ser reescrita por esta execução.
+    let updated = sqlx::query(
+        "UPDATE chat_messages SET content=? WHERE id=? AND installation_id=? \
+         AND session_id=? AND tool_call_id IS NOT NULL",
+    )
+    .bind(&content)
+    .bind(message_id)
+    .bind(installation)
+    .bind(session)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(TinaError::Other(
+            "mensagem de resultado da ferramenta não encontrada na sessão".into(),
+        ));
+    }
+    let message = sqlx::query_as::<_, ChatMessage>(
+        "SELECT id,role,content,created_at,tool_call_id,tool_calls_json FROM chat_messages \
+         WHERE id=? AND installation_id=? AND session_id=? AND tool_call_id IS NOT NULL",
+    )
+    .bind(message_id)
+    .bind(installation)
+    .bind(session)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(message)
+}
+
+fn tool_result_content(result: &Value) -> String {
+    let mut content = result.to_string();
+    if content.len() > 100_000 {
+        content.truncate(100_000);
+    }
+    content
 }
 
 async fn insert_message(

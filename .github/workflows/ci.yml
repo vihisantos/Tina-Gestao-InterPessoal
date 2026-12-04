@@ -100,6 +100,34 @@ jobs:
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
 
+  rust-native:
+    name: Rust native validation (Windows)
+    # O projeto é Windows-only (cofre nativo e Tauri). A validação Rust precisa
+    # rodar em Windows; Ubuntu continua apenas com governança e formatação.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Check Rust workspace
+        run: cargo +stable check --workspace --locked
+
+      - name: Check Rust examples and test targets
+        run: cargo +stable check --workspace --all-targets --locked
+
+      - name: Test Rust workspace
+        run: cargo +stable test --workspace --locked
+
+      - name: Build Tauri desktop binary
+        run: cargo +stable build -p tina-desktop --locked
+
   frontend:
     name: Svelte frontend validation
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

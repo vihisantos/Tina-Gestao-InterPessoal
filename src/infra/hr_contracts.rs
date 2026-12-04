@@ -94,6 +94,7 @@ pub(super) async fn propose(
     session: &str,
     user: &str,
     input: &str,
+    plan_id: Option<&str>,
 ) -> Result<ChatMessage> {
     let a = parse(input)?;
     let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
@@ -131,11 +132,11 @@ pub(super) async fn propose(
     );
     let response = assistant(tx, installation, session,
         "Preparei uma minuta de contrato operacional. Posso salvá-la para avaliação? Isso ainda não contrata o funcionário.").await?;
-    sqlx::query("INSERT INTO chat_contract_drafts(id,installation_id,session_id,user_message_id,proposal_message_id,company_id,company_name,organization_kind,department_id,department_name,position_id,position_name,name,description,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO chat_contract_drafts(id,installation_id,session_id,user_message_id,proposal_message_id,company_id,company_name,organization_kind,department_id,department_name,position_id,position_name,name,description,reason,plan_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
         .bind(&response.id).bind(company_id).bind(company_name).bind(&a.organization_kind)
         .bind(department_id).bind(department_name).bind(position_id).bind(position_name)
-        .bind(&a.name).bind(description).bind(&a.reason).execute(&mut **tx).await?;
+        .bind(&a.name).bind(description).bind(&a.reason).bind(plan_id).execute(&mut **tx).await?;
     Ok(response)
 }
 

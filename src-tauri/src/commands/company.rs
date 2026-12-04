@@ -71,18 +71,11 @@ pub async fn get_company(
     let repo = db.companies();
     let installation_id = get_installation_id(&state);
 
+    // A leitura já nasce escopada: nunca carrega uma empresa de outra instalação.
     let company = repo
-        .find_by_id(&company_id)
+        .find_by_id_in_installation(&company_id, &installation_id)
         .await
-        .map_err(|e| e.to_string())?;
-
-    if !repo
-        .belongs_to_installation(&company.id, &installation_id)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        return Err("Empresa não pertence à instalação atual".to_string());
-    }
+        .map_err(|_| "Empresa não pertence à instalação atual".to_string())?;
 
     Ok(CompanyDto::from(company))
 }

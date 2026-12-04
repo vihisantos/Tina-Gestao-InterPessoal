@@ -84,6 +84,7 @@ pub(super) async fn propose_position(
     session: &str,
     user: &str,
     input: &str,
+    plan_id: Option<&str>,
 ) -> Result<ChatMessage> {
     let args = parse(input)?;
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -99,11 +100,17 @@ pub(super) async fn propose_position(
             "Não encontrei um departamento ativo e inequívoco nessa organização. Precisamos identificar o destino antes de criar um cargo.").await;
     }
     let (company_id, company_name, department_id, department_name) = target.unwrap();
-    let existing: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM positions WHERE department_id=?")
-            .bind(department_id)
-            .fetch_all(&mut **tx)
-            .await?;
+    let existing: Vec<String> = sqlx::query_scalar(
+        "SELECT p.name FROM positions p \
+         JOIN departments d ON d.id=p.department_id \
+         JOIN companies c ON c.id=d.company_id \
+         WHERE p.department_id=? AND c.id=? AND c.installation_id=?",
+    )
+    .bind(department_id)
+    .bind(company_id)
+    .bind(installation)
+    .fetch_all(&mut **tx)
+    .await?;
     if existing
         .iter()
         .any(|name| name.to_lowercase() == args.name.to_lowercase())
@@ -113,11 +120,11 @@ pub(super) async fn propose_position(
     }
     let response = assistant(tx, installation, session,
         "Identifiquei uma necessidade de RH. Posso criar este cargo? Isso não contrata um agente nem concede permissões.").await?;
-    sqlx::query("INSERT INTO chat_position_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,company_id,company_name,organization_kind,department_id,department_name,name,level,description,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO chat_position_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,company_id,company_name,organization_kind,department_id,department_name,name,level,description,reason,plan_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
         .bind(&response.id).bind(company_id).bind(company_name).bind(&args.organization_kind)
         .bind(department_id).bind(department_name).bind(&args.name).bind(args.level)
-        .bind(&args.description).bind(&args.reason).execute(&mut **tx).await?;
+        .bind(&args.description).bind(&args.reason).bind(plan_id).execute(&mut **tx).await?;
     Ok(response)
 }
 
@@ -144,11 +151,17 @@ pub(super) async fn decide_position(
     let p: StoredPosition = sqlx::query_as("SELECT company_id,company_name,organization_kind,department_id,department_name,name,level,description FROM chat_position_proposals WHERE id=? AND installation_id=? AND session_id=? AND lifecycle_status='pending'")
         .bind(proposal).bind(installation).bind(session).fetch_one(&mut *tx).await?;
     let (status, entity, content) = if approved {
-        let names: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM positions WHERE department_id=?")
-                .bind(&p.department_id)
-                .fetch_all(&mut *tx)
-                .await?;
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT p.name FROM positions p \
+             JOIN departments d ON d.id=p.department_id \
+             JOIN companies c ON c.id=d.company_id \
+             WHERE p.department_id=? AND c.id=? AND c.installation_id=?",
+        )
+        .bind(&p.department_id)
+        .bind(&p.company_id)
+        .bind(installation)
+        .fetch_all(&mut *tx)
+        .await?;
         if names
             .iter()
             .any(|name| name.to_lowercase() == p.name.to_lowercase())

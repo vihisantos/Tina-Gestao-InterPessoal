@@ -60,36 +60,12 @@ pub async fn list_positions(
         .owner_database(tina::core::authorization::Operation::Read)
         .map_err(|e| e.to_string())?;
     let pos_repo = db.positions();
-    let dept_repo = db.departments();
     let installation_id = get_installation_id(&state);
 
-    let company_repo = db.companies();
-    let companies = company_repo
-        .list_by_installation(&installation_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|c| c.id)
-        .collect::<Vec<_>>();
-
-    let mut found = false;
-    for company_id in companies {
-        if dept_repo
-            .belongs_to_company(&department_id, &company_id)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            found = true;
-            break;
-        }
-    }
-
-    if !found {
-        return Err("Departamento não pertence à instalação atual".to_string());
-    }
-
+    // A consulta já carrega somente cargos cuja cadeia termina na instalação
+    // autenticada; um department_id de outra instalação resulta em lista vazia.
     let positions = pos_repo
-        .list_by_department(&department_id)
+        .list_by_department_in_installation(&department_id, &installation_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -106,38 +82,13 @@ pub async fn get_position(
         .owner_database(tina::core::authorization::Operation::Read)
         .map_err(|e| e.to_string())?;
     let pos_repo = db.positions();
-    let company_repo = db.companies();
     let installation_id = get_installation_id(&state);
 
+    // A leitura já nasce escopada via cargo → departamento → empresa → instalação.
     let pos = pos_repo
-        .find_by_id(&position_id)
+        .find_by_id_in_installation(&position_id, &installation_id)
         .await
-        .map_err(|e| e.to_string())?;
-
-    // Verificar se alguma empresa da instalação tem este cargo (via cadeia)
-    let companies = company_repo
-        .list_by_installation(&installation_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|c| c.id)
-        .collect::<Vec<_>>();
-
-    let mut found = false;
-    for company_id in companies {
-        if pos_repo
-            .belongs_to_company(&position_id, &company_id)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            found = true;
-            break;
-        }
-    }
-
-    if !found {
-        return Err("Cargo não pertence à instalação atual".to_string());
-    }
+        .map_err(|_| "Cargo não pertence à instalação atual".to_string())?;
 
     Ok(PositionDto::from(pos))
 }
@@ -169,17 +120,12 @@ pub async fn update_position(
     position_id: String,
     request: UpdatePositionRequest,
 ) -> Result<(), String> {
+    // Nome e descrição precisam ser gravados na mesma transação: duas
+    // autorações separadas poderiam deixar apenas o nome alterado.
     state
-        .owner_update_position_name(&position_id, &request.name)
+        .owner_update_position_details(&position_id, &request.name, request.description.as_deref())
         .await
-        .map_err(|e| e.to_string())?;
-
-    state
-        .owner_update_position_description(&position_id, request.description.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 /// Archiva um cargo (não pode ter funcionários ativos) - com auditoria de autoria transacional

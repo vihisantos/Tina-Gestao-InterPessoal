@@ -179,8 +179,10 @@ pub(super) async fn assistant(
     sqlx::query("UPDATE chat_sessions SET updated_at = datetime('now') WHERE id = ? AND installation_id = ?")
         .bind(session).bind(installation).execute(&mut **tx).await?;
     Ok(
-        sqlx::query_as("SELECT id, role, content, created_at, tool_call_id, tool_calls_json FROM chat_messages WHERE id = ?")
+        sqlx::query_as("SELECT id, role, content, created_at, tool_call_id, tool_calls_json FROM chat_messages WHERE id = ? AND installation_id = ? AND session_id = ?")
             .bind(id)
+            .bind(installation)
+            .bind(session)
             .fetch_one(&mut **tx)
             .await?,
     )
@@ -391,18 +393,21 @@ pub(crate) async fn propose(
             "mensagem de origem indisponível".into(),
         ));
     }
-    let response = propose_in(&mut tx, installation, session, user, name, arguments).await?;
+    let response = propose_in(&mut tx, installation, session, user, name, arguments, None).await?;
     tx.commit().await?;
     Ok(response)
 }
 
 /// Caminho do orquestrador: a origem foi validada quando o plano imutável foi
 /// criado, então etapas posteriores não precisam ser a mensagem mais recente.
+/// `plan_id` vincula a proposta ao plano para que seu cancelamento invalide
+/// todas as propostas pendentes correspondentes.
 pub(crate) async fn propose_for_plan(
     pool: &SqlitePool,
     installation: &str,
     session: &str,
     user: &str,
+    plan_id: &str,
     name: &str,
     arguments: &str,
 ) -> Result<ChatMessage> {
@@ -420,7 +425,16 @@ pub(crate) async fn propose_for_plan(
             "mensagem de origem indisponível".into(),
         ));
     }
-    let response = propose_in(&mut tx, installation, session, user, name, arguments).await?;
+    let response = propose_in(
+        &mut tx,
+        installation,
+        session,
+        user,
+        name,
+        arguments,
+        Some(plan_id),
+    )
+    .await?;
     tx.commit().await?;
     Ok(response)
 }
@@ -432,19 +446,38 @@ async fn propose_in(
     user: &str,
     name: &str,
     arguments: &str,
+    plan_id: Option<&str>,
 ) -> Result<ChatMessage> {
     if name == "create_organization" {
         let args = parse_organization(arguments)?;
-        return propose_organization(tx, installation, session, user, &args).await;
+        return propose_organization(tx, installation, session, user, &args, plan_id).await;
     }
     if super::tool_access::is_management(name) {
-        return super::tool_access::propose(tx, installation, session, user, name, arguments).await;
+        return super::tool_access::propose(
+            tx,
+            installation,
+            session,
+            user,
+            name,
+            arguments,
+            plan_id,
+        )
+        .await;
     }
     if name == "generate_contract" {
-        return super::hr_contracts::propose(tx, installation, session, user, arguments).await;
+        return super::hr_contracts::propose(tx, installation, session, user, arguments, plan_id)
+            .await;
     }
     if name == "create_position" {
-        return super::hr_tools::propose_position(tx, installation, session, user, arguments).await;
+        return super::hr_tools::propose_position(
+            tx,
+            installation,
+            session,
+            user,
+            arguments,
+            plan_id,
+        )
+        .await;
     }
     let args = parse(name, arguments)?;
     let organizations: Vec<(String, String)> = sqlx::query_as(
@@ -466,7 +499,7 @@ async fn propose_in(
                     args.name
                 ),
             };
-            return propose_organization(tx, installation, session, user, &personal).await;
+            return propose_organization(tx, installation, session, user, &personal, plan_id).await;
         }
         let message = if args.organization_kind == "personal" {
             "Não encontrei uma organização pessoal ativa correspondente. Cadastre sua organização Pessoal na área Organizações antes de criar o departamento."
@@ -476,11 +509,15 @@ async fn propose_in(
         return assistant(tx, installation, session, message).await;
     }
     let (company_id, company_name) = organization.unwrap();
-    let existing: Vec<(String, String)> =
-        sqlx::query_as("SELECT name,code FROM departments WHERE company_id = ?")
-            .bind(company_id)
-            .fetch_all(&mut **tx)
-            .await?;
+    let existing: Vec<(String, String)> = sqlx::query_as(
+        "SELECT d.name,d.code FROM departments d \
+         JOIN companies c ON c.id=d.company_id \
+         WHERE d.company_id = ? AND c.installation_id = ?",
+    )
+    .bind(company_id)
+    .bind(installation)
+    .fetch_all(&mut **tx)
+    .await?;
     if existing.iter().any(|(name, code)| {
         name.to_lowercase() == args.name.to_lowercase() || code.eq_ignore_ascii_case(&args.code)
     }) {
@@ -496,10 +533,10 @@ async fn propose_in(
     let response = assistant(tx, installation, session,
         "Identifiquei uma possibilidade de organização. Posso criar este departamento? Revise a proposta e confirme ou recuse. Ainda não criei nada.").await?;
     // O gatilho da migration 019 marca a proposta anterior como `superseded`.
-    sqlx::query("INSERT INTO chat_department_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,company_id,company_name,organization_kind,name,code,description,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO chat_department_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,company_id,company_name,organization_kind,name,code,description,reason,plan_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
         .bind(&response.id).bind(company_id).bind(company_name).bind(&args.organization_kind)
-        .bind(&args.name).bind(&args.code).bind(&args.description).bind(&args.reason).execute(&mut **tx).await?;
+        .bind(&args.name).bind(&args.code).bind(&args.description).bind(&args.reason).bind(plan_id).execute(&mut **tx).await?;
     Ok(response)
 }
 
@@ -509,6 +546,7 @@ async fn propose_organization(
     session: &str,
     user: &str,
     args: &OrganizationArgs,
+    plan_id: Option<&str>,
 ) -> Result<ChatMessage> {
     let existing: Vec<(String, String)> =
         sqlx::query_as("SELECT name,kind FROM companies WHERE installation_id = ?")
@@ -531,10 +569,10 @@ async fn propose_organization(
     let response = assistant(tx, installation, session,
         "Identifiquei uma oportunidade de organizar melhor sua rotina ou operação. Posso criar esta organização? Confira o motivo e os dados antes de autorizar.").await?;
     // O gatilho da migration 019 marca a proposta anterior como `superseded`.
-    sqlx::query("INSERT INTO chat_organization_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,name,organization_kind,reason) VALUES (?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO chat_organization_proposals(id,installation_id,session_id,user_message_id,proposal_message_id,name,organization_kind,reason,plan_id) VALUES (?,?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(installation).bind(session).bind(user)
         .bind(&response.id).bind(&args.name).bind(&args.organization_kind).bind(&args.reason)
-        .execute(&mut **tx).await?;
+        .bind(plan_id).execute(&mut **tx).await?;
     Ok(response)
 }
 
@@ -640,11 +678,15 @@ pub(crate) async fn decide(
     let content;
     let entity_id;
     if approved {
-        let existing: Vec<(String, String)> =
-            sqlx::query_as("SELECT name,code FROM departments WHERE company_id = ?")
-                .bind(&p.company_id)
-                .fetch_all(&mut *tx)
-                .await?;
+        let existing: Vec<(String, String)> = sqlx::query_as(
+            "SELECT d.name,d.code FROM departments d \
+             JOIN companies c ON c.id=d.company_id \
+             WHERE d.company_id = ? AND c.installation_id = ?",
+        )
+        .bind(&p.company_id)
+        .bind(installation)
+        .fetch_all(&mut *tx)
+        .await?;
         if existing.iter().any(|(name, code)| {
             name.to_lowercase() == p.name.to_lowercase() || code.eq_ignore_ascii_case(&p.code)
         }) {
@@ -830,6 +872,82 @@ pub(crate) async fn cancel(
     }
     commit_owner_write(tx, installation).await?;
     Ok(response)
+}
+
+/// Cancela, na mesma transação do plano, todas as propostas pendentes geradas
+/// por ele. Propostas sem `plan_id` (legadas ou independentes) são preservadas.
+///
+/// O `lifecycle_status` passa a `cancelled`: qualquer endpoint de decisão
+/// recusa aprovação posterior, e o resultado da etapa deixa de ser disponível
+/// ao orquestrador. A operação é idempotente porque só afeta linhas pendentes.
+pub(crate) async fn cancel_plan_proposals_in(
+    tx: &mut Transaction<'_, Sqlite>,
+    installation: &str,
+    owner: &str,
+    session: &str,
+    plan_id: &str,
+    reason: &str,
+) -> Result<Vec<String>> {
+    const TABLES: [&str; 5] = [
+        "chat_department_proposals",
+        "chat_organization_proposals",
+        "chat_position_proposals",
+        "chat_tool_access_proposals",
+        "chat_contract_drafts",
+    ];
+    let mut cancelled = Vec::new();
+    for table in TABLES {
+        let sql = format!(
+            "SELECT id FROM {table} WHERE installation_id=? AND session_id=? \
+             AND plan_id=? AND lifecycle_status='pending' ORDER BY rowid"
+        );
+        let ids: Vec<String> = sqlx::query_scalar(&sql)
+            .bind(installation)
+            .bind(session)
+            .bind(plan_id)
+            .fetch_all(&mut **tx)
+            .await?;
+        for id in ids {
+            let response = assistant(
+                tx,
+                installation,
+                session,
+                &format!("Proposta cancelada junto com o plano: {reason}. Nada foi criado."),
+            )
+            .await?;
+            let sql = format!(
+                "UPDATE {table} SET status='rejected', lifecycle_status='cancelled', \
+                 result_message_id=?, decided_at=datetime('now'), cancelled_at=datetime('now'), \
+                 cancel_reason=?, updated_at=datetime('now') \
+                 WHERE id=? AND installation_id=? AND session_id=? AND plan_id=? \
+                 AND lifecycle_status='pending'"
+            );
+            let updated = sqlx::query(&sql)
+                .bind(&response.id)
+                .bind(reason)
+                .bind(&id)
+                .bind(installation)
+                .bind(session)
+                .bind(plan_id)
+                .execute(&mut **tx)
+                .await?;
+            if updated.rows_affected() != 1 {
+                return Err(TinaError::Validation(
+                    "proposta do plano não está mais pendente; cancelamento abortado".into(),
+                ));
+            }
+            sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,'tool',?,'cancel_plan_proposal','success','owner',?,?)")
+                .bind(Uuid::new_v4().to_string())
+                .bind(installation)
+                .bind(&id)
+                .bind(owner)
+                .bind(json!({"plan_id": plan_id, "session_id": session, "reason": reason}).to_string())
+                .execute(&mut **tx)
+                .await?;
+            cancelled.push(id);
+        }
+    }
+    Ok(cancelled)
 }
 
 #[cfg(test)]

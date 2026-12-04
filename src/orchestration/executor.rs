@@ -19,6 +19,7 @@ use super::dependencies::resolve_arguments;
 use super::history;
 use super::plan::{result_map, ToolPlan};
 use super::store;
+use super::PROPOSAL_PENDING;
 
 /// Resultado agregado da execução de um plano.
 #[derive(Debug, Clone)]
@@ -94,21 +95,49 @@ where
         if matches!(step.state.as_str(), "executed" | "skipped" | "cancelled") {
             continue;
         }
+        // `skip_dependents` pode ter marcado esta etapa durante esta mesma
+        // passagem, enquanto `steps` ainda é o snapshot inicial. Não a
+        // reclamamos agora; ela poderá ser tentada em uma execução posterior.
+        if skipped.iter().any(|id| id == &step.tool_call_id) {
+            continue;
+        }
         if !store::claim_step(pool, installation, plan_id, &step.id).await? {
             continue;
         }
-        let outcome =
-            execute_step(pool, installation, owner_id, session, &plan, step, &results).await;
+        let outcome = execute_step(
+            pool,
+            installation,
+            session,
+            &plan,
+            step,
+            &results,
+            &mut check_session,
+        )
+        .await;
         match outcome {
             Ok(result) => {
-                let message = history::append_tool_result_message(
-                    pool,
-                    installation,
-                    session,
-                    &step.tool_call_id,
-                    &result,
-                )
-                .await?;
+                // Uma etapa pausada para aprovação já tem mensagem de resultado:
+                // a retomada atualiza essa mensagem em vez de duplicar o tool
+                // result enviado ao modelo.
+                let message = if let Some(existing) = step.result_message_id.as_deref() {
+                    history::update_tool_result_message(
+                        pool,
+                        installation,
+                        session,
+                        existing,
+                        &result,
+                    )
+                    .await?
+                } else {
+                    history::append_tool_result_message(
+                        pool,
+                        installation,
+                        session,
+                        &step.tool_call_id,
+                        &result,
+                    )
+                    .await?
+                };
                 if result.get("status").and_then(Value::as_str) == Some("pending") {
                     store::pause_step_for_approval(
                         pool,
@@ -119,8 +148,7 @@ where
                         &message.id,
                     )
                     .await?;
-                    store::pause_plan_for_approval(pool, installation, session, plan_id)
-                        .await?;
+                    store::pause_plan_for_approval(pool, installation, session, plan_id).await?;
                     let paused_plan = store::load_plan(pool, installation, session, plan_id)
                         .await?
                         .ok_or_else(|| TinaError::Other("plano não encontrado ao pausar".into()))?;
@@ -152,14 +180,28 @@ where
                     "tool_call_id": step.tool_call_id,
                     "error": message
                 });
-                let recorded = history::append_tool_result_message(
-                    pool,
-                    installation,
-                    session,
-                    &step.tool_call_id,
-                    &result,
-                )
-                .await?;
+                // Uma falha após pausa (por exemplo, proposta recusada) ou uma
+                // nova tentativa atualiza a mensagem existente. Só a primeira
+                // falha cria mensagem, evitando duplicatas no histórico NIM.
+                let recorded = if let Some(existing) = step.result_message_id.as_deref() {
+                    history::update_tool_result_message(
+                        pool,
+                        installation,
+                        session,
+                        existing,
+                        &result,
+                    )
+                    .await?
+                } else {
+                    history::append_tool_result_message(
+                        pool,
+                        installation,
+                        session,
+                        &step.tool_call_id,
+                        &result,
+                    )
+                    .await?
+                };
                 store::fail_step(pool, installation, plan_id, &step.id, &message).await?;
                 store::record_failed_result(
                     pool,
@@ -180,10 +222,8 @@ where
                 .await?;
                 skipped.extend(blocked.into_iter().filter(|id| id != &step.tool_call_id));
                 failed.push(step.tool_call_id.clone());
-                results.insert(
-                    step.tool_call_id.clone(),
-                    json!({"status": "failed", "error": message}),
-                );
+                // Nenhum resultado utilizável é publicado para uma etapa falha:
+                // referências simbólicas não podem resolver efeitos não efetivados.
                 store::record_event(
                     pool,
                     plan_id,
@@ -241,54 +281,64 @@ where
 async fn execute_step(
     pool: &SqlitePool,
     installation: &str,
-    owner_id: &str,
     session: &str,
     plan: &ToolPlan,
     step: &super::plan::PlanStep,
     results: &HashMap<String, Value>,
+    check_session: &mut impl FnMut() -> Result<()>,
 ) -> Result<Value> {
     let arguments = resolve_arguments(&step.arguments_json, results)?;
-    let response = if let Some(message_id) = &step.proposal_message_id {
-        ChatMessage {
-            id: message_id.clone(),
-            role: "assistant".into(),
-            content: String::new(),
-            created_at: String::new(),
-            tool_call_id: None,
-            tool_calls_json: None,
-        }
-    } else {
-        let created = chat_tools::propose_for_plan(
-            pool,
-            installation,
-            session,
-            &plan.user_message_id,
-            &step.tool_name,
-            &arguments,
-        )
-        .await?;
-        store::set_step_proposal_message(pool, installation, &plan.id, &step.id, &created.id)
-            .await?;
-        created
-    };
-    let Some((proposal_id, mut result)) =
-        store::proposal_result(pool, installation, session, &response.id).await?
-    else {
-        return Ok(json!({
-            "status": "no_proposal",
-            "tool_call_id": step.tool_call_id,
-            "message_id": response.id,
-            "content": response.content
-        }));
-    };
-    if result.get("status").and_then(Value::as_str) == Some("pending") {
-        // A plan step may prepare a proposal, but it must never self-approve
-        // an owner-controlled side effect. Leave the proposal pending so the
-        // authenticated owner can decide through the explicit approval path.
+    if let Some(message_id) = &step.proposal_message_id {
+        // Uma etapa pausada só continua quando a proposta vinculada foi
+        // efetivada pelo proprietário. Estados recusado/cancelado/substituído
+        // falham aqui: não viram `executed`, não alimentam `@id.campo` e não
+        // liberam dependentes.
         check_session()?;
-        result["requires_owner_approval"] = Value::Bool(true);
+        let Some((_, mut result)) =
+            store::staged_proposal_result(pool, installation, session, message_id).await?
+        else {
+            return Ok(json!({
+                "status": "pending",
+                "tool_call_id": step.tool_call_id,
+                "message_id": message_id,
+                "requires_owner_approval": true
+            }));
+        };
+        result["tool_call_id"] = Value::String(step.tool_call_id.clone());
         return Ok(result);
     }
+    let created = chat_tools::propose_for_plan(
+        pool,
+        installation,
+        session,
+        &plan.user_message_id,
+        &plan.id,
+        &step.tool_name,
+        &arguments,
+    )
+    .await?;
+    let Some((_, mut result)) =
+        store::proposal_result(pool, installation, session, &created.id).await?
+    else {
+        // Nenhuma proposta foi criada (alvo ambíguo, duplicidade, etc.). Isso
+        // não é sucesso: a etapa falha e os dependentes são bloqueados. Não
+        // vinculamos a mensagem auxiliar como proposta, para que uma tentativa
+        // posterior possa propor novamente quando o alvo estiver disponível.
+        return Err(TinaError::ToolError(format!(
+            "nenhuma proposta foi criada para a etapa: {}",
+            created.content
+        )));
+    };
+    if result.get("status").and_then(Value::as_str) != Some(PROPOSAL_PENDING) {
+        return Err(TinaError::ToolError(
+            "status desconhecido na proposta criada; nenhum efeito foi autorizado".into(),
+        ));
+    }
+    // Somente uma proposta pendente é vinculada à etapa. A decisão continua
+    // exclusiva do proprietário autenticado; a etapa nunca se autoaprova.
+    check_session()?;
+    store::set_step_proposal_message(pool, installation, &plan.id, &step.id, &created.id).await?;
+    result["requires_owner_approval"] = Value::Bool(true);
     result["tool_call_id"] = Value::String(step.tool_call_id.clone());
     Ok(result)
 }

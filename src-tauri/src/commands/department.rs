@@ -70,7 +70,7 @@ pub async fn list_departments(
     }
 
     let depts = dept_repo
-        .list_by_company(&company_id)
+        .list_by_company_in_installation(&company_id, &installation_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -89,36 +89,11 @@ pub async fn get_department(
     let dept_repo = db.departments();
     let installation_id = get_installation_id(&state);
 
+    // A leitura já nasce escopada via empresa → instalação.
     let dept = dept_repo
-        .find_by_id(&department_id)
+        .find_by_id_in_installation(&department_id, &installation_id)
         .await
-        .map_err(|e| e.to_string())?;
-
-    // Verificar se pertence à instalação (via cadeia empresa → departamento)
-    let company_repo = db.companies();
-    let companies = company_repo
-        .list_by_installation(&installation_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|c| c.id)
-        .collect::<Vec<_>>();
-
-    let mut found = false;
-    for company_id in companies {
-        if dept_repo
-            .belongs_to_company(&department_id, &company_id)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            found = true;
-            break;
-        }
-    }
-
-    if !found {
-        return Err("Departamento não pertence à instalação atual".to_string());
-    }
+        .map_err(|_| "Departamento não pertence à instalação atual".to_string())?;
 
     Ok(DepartmentDto::from(dept))
 }

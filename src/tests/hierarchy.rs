@@ -968,9 +968,28 @@ async fn test_migrations_preserve_existing_relations() {
             .expect("Failed to seed legacy hierarchy");
     }
 
+    // Continua o upgrade até o schema atual: as migrations posteriores criam
+    // o contexto de auditoria e o escopo explícito de instalação no histórico.
     for migration in [
         include_str!("../../migration/005_employee_supervisor_history.sql"),
         include_str!("../../migration/006_employee_assignment_history.sql"),
+        include_str!("../../migration/007_owner_account.sql"),
+        include_str!("../../migration/008_owner_key_recovery.sql"),
+        include_str!("../../migration/009_organizational_audit_events.sql"),
+        include_str!("../../migration/010_chat_sessions.sql"),
+        include_str!("../../migration/011_audit_owner_context.sql"),
+        include_str!("../../migration/012_audit_extended_owner_context.sql"),
+        include_str!("../../migration/013_company_kind.sql"),
+        include_str!("../../migration/014_chat_department_proposals.sql"),
+        include_str!("../../migration/015_proactive_organization_proposals.sql"),
+        include_str!("../../migration/016_chat_position_proposals.sql"),
+        include_str!("../../migration/017_tool_app_grants.sql"),
+        include_str!("../../migration/018_chat_contract_drafts.sql"),
+        include_str!("../../migration/019_proposal_lifecycle.sql"),
+        include_str!("../../migration/020_proposal_lifecycle_rh.sql"),
+        include_str!("../../migration/021_tool_orchestration.sql"),
+        include_str!("../../migration/022_plan_proposal_link.sql"),
+        include_str!("../../migration/023_installation_scope.sql"),
     ] {
         sqlx::raw_sql(migration)
             .execute(&pool)

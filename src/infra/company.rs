@@ -43,6 +43,9 @@ pub struct CompanyRepository<'a> {
     pool: &'a SqlitePool,
 }
 
+// Helpers sem escopo são internos ao crate e ficam disponíveis apenas para
+// testes/rotas já autorizadas; não fazem parte da API pública.
+#[allow(dead_code)]
 impl<'a> CompanyRepository<'a> {
     /// Cria um novo repositório de empresas
     pub(crate) fn new(pool: &'a SqlitePool) -> Self {
@@ -57,7 +60,7 @@ impl<'a> CompanyRepository<'a> {
     ///
     /// # Retorno
     /// A empresa criada com ID gerado automaticamente
-    pub async fn create(&self, installation_id: &str, name: &str) -> Result<Company> {
+    pub(crate) async fn create(&self, installation_id: &str, name: &str) -> Result<Company> {
         let id = Uuid::new_v4().to_string();
 
         sqlx::query(
@@ -76,7 +79,7 @@ impl<'a> CompanyRepository<'a> {
     }
 
     /// Busca empresa pelo ID
-    pub async fn find_by_id(&self, id: &str) -> Result<Company> {
+    pub(crate) async fn find_by_id(&self, id: &str) -> Result<Company> {
         let row: CompanyRow = sqlx::query_as(
             "SELECT id, installation_id, name, kind, status, created_at FROM companies WHERE id = ?",
         )
@@ -87,8 +90,27 @@ impl<'a> CompanyRepository<'a> {
         Ok(row.into())
     }
 
+    /// Busca empresa pelo ID restrita à instalação autenticada.
+    pub async fn find_by_id_in_installation(
+        &self,
+        id: &str,
+        installation_id: &str,
+    ) -> Result<Company> {
+        let row: CompanyRow = sqlx::query_as(
+            "SELECT id, installation_id, name, kind, status, created_at \
+             FROM companies WHERE id = ? AND installation_id = ? AND status = 'active'",
+        )
+        .bind(id)
+        .bind(installation_id)
+        .fetch_optional(self.pool)
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("empresa não pertence à instalação".into()))?;
+
+        Ok(row.into())
+    }
+
     /// Busca empresa pelo ID (opcional)
-    pub async fn find_by_id_optional(&self, id: &str) -> Result<Option<Company>> {
+    pub(crate) async fn find_by_id_optional(&self, id: &str) -> Result<Option<Company>> {
         let row: Option<CompanyRow> = sqlx::query_as(
             "SELECT id, installation_id, name, kind, status, created_at FROM companies WHERE id = ?",
         )
@@ -132,7 +154,7 @@ impl<'a> CompanyRepository<'a> {
     }
 
     /// Atualiza o nome da empresa (apenas se pertencer à instalação)
-    pub async fn update_name(
+    pub(crate) async fn update_name(
         &self,
         company_id: &str,
         installation_id: &str,
@@ -158,7 +180,11 @@ impl<'a> CompanyRepository<'a> {
 
     /// Atualiza apenas o nome da empresa (sem verificação de instalação)
     /// Usado internamente quando a verificação já foi feita no nível do comando
-    pub async fn update_name_unrestricted(&self, company_id: &str, new_name: &str) -> Result<()> {
+    pub(crate) async fn update_name_unrestricted(
+        &self,
+        company_id: &str,
+        new_name: &str,
+    ) -> Result<()> {
         sqlx::query("UPDATE companies SET name = ? WHERE id = ?")
             .bind(new_name)
             .bind(company_id)
@@ -169,7 +195,7 @@ impl<'a> CompanyRepository<'a> {
     }
 
     /// Arquiva uma empresa (não exclui fisicamente) - apenas se pertencer à instalação
-    pub async fn archive(&self, company_id: &str, installation_id: &str) -> Result<()> {
+    pub(crate) async fn archive(&self, company_id: &str, installation_id: &str) -> Result<()> {
         let result = sqlx::query(
             r#"
             UPDATE companies
@@ -201,7 +227,7 @@ impl<'a> CompanyRepository<'a> {
     }
 
     /// Arquiva uma empresa sem verificação de instalação (usado quando já verificado)
-    pub async fn archive_unrestricted(&self, company_id: &str) -> Result<()> {
+    pub(crate) async fn archive_unrestricted(&self, company_id: &str) -> Result<()> {
         sqlx::query("UPDATE companies SET status = 'inactive' WHERE id = ?")
             .bind(company_id)
             .execute(self.pool)
@@ -211,7 +237,7 @@ impl<'a> CompanyRepository<'a> {
     }
 
     /// Verifica se empresa pode ser arquivada (sem departamentos ativos)
-    pub async fn can_archive(&self, company_id: &str) -> Result<bool> {
+    pub(crate) async fn can_archive(&self, company_id: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM departments WHERE company_id = ? AND status = 'active'",
         )

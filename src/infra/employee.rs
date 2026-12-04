@@ -84,10 +84,43 @@ pub struct EmployeeRepository<'a> {
     pool: &'a SqlitePool,
 }
 
+// Helpers sem escopo são internos ao crate e ficam disponíveis apenas para
+// testes/rotas já autorizadas; não fazem parte da API pública.
+#[allow(dead_code)]
 impl<'a> EmployeeRepository<'a> {
     /// Cria um novo repositório de funcionários
     pub(crate) fn new(pool: &'a SqlitePool) -> Self {
         Self { pool }
+    }
+
+    /// Deriva a instalação persistida de uma empresa.
+    ///
+    /// Reservado a chamadores internos sem sessão autenticada. Nunca aceita um
+    /// `installation_id` enviado pelo cliente como autoridade.
+    async fn installation_for_company(&self, company_id: &str) -> Result<String> {
+        sqlx::query_scalar("SELECT installation_id FROM companies WHERE id = ?")
+            .bind(company_id)
+            .fetch_optional(self.pool)
+            .await?
+            .ok_or_else(|| TinaError::Unauthorized("empresa não encontrada".into()))
+    }
+
+    /// Deriva a instalação persistida de um funcionário pela cadeia de escopo.
+    async fn installation_for_employee(&self, employee_id: &str) -> Result<String> {
+        sqlx::query_scalar(
+            r#"
+            SELECT c.installation_id
+            FROM employees e
+            JOIN positions p ON e.position_id = p.id
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.id = ?
+            "#,
+        )
+        .bind(employee_id)
+        .fetch_optional(self.pool)
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("funcionário fora da instalação".into()))
     }
 
     /// Lista funcionários ativos e inativos exclusivamente na instalação informada.
@@ -129,7 +162,7 @@ impl<'a> EmployeeRepository<'a> {
     ///
     /// # Retorno
     /// O funcionário criado com ID gerado automaticamente
-    pub async fn create(
+    pub(crate) async fn create(
         &self,
         position_id: &str,
         name: &str,
@@ -140,6 +173,50 @@ impl<'a> EmployeeRepository<'a> {
 
         // A criação e o eventual evento inicial de hierarquia são atômicos.
         let mut tx = self.pool.begin().await?;
+
+        let scope: Option<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT c.id, c.installation_id
+            FROM positions p
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE p.id = ?
+            "#,
+        )
+        .bind(position_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((company_id, installation_id)) = scope else {
+            let _ = tx.rollback().await;
+            return Err(TinaError::Unauthorized(
+                "cargo não associado a uma instalação".into(),
+            ));
+        };
+
+        if let Some(supervisor_id) = supervisor_id {
+            let valid: i64 = sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)
+                FROM employees s
+                JOIN positions sp ON s.position_id = sp.id
+                JOIN departments sd ON sp.department_id = sd.id
+                JOIN companies sc ON sd.company_id = sc.id
+                WHERE s.id = ? AND s.status = 'active'
+                  AND sc.id = ? AND sc.installation_id = ?
+                "#,
+            )
+            .bind(supervisor_id)
+            .bind(&company_id)
+            .bind(&installation_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if valid != 1 {
+                let _ = tx.rollback().await;
+                return Err(TinaError::Unauthorized(
+                    "supervisor fora da empresa ou da instalação".into(),
+                ));
+            }
+        }
 
         sqlx::query(
             r#"
@@ -159,6 +236,7 @@ impl<'a> EmployeeRepository<'a> {
         if let Some(supervisor_id) = supervisor_id {
             super::hierarchy::HierarchyRepository::insert_history(
                 &mut tx,
+                &installation_id,
                 &id,
                 None,
                 Some(supervisor_id),
@@ -174,24 +252,57 @@ impl<'a> EmployeeRepository<'a> {
         self.find_by_id(&id).await
     }
 
-    /// Busca funcionário pelo ID
-    pub async fn find_by_id(&self, id: &str) -> Result<Employee> {
+    /// Busca funcionário pelo ID, derivando a instalação do registro persistido.
+    pub(crate) async fn find_by_id(&self, id: &str) -> Result<Employee> {
+        let installation_id = self.installation_for_employee(id).await?;
+        self.find_by_id_in_installation(id, &installation_id).await
+    }
+
+    /// Variante explícita: o funcionário precisa pertencer à instalação autenticada.
+    pub async fn find_by_id_in_installation(
+        &self,
+        id: &str,
+        installation_id: &str,
+    ) -> Result<Employee> {
         let row: EmployeeRow = sqlx::query_as(
-            "SELECT id, position_id, name, responsibilities, supervisor_id, status, created_at, updated_at, deactivated_at FROM employees WHERE id = ?",
+            r#"
+            SELECT e.id, e.position_id, e.name, e.responsibilities, e.supervisor_id,
+                   e.status, e.created_at, e.updated_at, e.deactivated_at
+            FROM employees e
+            JOIN positions p ON e.position_id = p.id
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.id = ? AND c.installation_id = ?
+            "#,
         )
         .bind(id)
-        .fetch_one(self.pool)
-        .await?;
+        .bind(installation_id)
+        .fetch_optional(self.pool)
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("funcionário fora da instalação".into()))?;
 
         Ok(row.into())
     }
 
-    /// Busca funcionário pelo ID (opcional)
-    pub async fn find_by_id_optional(&self, id: &str) -> Result<Option<Employee>> {
+    /// Busca funcionário pelo ID (opcional), restrito à instalação autenticada.
+    pub async fn find_by_id_optional_in_installation(
+        &self,
+        id: &str,
+        installation_id: &str,
+    ) -> Result<Option<Employee>> {
         let row: Option<EmployeeRow> = sqlx::query_as(
-            "SELECT id, position_id, name, responsibilities, supervisor_id, status, created_at, updated_at, deactivated_at FROM employees WHERE id = ?",
+            r#"
+            SELECT e.id, e.position_id, e.name, e.responsibilities, e.supervisor_id,
+                   e.status, e.created_at, e.updated_at, e.deactivated_at
+            FROM employees e
+            JOIN positions p ON e.position_id = p.id
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.id = ? AND c.installation_id = ?
+            "#,
         )
         .bind(id)
+        .bind(installation_id)
         .fetch_optional(self.pool)
         .await?;
 
@@ -203,9 +314,21 @@ impl<'a> EmployeeRepository<'a> {
     /// # Argumentos
     /// * `company_id` - ID da empresa
     /// * `include_inactive` - se deve incluir funcionários inativos
-    pub async fn list_by_company(
+    pub(crate) async fn list_by_company(
         &self,
         company_id: &str,
+        include_inactive: bool,
+    ) -> Result<Vec<Employee>> {
+        let installation_id = self.installation_for_company(company_id).await?;
+        self.list_by_company_in_installation(company_id, &installation_id, include_inactive)
+            .await
+    }
+
+    /// Variante explícita para chamadores com sessão autenticada.
+    pub async fn list_by_company_in_installation(
+        &self,
+        company_id: &str,
+        installation_id: &str,
         include_inactive: bool,
     ) -> Result<Vec<Employee>> {
         let query = if include_inactive {
@@ -214,7 +337,8 @@ impl<'a> EmployeeRepository<'a> {
             FROM employees e
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
-            WHERE d.company_id = ?
+            JOIN companies c ON d.company_id = c.id
+            WHERE d.company_id = ? AND c.installation_id = ?
             ORDER BY e.name
             "#
         } else {
@@ -223,13 +347,16 @@ impl<'a> EmployeeRepository<'a> {
             FROM employees e
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
-            WHERE d.company_id = ? AND e.status = 'active' AND p.status = 'active' AND d.status = 'active'
+            JOIN companies c ON d.company_id = c.id
+            WHERE d.company_id = ? AND c.installation_id = ?
+              AND e.status = 'active' AND p.status = 'active' AND d.status = 'active'
             ORDER BY e.name
             "#
         };
 
         let rows: Vec<EmployeeRow> = sqlx::query_as(query)
             .bind(company_id)
+            .bind(installation_id)
             .fetch_all(self.pool)
             .await?;
 
@@ -241,9 +368,35 @@ impl<'a> EmployeeRepository<'a> {
     /// # Argumentos
     /// * `department_id` - ID do departamento
     /// * `include_inactive` - se deve incluir funcionários inativos
-    pub async fn list_by_department(
+    pub(crate) async fn list_by_department(
         &self,
         department_id: &str,
+        include_inactive: bool,
+    ) -> Result<Vec<Employee>> {
+        let company_id: Option<String> =
+            sqlx::query_scalar("SELECT company_id FROM departments WHERE id = ?")
+                .bind(department_id)
+                .fetch_optional(self.pool)
+                .await?;
+        let company_id = company_id.ok_or_else(|| {
+            TinaError::Unauthorized("departamento não encontrado ou fora da instalação".into())
+        })?;
+        let installation_id = self.installation_for_company(&company_id).await?;
+        self.list_by_department_in_installation(
+            department_id,
+            &company_id,
+            &installation_id,
+            include_inactive,
+        )
+        .await
+    }
+
+    /// Variante explícita para chamadores com sessão autenticada.
+    pub async fn list_by_department_in_installation(
+        &self,
+        department_id: &str,
+        company_id: &str,
+        installation_id: &str,
         include_inactive: bool,
     ) -> Result<Vec<Employee>> {
         let query = if include_inactive {
@@ -251,7 +404,9 @@ impl<'a> EmployeeRepository<'a> {
             SELECT e.id, e.position_id, e.name, e.responsibilities, e.supervisor_id, e.status, e.created_at, e.updated_at, e.deactivated_at
             FROM employees e
             JOIN positions p ON e.position_id = p.id
-            WHERE p.department_id = ?
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE p.department_id = ? AND d.company_id = ? AND c.installation_id = ?
             ORDER BY e.name
             "#
         } else {
@@ -259,13 +414,18 @@ impl<'a> EmployeeRepository<'a> {
             SELECT e.id, e.position_id, e.name, e.responsibilities, e.supervisor_id, e.status, e.created_at, e.updated_at, e.deactivated_at
             FROM employees e
             JOIN positions p ON e.position_id = p.id
-            WHERE p.department_id = ? AND e.status = 'active' AND p.status = 'active'
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE p.department_id = ? AND d.company_id = ? AND c.installation_id = ?
+              AND e.status = 'active' AND p.status = 'active'
             ORDER BY e.name
             "#
         };
 
         let rows: Vec<EmployeeRow> = sqlx::query_as(query)
             .bind(department_id)
+            .bind(company_id)
+            .bind(installation_id)
             .fetch_all(self.pool)
             .await?;
 
@@ -276,7 +436,11 @@ impl<'a> EmployeeRepository<'a> {
     ///
     /// Regra única para validar um superior: `status = 'active'` é o critério
     /// de atividade; `is_active` só é mantida por compatibilidade.
-    pub async fn is_active_in_company(&self, employee_id: &str, company_id: &str) -> Result<bool> {
+    pub(crate) async fn is_active_in_company(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+    ) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*)
@@ -295,7 +459,11 @@ impl<'a> EmployeeRepository<'a> {
     }
 
     /// Verifica se o funcionário pertence à empresa informada (via cadeia completa)
-    pub async fn belongs_to_company(&self, employee_id: &str, company_id: &str) -> Result<bool> {
+    pub(crate) async fn belongs_to_company(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+    ) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*)
@@ -306,6 +474,36 @@ impl<'a> EmployeeRepository<'a> {
             "#,
         )
         .bind(employee_id)
+        .bind(company_id)
+        .fetch_one(self.pool)
+        .await?;
+
+        Ok(count > 0)
+    }
+
+    /// Verifica simultaneamente instalação **e** empresa do funcionário.
+    ///
+    /// `company_id` sozinho não é autorização: ele pode ter sido lido de um
+    /// funcionário de outra instalação. Esta consulta exige que a cadeia
+    /// completa termine na instalação autenticada e na empresa esperada.
+    async fn belongs_to_installation_and_company(
+        &self,
+        employee_id: &str,
+        installation_id: &str,
+        company_id: &str,
+    ) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM employees e
+            JOIN positions p ON e.position_id = p.id
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.id = ? AND c.installation_id = ? AND c.id = ?
+            "#,
+        )
+        .bind(employee_id)
+        .bind(installation_id)
         .bind(company_id)
         .fetch_one(self.pool)
         .await?;
@@ -338,7 +536,7 @@ impl<'a> EmployeeRepository<'a> {
     }
 
     /// Verifica se o cargo existe e está ativo
-    pub async fn position_exists_and_active(&self, position_id: &str) -> Result<bool> {
+    pub(crate) async fn position_exists_and_active(&self, position_id: &str) -> Result<bool> {
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM positions WHERE id = ? AND status = 'active'")
                 .bind(position_id)
@@ -349,7 +547,7 @@ impl<'a> EmployeeRepository<'a> {
     }
 
     /// Verifica se o departamento existe e está ativo
-    pub async fn department_exists_and_active(&self, department_id: &str) -> Result<bool> {
+    pub(crate) async fn department_exists_and_active(&self, department_id: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM departments WHERE id = ? AND status = 'active'",
         )
@@ -361,7 +559,7 @@ impl<'a> EmployeeRepository<'a> {
     }
 
     /// Verifica se o funcionário existe (qualquer status)
-    pub async fn exists(&self, employee_id: &str) -> Result<bool> {
+    pub(crate) async fn exists(&self, employee_id: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM employees WHERE id = ?")
             .bind(employee_id)
             .fetch_one(self.pool)
@@ -371,7 +569,7 @@ impl<'a> EmployeeRepository<'a> {
     }
 
     /// Atualiza nome e responsabilidades do funcionário (apenas se ativo e pertencer à empresa)
-    pub async fn update_info(
+    pub(crate) async fn update_info(
         &self,
         employee_id: &str,
         company_id: &str,
@@ -409,7 +607,7 @@ impl<'a> EmployeeRepository<'a> {
     /// grava o histórico de movimentação na mesma transação. Mantido por
     /// compatibilidade; para informar motivo, use
     /// [`Self::change_position_with_reason`].
-    pub async fn change_position(
+    pub(crate) async fn change_position(
         &self,
         employee_id: &str,
         company_id: &str,
@@ -423,7 +621,7 @@ impl<'a> EmployeeRepository<'a> {
 
     /// Alterar cargo com motivo opcional, registrando cargo e departamentos
     /// anteriores e novos no histórico organizacional.
-    pub async fn change_position_with_reason(
+    pub(crate) async fn change_position_with_reason(
         &self,
         employee_id: &str,
         company_id: &str,
@@ -466,7 +664,7 @@ impl<'a> EmployeeRepository<'a> {
     /// Delega ao [`crate::infra::HierarchyService`]: valida empresa, estado
     /// ativo, auto-supervisão e ciclos, e registra histórico na mesma
     /// transação. Mantido por compatibilidade com chamadores existentes.
-    pub async fn assign_supervisor(
+    pub(crate) async fn assign_supervisor(
         &self,
         employee_id: &str,
         company_id: &str,
@@ -480,7 +678,7 @@ impl<'a> EmployeeRepository<'a> {
     }
 
     /// Desativar funcionário (não exclui fisicamente, preservando histórico)
-    pub async fn deactivate(&self, employee_id: &str, company_id: &str) -> Result<()> {
+    pub(crate) async fn deactivate(&self, employee_id: &str, company_id: &str) -> Result<()> {
         // Verificar pertencimento à empresa
         if !self.belongs_to_company(employee_id, company_id).await? {
             return Err(TinaError::Other(
@@ -508,7 +706,7 @@ impl<'a> EmployeeRepository<'a> {
     }
 
     /// Reativar funcionário previamente desativado
-    pub async fn reactivate(&self, employee_id: &str, company_id: &str) -> Result<()> {
+    pub(crate) async fn reactivate(&self, employee_id: &str, company_id: &str) -> Result<()> {
         // Verificar pertencimento à empresa
         if !self.belongs_to_company(employee_id, company_id).await? {
             return Err(TinaError::Other(
@@ -537,22 +735,53 @@ impl<'a> EmployeeRepository<'a> {
 
     /// Verifica se o funcionário pode ser desativado (não é o proprietário da instalação)
     /// O proprietário não é um funcionário, então esta verificação é no nível de comando.
-    pub async fn count_subordinates(&self, supervisor_id: &str) -> Result<i64> {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM employees WHERE supervisor_id = ?")
-                .bind(supervisor_id)
-                .fetch_one(self.pool)
-                .await?;
+    pub(crate) async fn count_subordinates(&self, supervisor_id: &str) -> Result<i64> {
+        let installation_id = self.installation_for_employee(supervisor_id).await?;
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM employees e
+            JOIN positions p ON e.position_id = p.id
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.supervisor_id = ? AND c.installation_id = ?
+            "#,
+        )
+        .bind(supervisor_id)
+        .bind(installation_id)
+        .fetch_one(self.pool)
+        .await?;
 
         Ok(count)
     }
 
-    /// Busca funcionários que reportam diretamente a um supervisor
-    pub async fn list_subordinates(&self, supervisor_id: &str) -> Result<Vec<Employee>> {
+    /// Busca funcionários que reportam diretamente a um supervisor.
+    pub(crate) async fn list_subordinates(&self, supervisor_id: &str) -> Result<Vec<Employee>> {
+        let installation_id = self.installation_for_employee(supervisor_id).await?;
+        self.list_subordinates_in_installation(supervisor_id, &installation_id)
+            .await
+    }
+
+    /// Busca funcionários que reportam diretamente a um supervisor, na instalação autenticada.
+    pub async fn list_subordinates_in_installation(
+        &self,
+        supervisor_id: &str,
+        installation_id: &str,
+    ) -> Result<Vec<Employee>> {
         let rows: Vec<EmployeeRow> = sqlx::query_as(
-            "SELECT id, position_id, name, responsibilities, supervisor_id, status, created_at, updated_at, deactivated_at FROM employees WHERE supervisor_id = ? ORDER BY name",
+            r#"
+            SELECT e.id, e.position_id, e.name, e.responsibilities, e.supervisor_id,
+                   e.status, e.created_at, e.updated_at, e.deactivated_at
+            FROM employees e
+            JOIN positions p ON e.position_id = p.id
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.supervisor_id = ? AND c.installation_id = ?
+            ORDER BY e.name
+            "#,
         )
         .bind(supervisor_id)
+        .bind(installation_id)
         .fetch_all(self.pool)
         .await?;
 
@@ -560,7 +789,7 @@ impl<'a> EmployeeRepository<'a> {
     }
 
     /// Atualiza apenas as responsabilidades do funcionário
-    pub async fn update_responsibilities(
+    pub(crate) async fn update_responsibilities(
         &self,
         employee_id: &str,
         company_id: &str,
@@ -601,6 +830,57 @@ impl<'a> EmployeeRepository<'a> {
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
         let id = Uuid::new_v4().to_string();
 
+        // O cargo é a âncora de escopo do novo funcionário: ele precisa estar
+        // ativo e pertencer à instalação autenticada. A FK sozinha garante a
+        // existência do cargo, não o pertencimento.
+        let company_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT c.id
+            FROM positions p
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE p.id = ? AND p.status = 'active' AND d.status = 'active'
+              AND c.status = 'active' AND c.installation_id = ?
+            "#,
+        )
+        .bind(position_id)
+        .bind(installation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(company_id) = company_id else {
+            let _ = tx.rollback().await;
+            return Err(TinaError::Unauthorized(
+                "cargo fora da instalação ou indisponível".into(),
+            ));
+        };
+
+        // O superior precisa estar ativo, na mesma empresa e na mesma
+        // instalação; caso contrário a hierarquia cruzaria instalações.
+        if let Some(supervisor_id) = supervisor_id {
+            let valid: i64 = sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)
+                FROM employees s
+                JOIN positions sp ON s.position_id = sp.id
+                JOIN departments sd ON sp.department_id = sd.id
+                JOIN companies sc ON sd.company_id = sc.id
+                WHERE s.id = ? AND s.status = 'active'
+                  AND sc.id = ? AND sc.installation_id = ?
+                "#,
+            )
+            .bind(supervisor_id)
+            .bind(&company_id)
+            .bind(installation_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if valid != 1 {
+                let _ = tx.rollback().await;
+                return Err(TinaError::Unauthorized(
+                    "supervisor fora da empresa ou da instalação".into(),
+                ));
+            }
+        }
+
         sqlx::query(
             r#"
             INSERT INTO employees (id, position_id, name, responsibilities, supervisor_id, model_config, status, is_active, created_at, updated_at)
@@ -619,6 +899,7 @@ impl<'a> EmployeeRepository<'a> {
         if let Some(supervisor_id) = supervisor_id {
             super::hierarchy::HierarchyRepository::insert_history(
                 &mut tx,
+                &installation_id,
                 &id,
                 None,
                 Some(supervisor_id),
@@ -648,19 +929,38 @@ impl<'a> EmployeeRepository<'a> {
         company_id: &str,
         responsibilities: Option<&str>,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
+        if !self
+            .belongs_to_installation_and_company(employee_id, installation_id, company_id)
+            .await?
+        {
             return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
+                "funcionário fora da empresa ou da instalação".into(),
             ));
         }
 
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
 
         let result = sqlx::query(
-            "UPDATE employees SET responsibilities = ?, updated_at = datetime('now') WHERE id = ?",
+            r#"
+            UPDATE employees
+            SET responsibilities = ?, updated_at = datetime('now')
+            WHERE id = ?
+              AND EXISTS (
+                  SELECT 1
+                  FROM employees e
+                  JOIN positions p ON e.position_id = p.id
+                  JOIN departments d ON p.department_id = d.id
+                  JOIN companies c ON d.company_id = c.id
+                  WHERE e.id = employees.id
+                    AND c.installation_id = ?
+                    AND c.id = ?
+              )
+            "#,
         )
         .bind(responsibilities)
         .bind(employee_id)
+        .bind(installation_id)
+        .bind(company_id)
         .execute(&mut *tx)
         .await?;
 
@@ -679,18 +979,38 @@ impl<'a> EmployeeRepository<'a> {
         owner_id: &str,
         company_id: &str,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
+        if !self
+            .belongs_to_installation_and_company(employee_id, installation_id, company_id)
+            .await?
+        {
             return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
+                "funcionário fora da empresa ou da instalação".into(),
             ));
         }
 
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
 
         let result = sqlx::query(
-            "UPDATE employees SET status = 'inactive', is_active = 0, deactivated_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND status = 'active'",
+            r#"
+            UPDATE employees
+            SET status = 'inactive', is_active = 0,
+                deactivated_at = datetime('now'), updated_at = datetime('now')
+            WHERE id = ? AND status = 'active'
+              AND EXISTS (
+                  SELECT 1
+                  FROM employees e
+                  JOIN positions p ON e.position_id = p.id
+                  JOIN departments d ON p.department_id = d.id
+                  JOIN companies c ON d.company_id = c.id
+                  WHERE e.id = employees.id
+                    AND c.installation_id = ?
+                    AND c.id = ?
+              )
+            "#,
         )
         .bind(employee_id)
+        .bind(installation_id)
+        .bind(company_id)
         .execute(&mut *tx)
         .await?;
 
@@ -711,18 +1031,38 @@ impl<'a> EmployeeRepository<'a> {
         owner_id: &str,
         company_id: &str,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
+        if !self
+            .belongs_to_installation_and_company(employee_id, installation_id, company_id)
+            .await?
+        {
             return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
+                "funcionário fora da empresa ou da instalação".into(),
             ));
         }
 
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
 
         let result = sqlx::query(
-            "UPDATE employees SET status = 'active', is_active = 1, deactivated_at = NULL, updated_at = datetime('now') WHERE id = ? AND status = 'inactive'",
+            r#"
+            UPDATE employees
+            SET status = 'active', is_active = 1,
+                deactivated_at = NULL, updated_at = datetime('now')
+            WHERE id = ? AND status = 'inactive'
+              AND EXISTS (
+                  SELECT 1
+                  FROM employees e
+                  JOIN positions p ON e.position_id = p.id
+                  JOIN departments d ON p.department_id = d.id
+                  JOIN companies c ON d.company_id = c.id
+                  WHERE e.id = employees.id
+                    AND c.installation_id = ?
+                    AND c.id = ?
+              )
+            "#,
         )
         .bind(employee_id)
+        .bind(installation_id)
+        .bind(company_id)
         .execute(&mut *tx)
         .await?;
 
@@ -745,20 +1085,39 @@ impl<'a> EmployeeRepository<'a> {
         name: &str,
         responsibilities: Option<&str>,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
+        if !self
+            .belongs_to_installation_and_company(employee_id, installation_id, company_id)
+            .await?
+        {
             return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
+                "funcionário fora da empresa ou da instalação".into(),
             ));
         }
 
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
 
         let result = sqlx::query(
-            "UPDATE employees SET name = ?, responsibilities = ?, updated_at = datetime('now') WHERE id = ?",
+            r#"
+            UPDATE employees
+            SET name = ?, responsibilities = ?, updated_at = datetime('now')
+            WHERE id = ?
+              AND EXISTS (
+                  SELECT 1
+                  FROM employees e
+                  JOIN positions p ON e.position_id = p.id
+                  JOIN departments d ON p.department_id = d.id
+                  JOIN companies c ON d.company_id = c.id
+                  WHERE e.id = employees.id
+                    AND c.installation_id = ?
+                    AND c.id = ?
+              )
+            "#,
         )
         .bind(name)
         .bind(responsibilities)
         .bind(employee_id)
+        .bind(installation_id)
+        .bind(company_id)
         .execute(&mut *tx)
         .await?;
 
@@ -778,9 +1137,12 @@ impl<'a> EmployeeRepository<'a> {
         company_id: &str,
         supervisor_id: Option<&str>,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
+        if !self
+            .belongs_to_installation_and_company(employee_id, installation_id, company_id)
+            .await?
+        {
             return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
+                "funcionário fora da empresa ou da instalação".into(),
             ));
         }
 

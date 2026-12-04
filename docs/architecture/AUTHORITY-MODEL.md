@@ -3,7 +3,7 @@
 **Status:** Especificação | **Fase:** 2 — Fundação Organizacional  
 **Issue:** #1 — Auditoria técnica e arquitetura do domínio organizacional
 
-> **Estado real da implementação nesta entrega:** o banco e o arquivo local de configuração mantêm `installation_id` e `owner_uuid`, e a inicialização confere se ambos correspondem. Isso estabelece uma identidade local persistida; **não implementa login, sessão autenticada ou autorização de proprietário**. Os comandos Tauri desta fase operam no contexto local do aplicativo. As regras abaixo descrevem o modelo-alvo e não devem ser interpretadas como funcionalidades já entregues.
+> **Estado real da implementação nesta entrega:** o banco e o arquivo local de configuração mantêm `installation_id` e `owner_uuid`, e a inicialização confere se ambos correspondem. Há conta de proprietário local com senha, chave no Cofre do Windows e sessão com expiração (`src/core/owner_auth.rs`); comandos e operações `owner_*` validam essa sessão antes de autorizar escritas e leituras. Isso **não é autenticação remota nem controle de acesso por múltiplos usuários**: a autoridade é local, pertence ao proprietário da instalação e não é delegada a Tina Central. As regras abaixo descrevem o modelo-alvo; recursos não implementados devem ser tratados como especificação, não como comportamento existente.
 
 ---
 

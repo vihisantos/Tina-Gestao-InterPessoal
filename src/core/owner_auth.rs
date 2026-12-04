@@ -2,6 +2,7 @@
 //! para uma chave aleatória de 256 bits reservada para uso futuro no banco.
 //! O SQLite ainda NÃO é criptografado por essa chave.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,10 @@ pub struct OwnerAccountStatus {
 #[derive(Debug, Default)]
 pub struct OwnerAccess {
     session: Mutex<Session>,
+    /// Identificador monotonicamente crescente da sessão autenticada. Permite
+    /// vincular uma autorização de plano à sessão que a emitiu sem persistir
+    /// credenciais ou `Instant` (que não é serializável).
+    session_generation: AtomicU64,
     setup_guard: tokio::sync::Mutex<()>,
 }
 
@@ -423,6 +428,7 @@ impl OwnerAccess {
             .map_err(|_| TinaError::Auth("sessão indisponível".into()))?;
         session.unlocked = true;
         session.expires_at = Some(expiry);
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -456,6 +462,14 @@ impl OwnerAccess {
             return Ok(None);
         }
         Ok(session.expires_at)
+    }
+
+    /// Identificador da sessão autenticada, usado para vincular autorizações.
+    pub(crate) fn session_generation(&self) -> Result<Option<u64>> {
+        if !self.is_unlocked()? {
+            return Ok(None);
+        }
+        Ok(Some(self.session_generation.load(Ordering::SeqCst)))
     }
 
     /// Encerra a sessão imediatamente.
@@ -494,6 +508,7 @@ impl OwnerAccess {
                 .checked_add(Duration::from_secs(timeout_seconds.max(1)))
                 .ok_or_else(|| TinaError::Auth("duração de sessão inválida".into()))?,
         );
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }

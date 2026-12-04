@@ -28,7 +28,7 @@ use sqlx::{Row, SqlitePool};
 use crate::error::{Result, TinaError};
 
 /// Linha do journal: versão, checksum SHA-384 e sucesso da migration.
-type AppliedMigration = (i64, Vec<u8>, bool);
+pub(crate) type AppliedMigration = (i64, Vec<u8>, bool);
 
 /// (versão, novo checksum, checksum antigo em hex, novo checksum em hex).
 type RepairPlan = Vec<(i64, Vec<u8>, String, String)>;
@@ -42,7 +42,7 @@ pub struct ChecksumRepairReport {
     pub backup_path: Option<PathBuf>,
 }
 
-fn checksum_for_sql(
+pub(crate) fn checksum_for_sql(
     version: i64,
     description: Cow<'static, str>,
     migration_type: MigrationType,
@@ -60,11 +60,11 @@ fn checksum_for_sql(
     .into_owned()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-async fn table_counts(conn: &mut SqliteConnection) -> Result<BTreeMap<String, i64>> {
+pub(crate) async fn table_counts(conn: &mut SqliteConnection) -> Result<BTreeMap<String, i64>> {
     let names: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )
@@ -82,7 +82,9 @@ async fn table_counts(conn: &mut SqliteConnection) -> Result<BTreeMap<String, i6
     Ok(counts)
 }
 
-async fn journal_fingerprint(conn: &mut SqliteConnection) -> Result<Vec<AppliedMigration>> {
+pub(crate) async fn journal_fingerprint(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<AppliedMigration>> {
     let rows =
         sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&mut *conn)
@@ -102,7 +104,7 @@ async fn journal_fingerprint(conn: &mut SqliteConnection) -> Result<Vec<AppliedM
 
 /// `PRAGMA data_version` muda quando **outra** conexão faz commit. É usado
 /// para detectar escrita concorrente entre o backup e a transação de reparo.
-async fn data_version(conn: &mut SqliteConnection) -> Result<i64> {
+pub(crate) async fn data_version(conn: &mut SqliteConnection) -> Result<i64> {
     Ok(sqlx::query_scalar("PRAGMA data_version")
         .fetch_one(&mut *conn)
         .await?)
@@ -167,6 +169,17 @@ fn plan_repairs(applied: &[AppliedMigration], migrator: &Migrator) -> Result<Rep
 }
 
 async fn create_verified_backup(conn: &mut SqliteConnection, db_path: &Path) -> Result<PathBuf> {
+    create_verified_backup_named(conn, db_path, "migration-checksum").await
+}
+
+/// Cria um backup verificado com um prefixo específico (usado pela
+/// compatibilidade histórica da migration 001, sem reutilizar o nome do reparo
+/// LF/CRLF). O backup não toca no banco original.
+pub(crate) async fn create_verified_backup_named(
+    conn: &mut SqliteConnection,
+    db_path: &Path,
+    prefix: &str,
+) -> Result<PathBuf> {
     let parent = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -178,10 +191,10 @@ async fn create_verified_backup(conn: &mut SqliteConnection, db_path: &Path) -> 
         .duration_since(UNIX_EPOCH)
         .map_err(|e| TinaError::Other(format!("relógio do sistema inválido: {e}")))?
         .as_nanos();
-    let mut backup_path = backup_dir.join(format!("migration-checksum-{nanos}.db"));
+    let mut backup_path = backup_dir.join(format!("{prefix}-{nanos}.db"));
     let mut suffix = 1u32;
     while backup_path.exists() {
-        backup_path = backup_dir.join(format!("migration-checksum-{nanos}-{suffix}.db"));
+        backup_path = backup_dir.join(format!("{prefix}-{nanos}-{suffix}.db"));
         suffix += 1;
     }
 
@@ -241,6 +254,36 @@ async fn create_verified_backup(conn: &mut SqliteConnection, db_path: &Path) -> 
 
     Ok(backup_path)
 }
+
+/// Trilha persistente e append-only de cada reparo LF/CRLF realizado pela
+/// ferramenta explícita. O journal do SQLx não registra quem autorizou nem
+/// qual backup foi usado; esta tabela completa a auditoria local.
+pub(crate) const REPAIR_AUDIT_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS tina_migration_repair_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at TEXT NOT NULL DEFAULT (datetime('now')),
+    kind TEXT NOT NULL,
+    versions TEXT NOT NULL,
+    changes TEXT NOT NULL,
+    backup_path TEXT NOT NULL,
+    backup_integrity TEXT NOT NULL,
+    db_integrity TEXT NOT NULL,
+    table_counts_before TEXT NOT NULL,
+    journal_before TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS tina_migration_repair_audit_no_update
+BEFORE UPDATE ON tina_migration_repair_audit
+BEGIN
+    SELECT RAISE(ABORT, 'auditoria de reparo é append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS tina_migration_repair_audit_no_delete
+BEFORE DELETE ON tina_migration_repair_audit
+BEGIN
+    SELECT RAISE(ABORT, 'auditoria de reparo é append-only');
+END;
+"#;
 
 /// Compara os checksums aplicados com os SQLs embutidos e, mediante
 /// `allow_repair`, corrige somente diferenças de quebra de linha comprovadas
@@ -335,6 +378,46 @@ pub async fn reconcile_checksums(
                 backup_path.display()
             )));
         }
+
+        // A auditoria é gravada na mesma transação dos checksums: ou tudo é
+        // commitado junto, ou nada é alterado.
+        sqlx::raw_sql(REPAIR_AUDIT_DDL).execute(&mut *conn).await?;
+        let versions = repairs
+            .iter()
+            .map(|(version, _, _, _)| version.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let changes = repairs
+            .iter()
+            .map(|(version, _, old, new)| format!("{version}:{old}->{new}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let journal_text = journal_before
+            .iter()
+            .map(|(version, checksum, success)| format!("{version}:{}={success}", hex(checksum)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let db_integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&mut *conn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO tina_migration_repair_audit \
+             (kind, versions, changes, backup_path, backup_integrity, db_integrity, \
+              table_counts_before, journal_before, operator, reason) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind("lf_crlf_checksum_repair")
+        .bind(versions)
+        .bind(changes)
+        .bind(backup_path.to_string_lossy().to_string())
+        .bind("ok")
+        .bind(db_integrity)
+        .bind(format!("{counts_before:?}"))
+        .bind(journal_text)
+        .bind("repair_migration_checksums example")
+        .bind("checksum registrado é variante LF/CRLF comprovada do mesmo SQL")
+        .execute(&mut *conn)
+        .await?;
 
         for (version, checksum, _, _) in &repairs {
             sqlx::query("UPDATE _sqlx_migrations SET checksum=? WHERE version=? AND success=1")

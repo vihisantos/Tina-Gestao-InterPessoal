@@ -15,10 +15,16 @@ com `CRLF` e com `LF` produz hashes diferentes.
 
 O banco ativo da instalação atual (`%APPDATA%\tina\tina.db`) foi reparado
 anteriormente, com autorização explícita, para as versões `[1, 7, 8, 9, 10, 11]`.
-Ele **não precisa de novo reparo de checksum nesta etapa** e não foi alterado.
-Ao distribuir esta branch, ele precisará receber as migrations 12 a 21 pela
-inicialização normal; faça backup antes. Não execute a ferramenta “por
+**Nenhum banco real foi lido, gravado ou reparado durante esta auditoria.**
+Ao distribuir esta revisão, o journal esperado é `1..24`; o upgrade de bancos
+em `1..11`, `1..15` ou `1..21` deve acontecer pela inicialização normal, com
+backup e com atenção ao procedimento de histórico descrito em
+[`UPGRADE-MATRIX.md`](UPGRADE-MATRIX.md). Não execute a ferramenta “por
 precaução”.
+
+Este reparo **não resolve** a divergência semântica histórica da migration 001
+(checksum `131f65b5…`). Para esse caso, consulte
+[`MIGRATION-001-COMPATIBILITY.md`](MIGRATION-001-COMPATIBILITY.md).
 
 ## O que a inicialização faz
 
@@ -58,8 +64,16 @@ A ferramenta:
 5. abre `BEGIN IMMEDIATE`, confirma que `PRAGMA data_version`, os contadores e
    o journal não mudaram desde o backup e atualiza somente
    `_sqlx_migrations.checksum` em uma transação atômica;
-6. valida novamente todos os checksums aplicados e confirma que o SQLx aceita
+6. grava, na mesma transação, uma linha em `tina_migration_repair_audit`
+   (tabela append-only, com triggers que proíbem `UPDATE`/`DELETE`) contendo
+   versões, checksums antigo e novo, caminho do backup, `integrity_check`,
+   contadores e journal anteriores, operador e motivo;
+7. valida novamente todos os checksums aplicados e confirma que o SQLx aceita
    as migrations.
+
+A tabela de auditoria não é criada no startup normal: ela só existe quando um
+reparo explícito foi realmente executado. Isso evita "marcação" de reparo que
+não ocorreu.
 
 Saída esperada quando há reparo:
 
@@ -85,7 +99,8 @@ Códigos de saída:
 Nesses casos, o backup não é apagado e a decisão continua sendo manual. Um
 exemplo real é o backup legado `001_initial.sql` com checksum `131f65b5…`:
 isso não é variante de quebra de linha do arquivo atual e, portanto, é
-rejeitado pela ferramenta.
+rejeitado pela ferramenta. Esse caso tem estratégia própria, documentada em
+[`MIGRATION-001-COMPATIBILITY.md`](MIGRATION-001-COMPATIBILITY.md).
 
 ## Prevenção
 
@@ -131,15 +146,27 @@ Migrations embutidas na versão final:
 | 19 | `019_proposal_lifecycle.sql` |
 | 20 | `020_proposal_lifecycle_rh.sql` |
 | 21 | `021_tool_orchestration.sql` |
+| 22 | `022_plan_proposal_link.sql` |
+| 23 | `023_installation_scope.sql` |
+| 24 | `024_installation_scope_update.sql` |
 
 As versões 16, 17 e 18 vêm da PR #74; a 19 foi reservada pela PR #73 para não
 colidir com essa numeração. A 20 unifica o ciclo de vida das cinco famílias de
 propostas (departamento, organização, cargo, acesso a ferramentas e minuta).
 A 21 adiciona planos, etapas, dependências, resultados e o histórico de
-chamadas de ferramentas sem alterar tabelas já publicadas. Nenhuma migration
-já publicada foi editada: todas são aditivas e forward-only. As migrations
-019 e 020 preservam a coluna legada `status` como espelho e tornam
-`lifecycle_status` a fonte autoritativa das propostas.
+chamadas de ferramentas sem alterar tabelas já publicadas. A 22 vincula
+propostas ao plano de origem; a 23 registra `installation_id` no histórico e
+cria triggers `BEFORE INSERT`; a 24 acrescenta triggers `BEFORE UPDATE` para as
+colunas de escopo. Nenhuma migration publicada foi editada nesta auditoria:
+001–023 permanecem com seus bytes e checksums originais, e 024 é uma migration
+nova, aditiva e forward-only. As migrations 019 e 020 preservam a coluna legada
+`status` como espelho e tornam `lifecycle_status` a fonte autoritativa das
+propostas.
+
+A migration 023 tem uma interação crítica com a 006: o `UPDATE` de backfill nas
+tabelas de histórico é bloqueado pelos triggers append-only da 006 quando
+existem linhas. O procedimento explícito está em
+[`UPGRADE-MATRIX.md`](UPGRADE-MATRIX.md).
 
 ## Cobertura automatizada de upgrade
 
@@ -162,7 +189,14 @@ incorporadas, limitando o `Migrator` até a versão desejada. Os testes cobrem:
 - divergência real de SQL: nem a inicialização nem a ferramenta explícita
   reparam, e os dados permanecem intactos;
 - versão futura no journal e migration com `success = 0`: falha fechada, sem
-  backup e sem alteração.
+  backup e sem alteração;
+- auditoria append-only do reparo LF/CRLF e ausência dessa tabela no startup
+  normal.
+
+`src/tests/upgrade_matrix.rs`, `src/tests/legacy_001_compat.rs` e os testes em
+`src/infra/upgrade_preflight.rs` complementam a cobertura com banco vazio,
+`1→24`, `21→22`, `22→23`, interrupção/retomada, `integrity_check` incremental,
+órfãos de `installation_id`, FKs compostas e a compatibilidade explícita da 001.
 
 Nenhum teste apaga `tina.db`, WAL/SHM, TOML ou credenciais reais.
 
@@ -172,9 +206,16 @@ Nenhum teste apaga `tina.db`, WAL/SHM, TOML ou credenciais reais.
 python -c "import os,sqlite3; p=os.path.join(os.environ['APPDATA'],'tina','tina.db'); c=sqlite3.connect('file:'+p.replace('\\\\','/')+'?mode=ro',uri=True); print(c.execute('PRAGMA integrity_check').fetchone()[0]); print(c.execute('SELECT version FROM _sqlx_migrations ORDER BY version').fetchall())"
 ```
 
-Nesta branch o journal esperado é `1..21`. Se retornar `ok` com esse conjunto,
+Nesta revisão o journal esperado é `1..24`. Se retornar `ok` com esse conjunto,
 o banco está consistente e não deve ser modificado. Bancos que ainda estão em
-`1..11` devem ser atualizados pela inicialização normal, com backup. Um journal
-em `1..15` ou `1..15,19` recebe as migrations restantes de forma aditiva, sem
-apagar dados. A recuperação do checksum histórico da `001_initial.sql` não faz
-parte desta branch e exige autorização explícita e diagnóstico separado.
+`1..11`, `1..15`, `1..21` ou `1..22` devem ser atualizados pela inicialização
+normal, com backup e com o procedimento de histórico de
+[`UPGRADE-MATRIX.md`](UPGRADE-MATRIX.md). Um journal em `1..15` ou `1..15,19`
+recebe as migrations restantes de forma aditiva, sem apagar dados. A
+recuperação do checksum histórico da `001_initial.sql` exige autorização
+explícita, diagnóstico separado e o procedimento de
+[`MIGRATION-001-COMPATIBILITY.md`](MIGRATION-001-COMPATIBILITY.md); ela **não**
+acontece no startup.
+
+O comando acima é apenas ilustrativo e **não foi executado** nesta auditoria:
+a política deste trabalho é não ler nem modificar o banco real.

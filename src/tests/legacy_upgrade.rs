@@ -462,6 +462,22 @@ async fn startup_refuses_checksum_drift_and_explicit_repair_creates_backup() {
     assert!(err.to_string().contains("repair_migration_checksums"));
     assert_eq!(journal(&path).await, before);
     assert!(!dir.join("backups").exists());
+    let audit_before: i64 = {
+        let pool = raw_pool(&path).await;
+        let value = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type='table' AND name='tina_migration_repair_audit'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        value
+    };
+    assert_eq!(
+        audit_before, 0,
+        "startup não pode criar auditoria de reparo"
+    );
     assert!(dir.join("tina.toml").exists());
 
     let db = Database::open_with_checksum_repair(&path, true)
@@ -473,6 +489,17 @@ async fn startup_refuses_checksum_drift_and_explicit_repair_creates_backup() {
         after.iter().find(|(v, _, _)| *v == 13).unwrap().1,
         m.checksum.as_ref()
     );
+    let audit_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tina_migration_repair_audit")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(audit_rows, 1, "reparo explícito deve registrar auditoria");
+    let audit_backup: String =
+        sqlx::query_scalar("SELECT backup_path FROM tina_migration_repair_audit")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert!(audit_backup.contains("migration-checksum-"));
     drop(db);
 
     let backups: Vec<PathBuf> = std::fs::read_dir(dir.join("backups"))
@@ -513,6 +540,21 @@ async fn real_checksum_divergence_is_never_repaired() {
         assert!(matches!(err, TinaError::MigrationChecksumConflict(_)));
         assert_eq!(journal(&path).await, before);
         assert!(!dir.join("backups").exists());
+    }
+    {
+        let pool = raw_pool(&path).await;
+        let audit: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type='table' AND name='tina_migration_repair_audit'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            audit, 0,
+            "divergência real não pode gerar auditoria de reparo"
+        );
+        pool.close().await;
     }
     assert!(dir.join("tina.toml").exists());
     {

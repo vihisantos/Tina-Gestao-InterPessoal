@@ -37,6 +37,11 @@ impl Database {
     }
 
     async fn open_inner(path: &Path, allow_repair: bool) -> Result<Self> {
+        // Um preflight 023 interrompido deixa o banco em janela de risco.
+        // O startup nunca recupera nem reaplica nada: ele apenas falha fechado
+        // e aponta a ferramenta explícita de recuperação.
+        super::upgrade_preflight::assert_no_interrupted_preflight(path)?;
+
         // `busy_timeout` faz transações concorrentes esperarem o lock de
         // escrita em vez de falharem imediatamente. A hierarquia usa
         // `BEGIN IMMEDIATE`, então esse é o tempo máximo de espera por uma
@@ -73,7 +78,21 @@ impl Database {
             );
         }
 
+        // Checksums iguais não garantem schema igual: validar antes de aplicar
+        // qualquer migration pendente evita que uma divergência antiga seja
+        // mascarada por upgrades posteriores.
+        let mut conn = pool.acquire().await?;
+        super::schema_guard::validate_before_migrations(&mut *conn).await?;
+        drop(conn);
+
         migrator.run(&pool).await?;
+
+        // Validação final com o journal já completo. Valida (somente leitura)
+        // as estruturas críticas das migrations 006, 22, 23 e 24 antes de
+        // entregar o pool para a aplicação.
+        let mut conn = pool.acquire().await?;
+        super::schema_guard::validate_after_migrations(&mut *conn).await?;
+        drop(conn);
 
         Ok(Self { pool })
     }

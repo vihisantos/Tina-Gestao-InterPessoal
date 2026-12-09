@@ -8,7 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "pretest": "svelte-kit sync"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

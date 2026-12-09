@@ -660,3 +660,110 @@ async fn cross_installation_transfer_starts_revision_context_independently() {
 
     let _ = std::fs::remove_file(path);
 }
+
+/// Regressão de upgrade: a migration 023 precisa aplicar sobre um banco legado
+/// (001–012, sem `agent_model_profiles`) sem perder dados, criar a tabela, os
+/// gatilhos e a view, e permanecer idempotente se rodar de novo. Isso cobre o
+/// requisito de não distribuir apenas com banco novo e de não quebrar bancos
+/// anteriores (AGENTS.md, seção "Migrations e dados locais").
+#[tokio::test]
+async fn migration_023_upgrades_legacy_database_and_is_idempotent() {
+    let path = std::env::temp_dir().join(format!(
+        "tina-agent-profile-upgrade-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+
+    // Schema legado: todas as migrations publicadas antes da 023 (001–012).
+    for migration in [
+        include_str!("../../migration/001_initial.sql"),
+        include_str!("../../migration/002_employee_deactivated_at.sql"),
+        include_str!("../../migration/003_employee_status_column.sql"),
+        include_str!("../../migration/004_employee_status_sync.sql"),
+        include_str!("../../migration/005_employee_supervisor_history.sql"),
+        include_str!("../../migration/006_employee_assignment_history.sql"),
+        include_str!("../../migration/007_owner_account.sql"),
+        include_str!("../../migration/008_owner_key_recovery.sql"),
+        include_str!("../../migration/009_organizational_audit_events.sql"),
+        include_str!("../../migration/010_chat_sessions.sql"),
+        include_str!("../../migration/011_audit_owner_context.sql"),
+        include_str!("../../migration/012_audit_extended_owner_context.sql"),
+    ] {
+        sqlx::raw_sql(migration)
+            .execute(&pool)
+            .await
+            .expect("migration legada deve aplicar");
+    }
+
+    for statement in [
+        "INSERT INTO installations (id, name, root_path, version, owner_uuid) \
+         VALUES ('inst-legacy-023', 'Legacy 023', '/tmp/legacy-023', '0.1.0', 'owner-legacy-023')",
+        "INSERT INTO companies (id, installation_id, name) \
+         VALUES ('comp-legacy-023', 'inst-legacy-023', 'Empresa Legacy')",
+        "INSERT INTO departments (id, company_id, name, code) \
+         VALUES ('dept-legacy-023', 'comp-legacy-023', 'Depto Legacy', 'DEPT-LEGACY-023')",
+        "INSERT INTO positions (id, department_id, name) \
+         VALUES ('pos-legacy-023', 'dept-legacy-023', 'Cargo Legacy')",
+        "INSERT INTO employees (id, position_id, name, model_config) \
+         VALUES ('emp-legacy-023', 'pos-legacy-023', 'Agente Legacy', 'nvidia/nemotron-legacy')",
+    ] {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("dados legados devem ser preservados");
+    }
+
+    let migration = include_str!("../../migration/023_agent_model_profiles.sql");
+    sqlx::raw_sql(migration)
+        .execute(&pool)
+        .await
+        .expect("migration 023 deve aplicar sobre banco legado");
+    // `IF NOT EXISTS` em tabela, gatilhos, índices e view torna a reaplicação segura.
+    sqlx::raw_sql(migration)
+        .execute(&pool)
+        .await
+        .expect("migration 023 deve ser idempotente");
+
+    // A aprovação funciona sobre o schema migrado e a leitura fail-closed a expõe.
+    let repository = crate::infra::AgentModelProfileRepository::new(&pool);
+    let approved = repository
+        .approve_for_employee(
+            "emp-legacy-023",
+            "inst-legacy-023",
+            "owner-legacy-023",
+            "comp-legacy-023",
+            "dept-legacy-023",
+            "pos-legacy-023",
+            "nvidia/model-legacy",
+            "aprovação sobre banco migrado",
+        )
+        .await
+        .expect("aprovação deve persistir após upgrade");
+    assert_eq!(approved.revision, 1);
+
+    let executable = repository
+        .find_executable_for_employee("inst-legacy-023", "owner-legacy-023", "emp-legacy-023")
+        .await
+        .unwrap()
+        .expect("perfil aprovado deve ser executável após upgrade");
+    assert_eq!(executable.nvidia_model_id, "nvidia/model-legacy");
+
+    // O dado legado do funcionário continua intacto.
+    let model: String = sqlx::query_scalar("SELECT model_config FROM employees WHERE id = ?")
+        .bind("emp-legacy-023")
+        .fetch_one(&pool)
+        .await
+        .expect("funcionário legado deve continuar existindo");
+    assert_eq!(model, "nvidia/nemotron-legacy");
+
+    pool.close().await;
+    let _ = std::fs::remove_file(path);
+}

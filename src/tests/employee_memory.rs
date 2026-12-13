@@ -1,0 +1,1146 @@
+//! Testes de integração da memória profissional individual e do
+//! aprendizado supervisionado (issue #59).
+//!
+//! Cobrem os critérios de aceite: memória por funcionário com origem,
+//! versão, escopo, aprovação e revogação; aprendizado candidato não
+//! vira memória vigente até validação; dados privados nunca são
+//! compartilhados automaticamente entre funcionários, empresas ou
+//! instalações; transferência de departamento preserva a memória
+//! (vínculo com a matrícula da migration 024); upgrade de banco
+//! 001–012 + 024 → +029.
+//!
+//! Todos os testes usam bancos descartáveis em arquivos temporários.
+//!
+//! Executar com: cargo test employee_memory
+
+use crate::core::memory::{MemoryCategory, MemorySourceKind, MemoryStatus, NewMemoryCandidate};
+use crate::infra::{
+    CompanyRepository, DepartmentRepository, EmployeeMemoryRepository, EmployeeRepository,
+    InstallationRepository, PositionRepository,
+};
+use crate::Database;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const ACTOR: &str = "owner-memoria-test";
+const REVIEWER: &str = "owner-memoria-test";
+
+/// Helper para criar banco de teste único para cada teste.
+async fn setup_test_db(test_name: &str) -> (Database, String) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    let path =
+        std::env::temp_dir().join(format!("tina-memoria-test-{}-{}.db", test_name, timestamp));
+    let path_str = path.to_string_lossy().to_string();
+
+    let db = Database::open(Path::new(&path))
+        .await
+        .expect("Failed to create test database");
+
+    (db, path_str)
+}
+
+/// Helper para limpar banco de teste.
+fn cleanup_test_db(path: &String) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(format!("{path}-wal"));
+    let _ = std::fs::remove_file(format!("{path}-shm"));
+}
+
+/// Cria empresa, departamento e cargo dentro de uma instalação.
+/// Retorna (company_id, department_id, position_id).
+async fn setup_company(
+    db: &Database,
+    installation_id: &str,
+    company_name: &str,
+    dept_code: &str,
+) -> (String, String, String) {
+    let company = CompanyRepository::new(db.pool())
+        .create(installation_id, company_name)
+        .await
+        .expect("Failed to create company");
+
+    let dept = DepartmentRepository::new(db.pool())
+        .create(&company.id, dept_code, "Departamento Memoria", None)
+        .await
+        .expect("Failed to create department");
+
+    let position = PositionRepository::new(db.pool())
+        .create(&dept.id, "Cargo Memoria", 2, 500, None)
+        .await
+        .expect("Failed to create position");
+
+    (company.id, dept.id, position.id)
+}
+
+/// Cria instalação, empresa, departamento, cargo e um funcionário.
+/// Retorna (installation_id, company_id, department_id, position_id, employee_id).
+async fn setup_employee(
+    db: &Database,
+    company_name: &str,
+    employee_name: &str,
+) -> (String, String, String, String, String) {
+    let installation = InstallationRepository::new(db.pool())
+        .create("Memoria Test Installation", ACTOR)
+        .await
+        .expect("Failed to create installation");
+
+    let (company_id, department_id, position_id) =
+        setup_company(db, &installation.id, company_name, "DEPT-MEM").await;
+
+    let employee = EmployeeRepository::new(db.pool())
+        .create(&position_id, employee_name, None, None)
+        .await
+        .expect("Failed to create employee");
+
+    (
+        installation.id,
+        company_id,
+        department_id,
+        position_id,
+        employee.id,
+    )
+}
+
+fn candidate<'a>(content: &'a str) -> NewMemoryCandidate<'a> {
+    NewMemoryCandidate::new(
+        MemoryCategory::Procedure,
+        content,
+        MemorySourceKind::Chat,
+        "chat-session-test-1",
+    )
+}
+
+#[tokio::test]
+async fn test_memoria_candidata_aprovacao_e_leitura_vigente() {
+    let (db, path) = setup_test_db("aprovacao").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+
+    let memory_id = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Cliente prefere relatorio semanal as segundas")
+                .with_source_context("conversa de onboarding"),
+        )
+        .await
+        .expect("Failed to propose candidate");
+
+    // Candidata ainda nao e memoria vigente: nao aparece na leitura
+    // corrente, mas aguarda na fila de revisao.
+    let current = repo
+        .list_current(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list current memories");
+    assert!(current.is_empty(), "candidata nao pode ser memoria vigente");
+
+    let pending = repo
+        .list_pending_review(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list pending memories");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, memory_id);
+    assert_eq!(pending[0].status, MemoryStatus::Candidate);
+    assert_eq!(pending[0].source_kind, MemorySourceKind::Chat);
+    assert_eq!(pending[0].source_ref, "chat-session-test-1");
+    assert_eq!(pending[0].created_by, ACTOR);
+    assert_eq!(pending[0].version, 1);
+
+    repo.approve(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &memory_id,
+        REVIEWER,
+        Some("confirmado com o cliente"),
+    )
+    .await
+    .expect("Failed to approve memory");
+
+    let current = repo
+        .list_current(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list current memories");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, memory_id);
+    assert_eq!(current[0].status, MemoryStatus::Approved);
+    assert!(current[0].status.is_current());
+    assert_eq!(current[0].reviewed_by.as_deref(), Some(REVIEWER));
+    assert!(current[0].reviewed_at.is_some());
+    assert_eq!(
+        current[0].review_note.as_deref(),
+        Some("confirmado com o cliente")
+    );
+
+    // Aprovada sai da fila de revisao; revisar de novo e rejeitado.
+    let pending = repo
+        .list_pending_review(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list pending memories");
+    assert!(pending.is_empty());
+    assert!(repo
+        .approve(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            &memory_id,
+            REVIEWER,
+            None,
+        )
+        .await
+        .is_err());
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_rejeitada_nunca_vigente() {
+    let (db, path) = setup_test_db("rejeicao").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+    let memory_id = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Aprendizado duvidoso sem confirmacao"),
+        )
+        .await
+        .expect("Failed to propose candidate");
+
+    repo.reject(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &memory_id,
+        REVIEWER,
+        Some("sem evidencia suficiente"),
+    )
+    .await
+    .expect("Failed to reject memory");
+
+    let current = repo
+        .list_current(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list current memories");
+    assert!(current.is_empty(), "rejeitada nunca pode ser vigente");
+
+    // O historico preserva a rejeicao com revisor e motivo da revisao.
+    let history = repo
+        .list_history(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, MemoryStatus::Rejected);
+    assert_eq!(history[0].reviewed_by.as_deref(), Some(REVIEWER));
+    assert_eq!(
+        history[0].review_note.as_deref(),
+        Some("sem evidencia suficiente")
+    );
+
+    // Rejeitada e estado final: nao pode ser aprovada depois.
+    assert!(repo
+        .approve(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            &memory_id,
+            REVIEWER,
+            None,
+        )
+        .await
+        .is_err());
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_isolamento_funcionarios_empresas_instalacoes() {
+    let (db, path) = setup_test_db("isolamento").await;
+    let (installation_id, company_id, _, position_id, employee_a) =
+        setup_employee(&db, "Empresa A", "Funcionaria A").await;
+
+    // Segundo funcionario na mesma empresa.
+    let employee_b = EmployeeRepository::new(db.pool())
+        .create(&position_id, "Funcionario B", None, None)
+        .await
+        .expect("Failed to create employee B");
+
+    // Segunda empresa na mesma instalacao.
+    let (company2_id, _, position2_id) =
+        setup_company(&db, &installation_id, "Empresa B", "DEPT-MEM2").await;
+    let employee_c = EmployeeRepository::new(db.pool())
+        .create(&position2_id, "Funcionaria C", None, None)
+        .await
+        .expect("Failed to create employee C");
+
+    // Segunda instalacao com sua propria empresa e funcionario.
+    let installation2 = InstallationRepository::new(db.pool())
+        .create("Memoria Test Installation 2", "owner-memoria-test-2")
+        .await
+        .expect("Failed to create installation 2");
+    let (company3_id, _, position3_id) =
+        setup_company(&db, &installation2.id, "Empresa C", "DEPT-MEM3").await;
+    let employee_d = EmployeeRepository::new(db.pool())
+        .create(&position3_id, "Funcionario D", None, None)
+        .await
+        .expect("Failed to create employee D");
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+    let memory_id = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_a,
+            ACTOR,
+            candidate("Dado privado da funcionaria A"),
+        )
+        .await
+        .expect("Failed to propose candidate");
+    repo.approve(
+        &installation_id,
+        &company_id,
+        &employee_a,
+        &memory_id,
+        REVIEWER,
+        None,
+    )
+    .await
+    .expect("Failed to approve memory");
+
+    // Outro funcionario da mesma empresa: nada vaza.
+    assert!(repo
+        .list_current(&installation_id, &company_id, &employee_b.id)
+        .await
+        .expect("list B")
+        .is_empty());
+    assert!(repo
+        .get(&installation_id, &company_id, &employee_b.id, &memory_id)
+        .await
+        .expect("get B")
+        .is_none());
+
+    // Outra empresa da mesma instalacao: nada vaza.
+    assert!(repo
+        .list_current(&installation_id, &company2_id, &employee_c.id)
+        .await
+        .expect("list C")
+        .is_empty());
+    assert!(repo
+        .list_history(&installation_id, &company2_id, &employee_a)
+        .await
+        .expect("history wrong company")
+        .is_empty());
+
+    // Outra instalacao: nada vaza, nem lendo nem escrevendo.
+    assert!(repo
+        .list_current(&installation2.id, &company3_id, &employee_d.id)
+        .await
+        .expect("list D")
+        .is_empty());
+    assert!(repo
+        .list_current(&installation2.id, &company_id, &employee_a)
+        .await
+        .expect("list wrong installation")
+        .is_empty());
+    assert!(repo
+        .propose_candidate(
+            &installation2.id,
+            &company_id,
+            &employee_a,
+            ACTOR,
+            candidate("Tentativa cross-installation"),
+        )
+        .await
+        .is_err());
+
+    // Escrita cruzada: aprovar/revogar a memoria de A no escopo de B
+    // falha sem alterar o estado.
+    let candidate_b = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_a,
+            ACTOR,
+            candidate("Segunda memoria de A"),
+        )
+        .await
+        .expect("Failed to propose second candidate");
+    assert!(repo
+        .approve(
+            &installation_id,
+            &company_id,
+            &employee_b.id,
+            &candidate_b,
+            REVIEWER,
+            None,
+        )
+        .await
+        .is_err());
+    assert!(repo
+        .revoke(
+            &installation_id,
+            &company_id,
+            &employee_b.id,
+            &memory_id,
+            ACTOR,
+            "tentativa indevida",
+        )
+        .await
+        .is_err());
+
+    // A memoria de A continua vigente e intacta.
+    let current_a = repo
+        .list_current(&installation_id, &company_id, &employee_a)
+        .await
+        .expect("list A");
+    assert_eq!(current_a.len(), 1);
+    assert_eq!(current_a[0].id, memory_id);
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_revogacao_preserva_historico() {
+    let (db, path) = setup_test_db("revogacao").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+    let memory_id = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Procedimento antigo de fechamento"),
+        )
+        .await
+        .expect("Failed to propose candidate");
+    repo.approve(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &memory_id,
+        REVIEWER,
+        None,
+    )
+    .await
+    .expect("Failed to approve memory");
+
+    // Revogacao sem motivo e rejeitada.
+    assert!(repo
+        .revoke(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            &memory_id,
+            ACTOR,
+            "  ",
+        )
+        .await
+        .is_err());
+
+    repo.revoke(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &memory_id,
+        ACTOR,
+        "procedimento substituido pela nova politica",
+    )
+    .await
+    .expect("Failed to revoke memory");
+
+    // Revogada sai da leitura corrente...
+    let current = repo
+        .list_current(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list current memories");
+    assert!(
+        current.is_empty(),
+        "revogada nao pode ser lida como vigente"
+    );
+
+    // ...mas o historico auditavel permanece integral.
+    let history = repo
+        .list_history(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, MemoryStatus::Revoked);
+    assert_eq!(history[0].revoked_by.as_deref(), Some(ACTOR));
+    assert!(history[0].revoked_at.is_some());
+    assert_eq!(
+        history[0].revocation_reason.as_deref(),
+        Some("procedimento substituido pela nova politica")
+    );
+    assert_eq!(history[0].content, "Procedimento antigo de fechamento");
+
+    // Revogar de novo falha; candidata nao pode ser revogada.
+    assert!(repo
+        .revoke(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            &memory_id,
+            ACTOR,
+            "de novo",
+        )
+        .await
+        .is_err());
+    let pending_id = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Candidata qualquer"),
+        )
+        .await
+        .expect("Failed to propose candidate");
+    assert!(repo
+        .revoke(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            &pending_id,
+            ACTOR,
+            "cedo demais",
+        )
+        .await
+        .is_err());
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_proveniencia_obrigatoria() {
+    let (db, path) = setup_test_db("proveniencia").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+
+    // Sem referencia a origem: rejeitado no repositorio.
+    let sem_origem = NewMemoryCandidate::new(
+        MemoryCategory::Context,
+        "conteudo sem origem",
+        MemorySourceKind::Chat,
+        "",
+    );
+    assert!(repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            sem_origem
+        )
+        .await
+        .is_err());
+
+    // Conteudo vazio: rejeitado.
+    let sem_conteudo = NewMemoryCandidate::new(
+        MemoryCategory::Context,
+        "   ",
+        MemorySourceKind::Owner,
+        "manual:owner",
+    );
+    assert!(repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            sem_conteudo,
+        )
+        .await
+        .is_err());
+
+    // Sem ator autenticado: rejeitado.
+    assert!(repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            "",
+            candidate("conteudo valido"),
+        )
+        .await
+        .is_err());
+
+    // O banco tambem rejeita escrita direta sem proveniencia...
+    let raw_sem_origem = sqlx::query(
+        "INSERT INTO employee_memory_entries \
+         (id, employee_id, installation_id, company_id, category, content, \
+          source_kind, source_ref, created_by) \
+         VALUES ('raw-1', ?, ?, ?, 'context', 'x', 'chat', '', 'ator')",
+    )
+    .bind(&employee_id)
+    .bind(&installation_id)
+    .bind(&company_id)
+    .execute(db.pool())
+    .await;
+    assert!(
+        raw_sem_origem.is_err(),
+        "CHECK de proveniencia deve bloquear"
+    );
+
+    // ...e memoria nascendo aprovada sem revisao.
+    let raw_aprovada = sqlx::query(
+        "INSERT INTO employee_memory_entries \
+         (id, employee_id, installation_id, company_id, category, content, \
+          source_kind, source_ref, status, created_by, reviewed_by, reviewed_at) \
+         VALUES ('raw-2', ?, ?, ?, 'context', 'x', 'chat', 'ref', 'approved', \
+                 'ator', 'revisor', datetime('now'))",
+    )
+    .bind(&employee_id)
+    .bind(&installation_id)
+    .bind(&company_id)
+    .execute(db.pool())
+    .await;
+    assert!(
+        raw_aprovada.is_err(),
+        "entrada deve nascer candidata, nunca aprovada"
+    );
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_imutabilidade_e_transicoes() {
+    let (db, path) = setup_test_db("imutabilidade").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+    let memory_id = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Conteudo original imutavel"),
+        )
+        .await
+        .expect("Failed to propose candidate");
+
+    // Editar conteudo/proveniencia direto no banco: bloqueado.
+    assert!(
+        sqlx::query("UPDATE employee_memory_entries SET content = 'adulterado' WHERE id = ?")
+            .bind(&memory_id)
+            .execute(db.pool())
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE employee_memory_entries SET source_ref = 'outra' WHERE id = ?")
+            .bind(&memory_id)
+            .execute(db.pool())
+            .await
+            .is_err()
+    );
+
+    // Apagar historico: bloqueado.
+    assert!(
+        sqlx::query("DELETE FROM employee_memory_entries WHERE id = ?")
+            .bind(&memory_id)
+            .execute(db.pool())
+            .await
+            .is_err()
+    );
+
+    // Transicao invalida candidata -> revogada: bloqueada.
+    assert!(sqlx::query(
+        "UPDATE employee_memory_entries SET status = 'revoked', revoked_by = 'x', \
+         revoked_at = datetime('now'), revocation_reason = 'y' WHERE id = ?",
+    )
+    .bind(&memory_id)
+    .execute(db.pool())
+    .await
+    .is_err());
+
+    // Aprovar sem revisor: bloqueado.
+    assert!(
+        sqlx::query("UPDATE employee_memory_entries SET status = 'approved' WHERE id = ?")
+            .bind(&memory_id)
+            .execute(db.pool())
+            .await
+            .is_err()
+    );
+
+    // INSERT OR REPLACE sobre o mesmo id: bloqueado (padrao 024).
+    assert!(sqlx::query(
+        "INSERT OR REPLACE INTO employee_memory_entries \
+         (id, employee_id, installation_id, company_id, category, content, \
+          source_kind, source_ref, created_by) \
+         VALUES (?, ?, ?, ?, 'context', 'substituido', 'chat', 'ref', 'ator')",
+    )
+    .bind(&memory_id)
+    .bind(&employee_id)
+    .bind(&installation_id)
+    .bind(&company_id)
+    .execute(db.pool())
+    .await
+    .is_err());
+
+    // A entrada original permanece intacta e candidata.
+    let entry = repo
+        .get(&installation_id, &company_id, &employee_id, &memory_id)
+        .await
+        .expect("get memory")
+        .expect("memory should exist");
+    assert_eq!(entry.content, "Conteudo original imutavel");
+    assert_eq!(entry.status, MemoryStatus::Candidate);
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_versionamento_correcao() {
+    let (db, path) = setup_test_db("versionamento").await;
+    let (installation_id, company_id, _, position_id, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+    let v1 = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Prazo de entrega: 5 dias"),
+        )
+        .await
+        .expect("Failed to propose v1");
+    repo.approve(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &v1,
+        REVIEWER,
+        None,
+    )
+    .await
+    .expect("Failed to approve v1");
+
+    // Correcao nasce candidata: v1 continua vigente ate a aprovacao.
+    let v2 = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Prazo de entrega: 3 dias").superseding(&v1),
+        )
+        .await
+        .expect("Failed to propose v2");
+
+    let current = repo
+        .list_current(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, v1, "v1 segue vigente ate v2 ser aprovada");
+
+    // Segunda sucessora viva para a mesma versao: rejeitada.
+    assert!(repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Prazo de entrega: 2 dias").superseding(&v1),
+        )
+        .await
+        .is_err());
+
+    repo.approve(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &v2,
+        REVIEWER,
+        Some("novo acordo com fornecedor"),
+    )
+    .await
+    .expect("Failed to approve v2");
+
+    let current = repo
+        .list_current(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, v2);
+    assert_eq!(current[0].version, 2);
+    assert_eq!(current[0].supersedes_id.as_deref(), Some(v1.as_str()));
+
+    let history = repo
+        .list_history(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("list history");
+    assert_eq!(history.len(), 2);
+    let old = history.iter().find(|e| e.id == v1).expect("v1 in history");
+    assert_eq!(old.status, MemoryStatus::Superseded);
+    assert_eq!(old.superseded_by.as_deref(), Some(v2.as_str()));
+    assert_eq!(old.content, "Prazo de entrega: 5 dias");
+
+    // Corrigir memoria de outro funcionario: rejeitado.
+    let other = EmployeeRepository::new(db.pool())
+        .create(&position_id, "Outro Funcionario", None, None)
+        .await
+        .expect("Failed to create other employee");
+    assert!(repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &other.id,
+            ACTOR,
+            candidate("Correcao cruzada indevida").superseding(&v2),
+        )
+        .await
+        .is_err());
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_transferencia_departamento_preserva() {
+    let (db, path) = setup_test_db("transferencia").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+    let memory_id = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Memoria que acompanha a matricula"),
+        )
+        .await
+        .expect("Failed to propose candidate");
+    repo.approve(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &memory_id,
+        REVIEWER,
+        None,
+    )
+    .await
+    .expect("Failed to approve memory");
+
+    // Novo departamento e cargo na mesma empresa; transferencia real
+    // pelo servico de movimentacao (historico de atribuicao incluido).
+    let dept2 = DepartmentRepository::new(db.pool())
+        .create(&company_id, "DEPT-NOVO", "Departamento Novo", None)
+        .await
+        .expect("Failed to create department 2");
+    let position2 = PositionRepository::new(db.pool())
+        .create(&dept2.id, "Cargo Novo", 3, 600, None)
+        .await
+        .expect("Failed to create position 2");
+
+    EmployeeRepository::new(db.pool())
+        .change_position(&employee_id, &company_id, &position2.id)
+        .await
+        .expect("Failed to transfer employee");
+
+    // A matricula e a mesma e a memoria vigente acompanha a
+    // funcionaria no novo departamento.
+    let current = repo
+        .list_current(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("list current after transfer");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, memory_id);
+    assert_eq!(current[0].employee_id, employee_id);
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_auditoria_organizacional() {
+    let (db, path) = setup_test_db("auditoria").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+    let secret_content = "conteudo confidencial que nao vai para auditoria";
+    let memory_id = repo
+        .propose_candidate_as_owner(
+            &installation_id,
+            ACTOR,
+            &company_id,
+            &employee_id,
+            candidate(secret_content),
+        )
+        .await
+        .expect("Failed to propose as owner");
+    repo.approve_as_owner(
+        &installation_id,
+        ACTOR,
+        &company_id,
+        &employee_id,
+        &memory_id,
+        None,
+    )
+    .await
+    .expect("Failed to approve as owner");
+    repo.revoke_as_owner(
+        &installation_id,
+        ACTOR,
+        &company_id,
+        &employee_id,
+        &memory_id,
+        "motivo registrado",
+    )
+    .await
+    .expect("Failed to revoke as owner");
+
+    let events: Vec<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT action, actor_id, metadata_json FROM organizational_audit_events \
+         WHERE entity_type = 'employee_memory' AND entity_id = ? ORDER BY rowid ASC",
+    )
+    .bind(&memory_id)
+    .fetch_all(db.pool())
+    .await
+    .expect("Failed to read audit events");
+
+    let actions: Vec<&str> = events.iter().map(|(a, _, _)| a.as_str()).collect();
+    assert_eq!(
+        actions,
+        vec![
+            "memory_candidate_created",
+            "memory_approved",
+            "memory_revoked"
+        ]
+    );
+    for (_, actor_id, metadata) in &events {
+        assert_eq!(actor_id.as_deref(), Some(ACTOR));
+        assert!(
+            !metadata.contains(secret_content),
+            "conteudo da memoria nunca vai para os metadados de auditoria"
+        );
+    }
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_fluxo_proprietario_tina_app() {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-memoria-app-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let app = crate::TinaApp::initialize_at(&path, "memoria-app-install", ACTOR)
+        .await
+        .expect("Failed to initialize app");
+
+    // Sessao bloqueada: escrita negada e registrada na auditoria.
+    let locked = app
+        .owner_propose_employee_memory("funcionario-inexistente", candidate("x"))
+        .await;
+    assert!(locked.is_err());
+
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    let company = app
+        .owner_create_company("Empresa App Memoria")
+        .await
+        .expect("create company");
+    let department = app
+        .owner_create_department(&company.id, "DEPT-APP", "Departamento App", None)
+        .await
+        .expect("create department");
+    let position = app
+        .owner_create_position(&department.id, "Cargo App", 2, 500, None)
+        .await
+        .expect("create position");
+    let employee = app
+        .owner_create_employee(&position.id, "Funcionaria App", None, None)
+        .await
+        .expect("create employee");
+
+    let memory_id = app
+        .owner_propose_employee_memory(
+            &employee.id,
+            candidate("Aprendizado via fluxo do proprietario"),
+        )
+        .await
+        .expect("propose memory");
+
+    // Antes da aprovacao, nao e memoria vigente.
+    assert!(app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current")
+        .is_empty());
+    assert_eq!(
+        app.owner_list_pending_employee_memories(&employee.id)
+            .await
+            .expect("list pending")
+            .len(),
+        1
+    );
+
+    app.owner_approve_employee_memory(&employee.id, &memory_id, None)
+        .await
+        .expect("approve memory");
+    let current = app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, memory_id);
+
+    app.owner_revoke_employee_memory(&employee.id, &memory_id, "revogada no teste")
+        .await
+        .expect("revoke memory");
+    assert!(app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current after revoke")
+        .is_empty());
+    let history = app
+        .owner_employee_memory_history(&employee.id)
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, MemoryStatus::Revoked);
+
+    // A tentativa com sessao bloqueada ficou registrada como negada.
+    let denied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events \
+         WHERE entity_type = 'employee_memory' AND outcome = 'denied'",
+    )
+    .fetch_one(app.database().pool())
+    .await
+    .expect("count denied events");
+    assert_eq!(denied, 1);
+
+    drop(app);
+    cleanup_test_db(&path_str);
+}
+
+#[tokio::test]
+async fn test_memoria_upgrade_de_banco_001_012_024_para_029() {
+    // Banco descartavel simulando uma instalacao existente na main
+    // atual (migrations 001-012 + 024), depois atualizado com a 029.
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-memoria-upgrade-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("Failed to open upgrade test database");
+
+    let legacy_migrations: [&str; 13] = [
+        include_str!("../../migration/001_initial.sql"),
+        include_str!("../../migration/002_employee_deactivated_at.sql"),
+        include_str!("../../migration/003_employee_status_column.sql"),
+        include_str!("../../migration/004_employee_status_sync.sql"),
+        include_str!("../../migration/005_employee_supervisor_history.sql"),
+        include_str!("../../migration/006_employee_assignment_history.sql"),
+        include_str!("../../migration/007_owner_account.sql"),
+        include_str!("../../migration/008_owner_key_recovery.sql"),
+        include_str!("../../migration/009_organizational_audit_events.sql"),
+        include_str!("../../migration/010_chat_sessions.sql"),
+        include_str!("../../migration/011_audit_owner_context.sql"),
+        include_str!("../../migration/012_audit_extended_owner_context.sql"),
+        include_str!("../../migration/024_employee_identity.sql"),
+    ];
+    for sql in legacy_migrations {
+        sqlx::raw_sql(sql)
+            .execute(&pool)
+            .await
+            .expect("Failed to apply legacy migration");
+    }
+
+    // Organizacao e funcionario pre-existentes no banco legado.
+    sqlx::raw_sql(
+        "INSERT INTO installations (id, name, root_path, version, owner_uuid) VALUES ('inst-up', 'Instalacao Legada', 'C:/tina-upgrade-test', '1.0.0', 'owner-up'); \
+         INSERT INTO companies (id, installation_id, name) VALUES ('comp-up', 'inst-up', 'Empresa Legada'); \
+         INSERT INTO departments (id, company_id, code, name) VALUES ('dept-up', 'comp-up', 'LEG', 'Departamento Legado'); \
+         INSERT INTO positions (id, department_id, name, level, authority_level) VALUES ('pos-up', 'dept-up', 'Cargo Legado', 1, 10); \
+         INSERT INTO employees (id, position_id, name, model_config) VALUES ('emp-up', 'pos-up', 'Funcionario Legado', 'nvidia/test');",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to seed legacy organization");
+
+    // Upgrade: aplica a 029 sobre o banco legado.
+    sqlx::raw_sql(include_str!("../../migration/029_employee_memoria.sql"))
+        .execute(&pool)
+        .await
+        .expect("Failed to apply migration 029");
+
+    // Reaplicacao manual e segura (idempotente).
+    sqlx::raw_sql(include_str!("../../migration/029_employee_memoria.sql"))
+        .execute(&pool)
+        .await
+        .expect("Migration 029 should be idempotent");
+
+    // O funcionario legado ganha memoria vinculada a sua matricula.
+    let repo = EmployeeMemoryRepository::new(&pool);
+    let memory_id = repo
+        .propose_candidate(
+            "inst-up",
+            "comp-up",
+            "emp-up",
+            ACTOR,
+            candidate("Memoria registrada apos upgrade"),
+        )
+        .await
+        .expect("Failed to propose memory after upgrade");
+    repo.approve("inst-up", "comp-up", "emp-up", &memory_id, REVIEWER, None)
+        .await
+        .expect("Failed to approve memory after upgrade");
+
+    let current = repo
+        .list_current("inst-up", "comp-up", "emp-up")
+        .await
+        .expect("Failed to list memories after upgrade");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, memory_id);
+    assert_eq!(current[0].employee_id, "emp-up");
+
+    // A identidade permanente da 024 continua protegida apos o upgrade.
+    let delete_identity = sqlx::query("DELETE FROM employees WHERE id = 'emp-up'")
+        .execute(&pool)
+        .await;
+    assert!(
+        delete_identity.is_err(),
+        "identidade permanente deve continuar protegida apos o upgrade"
+    );
+
+    pool.close().await;
+    cleanup_test_db(&path_str);
+}

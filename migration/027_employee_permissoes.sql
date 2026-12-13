@@ -23,13 +23,17 @@ CREATE TABLE IF NOT EXISTS agent_permission_grants (
     id TEXT PRIMARY KEY NOT NULL,
     employee_id TEXT NOT NULL REFERENCES employees(id),
     tool TEXT NOT NULL
-        CHECK (length(trim(tool)) > 0 AND tool = trim(tool) AND tool <> '*'),
+        CHECK (length(trim(tool, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0
+               AND tool = trim(tool, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))
+               AND tool <> '*'),
     resource_scope TEXT NOT NULL
-        CHECK (length(trim(resource_scope)) > 0
-               AND resource_scope = trim(resource_scope)
+        CHECK (length(trim(resource_scope, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0
+               AND resource_scope = trim(resource_scope, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))
                AND resource_scope <> '*'),
     approved_by TEXT NOT NULL
-        CHECK (length(trim(approved_by)) > 0 AND approved_by = trim(approved_by)),
+        CHECK (length(trim(approved_by, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0
+               AND approved_by = trim(approved_by, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))
+               AND approved_by <> '*'),
     granted_at TEXT NOT NULL DEFAULT (datetime('now')),
     revoked_at TEXT,
     CHECK (revoked_at IS NULL OR revoked_at >= granted_at)

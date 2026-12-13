@@ -925,46 +925,117 @@ mod tests {
         let (pool, path) = migrated_pool("checks_sql").await;
         let (_installation_id, _company_id, employee_id) = seed_chain(&pool, "chk").await;
 
-        // A camada de banco espelha `validate_exact`: curinga com espaços,
-        // espaços nas bordas e curinga puro são rejeitados mesmo via SQL
-        // direto, sem passar pela API Rust.
-        for (tool, resource_scope) in [
-            (" * ", "docs:a"),
-            ("read_file", " * "),
-            (" read_file", "docs:a"),
-            ("read_file ", "docs:a"),
-            ("read_file", "docs:a "),
-            ("*", "docs:a"),
-            ("read_file", "*"),
+        // Para `tool`, `resource_scope` e `approved_by`, a camada de banco
+        // espelha `validate_exact` quanto a vazio, whitespace Unicode nas
+        // bordas e curinga `'*'`; `employee_id`/`grant_id` seguem validados
+        // só no Rust (FK/PK no banco). Curinga com espaços, espaços e demais
+        // whitespace Unicode nas bordas e curinga puro são rejeitados mesmo
+        // via SQL direto, sem passar pela API Rust.
+        for (tool, resource_scope, approved_by) in [
+            (" * ", "docs:a", "owner-chk"),
+            ("read_file", " * ", "owner-chk"),
+            (" read_file", "docs:a", "owner-chk"),
+            ("read_file ", "docs:a", "owner-chk"),
+            ("read_file", "docs:a ", "owner-chk"),
+            ("*", "docs:a", "owner-chk"),
+            ("read_file", "*", "owner-chk"),
+            ("read_file", "docs:a", "*"),
+            ("read_file", "docs:a", " * "),
+            ("read_file", "docs:a", ""),
+            ("read_file", "docs:a", " "),
+            ("read_file", "docs:a", "\towner"),
+            ("read_file", "docs:a", "owner\n"),
+            ("read_file", "docs:a", "\u{00a0}owner"),
+            ("read_file", "docs:a", "owner\u{3000}"),
+            ("\tread_file", "docs:a", "owner-chk"),
+            ("read_file\n", "docs:a", "owner-chk"),
+            ("\u{00a0}read_file", "docs:a", "owner-chk"),
+            ("read_file\u{2003}", "docs:a", "owner-chk"),
+            ("read_file", "\tdocs:a", "owner-chk"),
+            ("read_file", "docs:a\r", "owner-chk"),
+            ("read_file", "\u{202f}docs:a", "owner-chk"),
         ] {
             let rejected = sqlx::query(
                 "INSERT INTO agent_permission_grants
                     (id, employee_id, tool, resource_scope, approved_by)
-                 VALUES (?, ?, ?, ?, 'owner-chk')",
+                 VALUES (?, ?, ?, ?, ?)",
             )
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(&employee_id)
             .bind(tool)
             .bind(resource_scope)
+            .bind(approved_by)
             .execute(&pool)
             .await;
             assert!(
                 rejected.is_err(),
-                "SQL direto deveria rejeitar tool={tool:?} escopo={resource_scope:?}"
+                "SQL direto deveria rejeitar tool={tool:?} escopo={resource_scope:?} approved_by={approved_by:?}"
             );
         }
 
-        // Controle: valores exatos continuam aceitos.
-        sqlx::query(
-            "INSERT INTO agent_permission_grants
-                (id, employee_id, tool, resource_scope, approved_by)
-             VALUES (?, ?, 'read_file', 'docs:a', 'owner-chk')",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(&employee_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+        // Controles: valores exatos, espaço interno em `approved_by` e
+        // escopo `docs:*` (o Rust só rejeita exatamente `'*'`) são aceitos.
+        for (tool, resource_scope, approved_by) in [
+            ("read_file", "docs:a", "owner-chk"),
+            ("read_file", "docs:b", "Ana Maria"),
+            ("send_message", "docs:*", "owner-chk"),
+        ] {
+            sqlx::query(
+                "INSERT INTO agent_permission_grants
+                    (id, employee_id, tool, resource_scope, approved_by)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&employee_id)
+            .bind(tool)
+            .bind(resource_scope)
+            .bind(approved_by)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn rust_rejeita_curinga_e_whitespace_unicode_nos_tres_campos() {
+        let (pool, path) = migrated_pool("checks_rust").await;
+        let (_installation_id, _company_id, employee_id) = seed_chain(&pool, "chkr").await;
+
+        for (tool, resource_scope, approved_by) in [
+            ("read_file", "docs:a", "*"),
+            ("read_file", "docs:a", " * "),
+            ("read_file", "docs:a", ""),
+            ("read_file", "docs:a", " "),
+            ("read_file", "docs:a", "\towner"),
+            ("read_file", "docs:a", "owner\n"),
+            ("read_file", "docs:a", "\u{00a0}owner"),
+            ("read_file", "docs:a", "owner\u{3000}"),
+            ("\tread_file", "docs:a", "owner-chkr"),
+            ("read_file\n", "docs:a", "owner-chkr"),
+            ("\u{00a0}read_file", "docs:a", "owner-chkr"),
+            ("read_file\u{2003}", "docs:a", "owner-chkr"),
+            ("read_file", "\tdocs:a", "owner-chkr"),
+            ("read_file", "docs:a\r", "owner-chkr"),
+            ("read_file", "\u{202f}docs:a", "owner-chkr"),
+        ] {
+            let rejected =
+                grant_tool_permission(&pool, &employee_id, tool, resource_scope, approved_by).await;
+            assert!(
+                matches!(rejected, Err(TinaError::Validation(_))),
+                "Rust deveria rejeitar tool={tool:?} escopo={resource_scope:?} approved_by={approved_by:?}, obteve {rejected:?}"
+            );
+        }
+
+        // Controles: espaço interno em `approved_by` e escopo `docs:*`
+        // continuam aceitos.
+        grant_tool_permission(&pool, &employee_id, "read_file", "docs:a", "Ana Maria")
+            .await
+            .unwrap();
+        grant_tool_permission(&pool, &employee_id, "send_message", "docs:*", "owner-chkr")
+            .await
+            .unwrap();
 
         cleanup(&path);
     }

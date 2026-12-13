@@ -22,10 +22,14 @@
 CREATE TABLE IF NOT EXISTS agent_permission_grants (
     id TEXT PRIMARY KEY NOT NULL,
     employee_id TEXT NOT NULL REFERENCES employees(id),
-    tool TEXT NOT NULL CHECK (length(trim(tool)) > 0 AND tool <> '*'),
+    tool TEXT NOT NULL
+        CHECK (length(trim(tool)) > 0 AND tool = trim(tool) AND tool <> '*'),
     resource_scope TEXT NOT NULL
-        CHECK (length(trim(resource_scope)) > 0 AND resource_scope <> '*'),
-    approved_by TEXT NOT NULL CHECK (length(trim(approved_by)) > 0),
+        CHECK (length(trim(resource_scope)) > 0
+               AND resource_scope = trim(resource_scope)
+               AND resource_scope <> '*'),
+    approved_by TEXT NOT NULL
+        CHECK (length(trim(approved_by)) > 0 AND approved_by = trim(approved_by)),
     granted_at TEXT NOT NULL DEFAULT (datetime('now')),
     revoked_at TEXT,
     CHECK (revoked_at IS NULL OR revoked_at >= granted_at)

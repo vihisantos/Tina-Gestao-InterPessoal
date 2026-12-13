@@ -171,22 +171,28 @@ async fn record_denied_tool_authorization(
     tool: &str,
     resource_scope: &str,
 ) {
+    // A empresa é derivada somente quando pertence à instalação do
+    // contexto: com instalação inconsistente, nenhum evento é gravado,
+    // para a trilha nunca registrar escopo trocado (empresa de outra
+    // instalação). A negação em si já foi decidida e não depende disto.
     let _ = sqlx::query(
         "INSERT INTO organizational_audit_events
             (id, installation_id, company_id, entity_type, entity_id, action, outcome, metadata_json)
-         VALUES (?, ?, (SELECT d.company_id FROM employees e
-                           JOIN positions p ON p.id = e.position_id
-                           JOIN departments d ON d.id = p.department_id
-                          WHERE e.id = ?),
-                 'agent_permission', ?, 'tool_authorization', 'denied',
-                 json_object('tool', ?, 'resource_scope', ?))",
+         SELECT ?, ?, c.id, 'agent_permission', ?, 'tool_authorization', 'denied',
+                json_object('tool', ?, 'resource_scope', ?)
+         FROM employees e
+         JOIN positions p ON p.id = e.position_id
+         JOIN departments d ON d.id = p.department_id
+         JOIN companies c ON c.id = d.company_id AND c.installation_id = ?
+         WHERE e.id = ?",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(installation_id)
     .bind(employee_id)
-    .bind(employee_id)
     .bind(tool)
     .bind(resource_scope)
+    .bind(installation_id)
+    .bind(employee_id)
     .execute(pool)
     .await;
 }
@@ -912,5 +918,104 @@ mod tests {
         .is_ok());
 
         cleanup(&path_str);
+    }
+
+    #[tokio::test]
+    async fn banco_rejeita_curinga_e_espacos_via_sql_direto() {
+        let (pool, path) = migrated_pool("checks_sql").await;
+        let (_installation_id, _company_id, employee_id) = seed_chain(&pool, "chk").await;
+
+        // A camada de banco espelha `validate_exact`: curinga com espaços,
+        // espaços nas bordas e curinga puro são rejeitados mesmo via SQL
+        // direto, sem passar pela API Rust.
+        for (tool, resource_scope) in [
+            (" * ", "docs:a"),
+            ("read_file", " * "),
+            (" read_file", "docs:a"),
+            ("read_file ", "docs:a"),
+            ("read_file", "docs:a "),
+            ("*", "docs:a"),
+            ("read_file", "*"),
+        ] {
+            let rejected = sqlx::query(
+                "INSERT INTO agent_permission_grants
+                    (id, employee_id, tool, resource_scope, approved_by)
+                 VALUES (?, ?, ?, ?, 'owner-chk')",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&employee_id)
+            .bind(tool)
+            .bind(resource_scope)
+            .execute(&pool)
+            .await;
+            assert!(
+                rejected.is_err(),
+                "SQL direto deveria rejeitar tool={tool:?} escopo={resource_scope:?}"
+            );
+        }
+
+        // Controle: valores exatos continuam aceitos.
+        sqlx::query(
+            "INSERT INTO agent_permission_grants
+                (id, employee_id, tool, resource_scope, approved_by)
+             VALUES (?, ?, 'read_file', 'docs:a', 'owner-chk')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&employee_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn negacao_cross_installation_nao_grava_evento_com_escopo_trocado() {
+        let (pool, path) = migrated_pool("negacao_cross").await;
+        let (installation_a, company_a, employee_a) = seed_chain(&pool, "xa").await;
+        let (installation_b, _company_b, _employee_b) = seed_chain(&pool, "xb").await;
+
+        // Negação com a instalação trocada: nega, mas não grava evento com
+        // a empresa de outra instalação.
+        assert!(require_tool_permission(
+            &pool,
+            &installation_b,
+            &employee_a,
+            "read_file",
+            "docs:a"
+        )
+        .await
+        .is_err());
+        let crossed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM organizational_audit_events
+             WHERE action = 'tool_authorization' AND outcome = 'denied'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(crossed, 0);
+
+        // Controle: negação com contexto consistente grava o evento com o
+        // par instalação/empresa correto.
+        assert!(require_tool_permission(
+            &pool,
+            &installation_a,
+            &employee_a,
+            "read_file",
+            "docs:a"
+        )
+        .await
+        .is_err());
+        let (event_installation, event_company): (String, String) = sqlx::query_as(
+            "SELECT installation_id, company_id FROM organizational_audit_events
+             WHERE action = 'tool_authorization' AND outcome = 'denied'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(event_installation, installation_a);
+        assert_eq!(event_company, company_a);
+
+        cleanup(&path);
     }
 }

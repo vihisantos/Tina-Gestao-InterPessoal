@@ -1,5 +1,6 @@
 //! Testes organizacionais de integração
 
+mod agent_credentials;
 mod agent_model_profiles;
 mod assignment;
 mod audit;

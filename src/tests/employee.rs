@@ -1600,6 +1600,7 @@ async fn test_migration_024_upgrade_preserves_existing_identities() {
     assert!(applied.contains(&23));
     assert!(applied.contains(&24));
     assert!(applied.contains(&25));
+    assert!(applied.contains(&26));
 
     let triggers_after: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'employee_identity%'",

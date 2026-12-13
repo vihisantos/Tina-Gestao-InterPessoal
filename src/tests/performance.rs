@@ -1184,6 +1184,24 @@ async fn test_empty_owner_reviewer_is_rejected() {
     .await;
     assert!(direct.unwrap_err().to_string().contains("CHECK constraint"));
 
+    // Whitespace não-espaço (tab, NBSP) também não conclui via SQL: os
+    // CHECKs cortam o conjunto Unicode de whitespace, não só 0x20 (F5b).
+    for owner in ["\t", "\u{00a0}", " owner "] {
+        let direct = sqlx::query(
+            "UPDATE performance_reviews SET status = 'completed', \
+             owner_reviewer_id = ?, owner_reviewed_at = datetime('now'), \
+             completed_at = datetime('now') WHERE id = ?",
+        )
+        .bind(owner)
+        .bind(&review.id)
+        .execute(db.pool())
+        .await;
+        assert!(
+            direct.is_err(),
+            "owner_reviewer_id whitespace deve abortar: {owner:?}"
+        );
+    }
+
     // Avaliador vazio também não entra, no repositório nem no banco.
     let rejected = repo
         .create_draft(NewPerformanceReview {

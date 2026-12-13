@@ -48,9 +48,9 @@ CREATE TABLE IF NOT EXISTS performance_reviews (
     period_start TEXT NOT NULL,
     period_end TEXT NOT NULL CHECK (period_end >= period_start),
     reviewer_type TEXT NOT NULL CHECK (reviewer_type IN ('owner', 'tina_central', 'supervisor')),
-    reviewer_id TEXT NOT NULL CHECK (length(trim(reviewer_id)) > 0),
+    reviewer_id TEXT NOT NULL CHECK (length(trim(reviewer_id, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND reviewer_id = trim(reviewer_id, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))),
     outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failure', 'rework', 'legitimate_refusal', 'mixed')),
-    summary TEXT NOT NULL CHECK (length(trim(summary)) > 0),
+    summary TEXT NOT NULL CHECK (length(trim(summary, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND summary = trim(summary, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))),
     status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'completed', 'superseded')),
     version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
     supersedes_id TEXT REFERENCES performance_reviews(id),
@@ -63,12 +63,12 @@ CREATE TABLE IF NOT EXISTS performance_reviews (
     CHECK (status <> 'draft' OR (completed_at IS NULL AND owner_reviewer_id IS NULL AND owner_reviewed_at IS NULL)),
     -- Concluída/supersedida só existe com conclusão e revisão do
     -- proprietário registradas e não vazias.
-    CHECK (status = 'draft' OR (completed_at IS NOT NULL AND length(trim(completed_at)) > 0)),
+    CHECK (status = 'draft' OR (completed_at IS NOT NULL AND length(trim(completed_at, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND completed_at = trim(completed_at, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))),
     CHECK (status = 'draft' OR (
-        owner_reviewer_id IS NOT NULL AND length(trim(owner_reviewer_id)) > 0
-        AND owner_reviewed_at IS NOT NULL AND length(trim(owner_reviewed_at)) > 0
+        owner_reviewer_id IS NOT NULL AND length(trim(owner_reviewer_id, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND owner_reviewer_id = trim(owner_reviewer_id, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))
+        AND owner_reviewed_at IS NOT NULL AND length(trim(owner_reviewed_at, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND owner_reviewed_at = trim(owner_reviewed_at, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))
     )),
-    CHECK (supersedes_id IS NULL OR (supersession_reason IS NOT NULL AND length(trim(supersession_reason)) > 0))
+    CHECK (supersedes_id IS NULL OR (supersession_reason IS NOT NULL AND length(trim(supersession_reason, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND supersession_reason = trim(supersession_reason, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))))
 );
 
 CREATE INDEX IF NOT EXISTS idx_performance_reviews_employee
@@ -89,9 +89,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_performance_reviews_unique_successor
 CREATE TABLE IF NOT EXISTS performance_review_criteria (
     id TEXT PRIMARY KEY NOT NULL,
     review_id TEXT NOT NULL REFERENCES performance_reviews(id),
-    criterion_key TEXT NOT NULL CHECK (length(trim(criterion_key)) > 0),
+    criterion_key TEXT NOT NULL CHECK (length(trim(criterion_key, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND criterion_key = trim(criterion_key, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))),
     verdict TEXT NOT NULL CHECK (verdict IN ('met', 'partially_met', 'not_met', 'not_applicable')),
-    justification TEXT NOT NULL CHECK (length(trim(justification)) > 0),
+    justification TEXT NOT NULL CHECK (length(trim(justification, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND justification = trim(justification, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (review_id, criterion_key)
 );
@@ -104,8 +104,8 @@ CREATE TABLE IF NOT EXISTS performance_review_evidence (
     id TEXT PRIMARY KEY NOT NULL,
     review_id TEXT NOT NULL REFERENCES performance_reviews(id),
     evidence_kind TEXT NOT NULL CHECK (evidence_kind IN ('task', 'delegation', 'event', 'prontuario_record', 'chat', 'other')),
-    evidence_ref TEXT NOT NULL CHECK (length(trim(evidence_ref)) > 0),
-    description TEXT NOT NULL CHECK (length(trim(description)) > 0),
+    evidence_ref TEXT NOT NULL CHECK (length(trim(evidence_ref, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND evidence_ref = trim(evidence_ref, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))),
+    description TEXT NOT NULL CHECK (length(trim(description, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0 AND description = trim(description, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))),
     occurred_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

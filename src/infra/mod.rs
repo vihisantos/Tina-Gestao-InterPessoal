@@ -2,6 +2,7 @@
 
 pub mod agent_credentials;
 mod agent_crypto;
+mod agent_model_profile;
 mod agent_permissions;
 mod assignment;
 pub mod audit;
@@ -17,9 +18,11 @@ mod redis;
 mod telemetry;
 
 pub(crate) use audit::begin_owner_write;
+pub(crate) use audit::begin_owner_write_immediate;
 pub(crate) use audit::commit_owner_write;
 pub(crate) use audit::record_denied_owner_audit_write;
 
+pub use agent_model_profile::*;
 pub use assignment::*;
 pub use company::*;
 pub use db::*;

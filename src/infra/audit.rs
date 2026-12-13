@@ -153,6 +153,28 @@ pub(crate) async fn record_denied_position_change(
     .await
 }
 
+/// Insere o contexto de autoria transacional validando instalação e proprietário.
+async fn insert_owner_actor_context(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    installation_id: &str,
+    owner_id: &str,
+) -> Result<()> {
+    let inserted = sqlx::query(
+        "INSERT INTO organizational_audit_actor_context (installation_id, actor_id)
+         SELECT id, owner_uuid FROM installations WHERE id = ? AND owner_uuid = ?",
+    )
+    .bind(installation_id)
+    .bind(owner_id)
+    .execute(&mut **tx)
+    .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(crate::error::TinaError::Unauthorized(
+            "identidade de auditoria inválida".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Inicia transação de escrita com autoria obtida do contexto autenticado.
 pub(crate) async fn begin_owner_write<'a>(
     pool: &'a SqlitePool,
@@ -160,19 +182,23 @@ pub(crate) async fn begin_owner_write<'a>(
     owner_id: &str,
 ) -> Result<sqlx::Transaction<'a, sqlx::Sqlite>> {
     let mut tx = pool.begin().await?;
-    let inserted = sqlx::query(
-        "INSERT INTO organizational_audit_actor_context (installation_id, actor_id)
-         SELECT id, owner_uuid FROM installations WHERE id = ? AND owner_uuid = ?",
-    )
-    .bind(installation_id)
-    .bind(owner_id)
-    .execute(&mut *tx)
-    .await?;
-    if inserted.rows_affected() != 1 {
-        return Err(crate::error::TinaError::Unauthorized(
-            "identidade de auditoria inválida".into(),
-        ));
-    }
+    insert_owner_actor_context(&mut tx, installation_id, owner_id).await?;
+    Ok(tx)
+}
+
+/// Variante de [`begin_owner_write`] com `BEGIN IMMEDIATE`.
+///
+/// Adquire o lock de escrita do SQLite já na abertura da transação, de modo
+/// que leituras seguidas de escrita (ex.: `MAX(revision) + 1` e o INSERT
+/// correspondente) fiquem serializadas entre escritores concorrentes em vez
+/// de colidirem na constraint de unicidade.
+pub(crate) async fn begin_owner_write_immediate<'a>(
+    pool: &'a SqlitePool,
+    installation_id: &str,
+    owner_id: &str,
+) -> Result<sqlx::Transaction<'a, sqlx::Sqlite>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    insert_owner_actor_context(&mut tx, installation_id, owner_id).await?;
     Ok(tx)
 }
 

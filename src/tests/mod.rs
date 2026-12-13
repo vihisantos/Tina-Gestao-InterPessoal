@@ -11,6 +11,7 @@ mod employee_memory;
 mod hierarchy;
 mod organizational;
 mod owner_auth;
+mod performance;
 mod professional_records;
 mod skill_library;
 

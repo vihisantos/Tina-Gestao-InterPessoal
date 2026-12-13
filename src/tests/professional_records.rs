@@ -3,7 +3,9 @@
 //! Cobrem os critérios de aceite: criação e versionamento do prontuário,
 //! distinção entre evidência e declaração, isolamento entre empresas,
 //! vínculo com a matrícula permanente (transferência de departamento
-//! preserva o prontuário) e upgrade de banco 001–012 + 024 → +028.
+//! preserva o prontuário), guard anti-REPLACE/UPSERT do append-only,
+//! semântica atual de transferência entre empresas e upgrade de banco
+//! 001–012 + 024 → +028.
 //!
 //! Todos os testes usam bancos descartáveis em arquivos temporários.
 //!
@@ -612,4 +614,348 @@ async fn test_prontuario_upgrade_de_banco_001_012_024_para_028() {
 
     pool.close().await;
     cleanup_test_db(&path_str);
+}
+
+#[tokio::test]
+async fn test_prontuario_replace_e_upsert_nao_reescrevem_historico() {
+    // Guard anti-REPLACE da migration 028 (finding F1 da auditoria da
+    // PR #120): o delete interno de um `INSERT OR REPLACE` não dispara o
+    // trigger de DELETE, então sem o guard um REPLACE com `id` existente
+    // — ou conflitante no índice único de correção — reescreveria o
+    // histórico silenciosamente. Este teste exercita os caminhos crus.
+    let (db, path) = setup_test_db("replace_upsert").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Replace", "Funcionario Replace").await;
+
+    let repo = ProfessionalRecordRepository::new(db.pool());
+
+    let v1 = repo
+        .append_record(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            NewProfessionalRecord::claimed("skill", "Habilidade: planilhas (básico)"),
+        )
+        .await
+        .expect("Failed to append v1");
+
+    let v2 = repo
+        .append_record(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            NewProfessionalRecord::claimed("skill", "Habilidade: planilhas (avançado)")
+                .superseding(&v1),
+        )
+        .await
+        .expect("Failed to append v2");
+
+    // REPLACE com `id` existente tentaria reescrever a versão v1.
+    let replace_pk = sqlx::query(
+        "INSERT OR REPLACE INTO employee_professional_records \
+            (id, employee_id, category, description, evidence_status, recorded_by) \
+         VALUES (?, ?, 'skill', 'Reescrito via REPLACE', 'claimed', 'invasor')",
+    )
+    .bind(&v1)
+    .bind(&employee_id)
+    .execute(db.pool())
+    .await;
+    assert!(
+        replace_pk
+            .unwrap_err()
+            .to_string()
+            .contains("append a correction instead of replacing professional history"),
+        "REPLACE sobre a chave primária deve ser bloqueado pelo guard"
+    );
+
+    // REPLACE conflitante no índice único de correção tentaria apagar a
+    // correção v2 e substituí-la por outra.
+    let replace_correction = sqlx::query(
+        "INSERT OR REPLACE INTO employee_professional_records \
+            (id, employee_id, category, description, evidence_status, supersedes_id, recorded_by) \
+         VALUES ('replace-fork', ?, 'skill', 'Correção substituta via REPLACE', 'claimed', ?, 'invasor')",
+    )
+    .bind(&employee_id)
+    .bind(&v1)
+    .execute(db.pool())
+    .await;
+    assert!(
+        replace_correction
+            .unwrap_err()
+            .to_string()
+            .contains("append a correction instead of replacing professional history"),
+        "REPLACE sobre o índice de correção deve ser bloqueado pelo guard"
+    );
+
+    // UPSERT com DO UPDATE sobre a chave primária também não reescreve.
+    let upsert_pk = sqlx::query(
+        "INSERT INTO employee_professional_records \
+            (id, employee_id, category, description, evidence_status, recorded_by) \
+         VALUES (?, ?, 'skill', 'Reescrito via UPSERT', 'claimed', 'invasor') \
+         ON CONFLICT(id) DO UPDATE SET description = excluded.description, \
+            recorded_by = excluded.recorded_by",
+    )
+    .bind(&v1)
+    .bind(&employee_id)
+    .execute(db.pool())
+    .await;
+    assert!(
+        upsert_pk.is_err(),
+        "UPSERT DO UPDATE sobre a chave primária deve ser bloqueado"
+    );
+
+    // UPSERT com DO UPDATE sobre o índice parcial de correção idem.
+    let upsert_correction = sqlx::query(
+        "INSERT INTO employee_professional_records \
+            (id, employee_id, category, description, evidence_status, supersedes_id, recorded_by) \
+         VALUES ('upsert-fork', ?, 'skill', 'Reescrito via UPSERT', 'claimed', ?, 'invasor') \
+         ON CONFLICT(supersedes_id) WHERE supersedes_id IS NOT NULL \
+         DO UPDATE SET description = excluded.description, \
+            recorded_by = excluded.recorded_by",
+    )
+    .bind(&employee_id)
+    .bind(&v1)
+    .execute(db.pool())
+    .await;
+    assert!(
+        upsert_correction.is_err(),
+        "UPSERT DO UPDATE sobre o índice de correção deve ser bloqueado"
+    );
+
+    // Qualquer inserção colidindo com uma versão existente aborta,
+    // inclusive um INSERT comum com `id` duplicado.
+    let duplicate = sqlx::query(
+        "INSERT INTO employee_professional_records \
+            (id, employee_id, category, description, evidence_status, recorded_by) \
+         VALUES (?, ?, 'skill', 'Duplicado', 'claimed', 'invasor')",
+    )
+    .bind(&v1)
+    .bind(&employee_id)
+    .execute(db.pool())
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "INSERT com id duplicado deve ser bloqueado"
+    );
+
+    // Depois de todas as tentativas, o histórico está intacto: v1 e v2
+    // com descrição e ator originais, e v2 continua sendo a vigente.
+    let history = repo
+        .list_records(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].id, v2);
+    assert_eq!(history[0].description, "Habilidade: planilhas (avançado)");
+    assert_eq!(history[1].id, v1);
+    assert_eq!(history[1].description, "Habilidade: planilhas (básico)");
+    assert!(history.iter().all(|r| r.recorded_by == ACTOR));
+
+    let current = repo
+        .list_current_records(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list current records");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, v2);
+
+    // O caminho legítimo continua aberto: corrigir é acrescentar versão.
+    let v3 = repo
+        .append_record(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            NewProfessionalRecord::claimed("skill", "Habilidade: planilhas (especialista)")
+                .superseding(&v2),
+        )
+        .await
+        .expect("Failed to append v3");
+
+    let final_history = repo
+        .list_records(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("Failed to list final history");
+    assert_eq!(final_history.len(), 3);
+    assert_eq!(final_history[0].id, v3);
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_prontuario_transferencia_entre_empresas_semantica_atual() {
+    // Documentação executável da semântica ATUAL de transferência entre
+    // empresas (finding F2 da auditoria da PR #120): o histórico
+    // acompanha a matrícula — a empresa destino enxerga o prontuário
+    // inteiro, inclusive registros anteriores à transferência, e a
+    // empresa origem perde o acesso. A decisão de produto sobre essa
+    // semântica deve ser registrada antes da PR de exposição; este teste
+    // apenas fixa o comportamento de hoje, sem alterá-lo.
+    let (db, path) = setup_test_db("transferencia_empresas").await;
+    let (installation_id, company_a, _, _, employee_a) =
+        setup_employee(&db, "Empresa Origem", "Funcionario Transferido").await;
+    let (company_b, _, position_b) = setup_company(&db, &installation_id, "Empresa Destino").await;
+    let (company_c, _, _) = setup_company(&db, &installation_id, "Empresa Terceira").await;
+
+    let repo = ProfessionalRecordRepository::new(db.pool());
+
+    repo.append_record(
+        &installation_id,
+        &company_a,
+        &employee_a,
+        ACTOR,
+        NewProfessionalRecord::claimed("hiring", "Contratação na empresa origem"),
+    )
+    .await
+    .expect("Failed to append hiring");
+
+    repo.append_record(
+        &installation_id,
+        &company_a,
+        &employee_a,
+        ACTOR,
+        NewProfessionalRecord::verified(
+            "training",
+            "Capacitação na empresa origem",
+            "registro://treinamento-origem",
+        ),
+    )
+    .await
+    .expect("Failed to append training");
+
+    // Funcionário próprio da empresa destino, com prontuário dele.
+    let employee_b = EmployeeRepository::new(db.pool())
+        .create(&position_b, "Funcionaria Destino", None, None)
+        .await
+        .expect("Failed to create employee B");
+    repo.append_record(
+        &installation_id,
+        &company_b,
+        &employee_b.id,
+        ACTOR,
+        NewProfessionalRecord::claimed("promotion", "Promoção na empresa destino"),
+    )
+    .await
+    .expect("Failed to append record B");
+
+    // Antes da transferência, destino e terceira empresa não enxergam
+    // nada do prontuário do funcionário da origem.
+    let before_b = repo
+        .list_records(&installation_id, &company_b, &employee_a)
+        .await
+        .expect("Failed to list from company B before transfer");
+    assert!(before_b.is_empty(), "destino enxergou prontuário alheio");
+
+    let before_c = repo
+        .list_records(&installation_id, &company_c, &employee_a)
+        .await
+        .expect("Failed to list from company C before transfer");
+    assert!(
+        before_c.is_empty(),
+        "terceira empresa enxergou prontuário alheio"
+    );
+
+    // Hoje o repositório recusa transferência entre empresas: o novo
+    // cargo precisa pertencer à mesma empresa do funcionário.
+    let refused = EmployeeRepository::new(db.pool())
+        .change_position(&employee_a, &company_a, &position_b)
+        .await;
+    assert!(
+        refused.is_err(),
+        "transferência entre empresas pelo repositório deve ser recusada hoje"
+    );
+
+    // A mudança de empresa só é alcançável hoje por SQL direto (a
+    // matrícula é a mesma; muda apenas o cargo). É esse caminho que
+    // fixa a semântica do prontuário exercitada abaixo.
+    sqlx::query("UPDATE employees SET position_id = ? WHERE id = ?")
+        .bind(&position_b)
+        .bind(&employee_a)
+        .execute(db.pool())
+        .await
+        .expect("Failed to move employee to company B position");
+
+    let moved = EmployeeRepository::new(db.pool())
+        .find_by_id(&employee_a)
+        .await
+        .expect("Failed to reload moved employee");
+    assert_eq!(moved.id, employee_a);
+    assert_eq!(moved.position_id, position_b);
+
+    // Semântica atual: o destino enxerga o histórico inteiro, inclusive
+    // os registros feitos na empresa origem.
+    let after_b = repo
+        .list_records(&installation_id, &company_b, &employee_a)
+        .await
+        .expect("Failed to list from company B after transfer");
+    assert_eq!(after_b.len(), 2);
+    assert!(after_b.iter().all(|r| r.employee_id == employee_a));
+    assert!(after_b.iter().any(|r| r.category == "hiring"));
+    assert!(after_b.iter().any(|r| r.category == "training"));
+
+    // A origem perde o acesso e a terceira empresa continua sem ver
+    // nada: não há vazamento para quem não é dono atual da matrícula.
+    let after_a = repo
+        .list_records(&installation_id, &company_a, &employee_a)
+        .await
+        .expect("Failed to list from company A after transfer");
+    assert!(
+        after_a.is_empty(),
+        "origem manteve acesso após a transferência"
+    );
+
+    let after_c = repo
+        .list_records(&installation_id, &company_c, &employee_a)
+        .await
+        .expect("Failed to list from company C after transfer");
+    assert!(
+        after_c.is_empty(),
+        "terceira empresa enxergou prontuário alheio"
+    );
+
+    // O prontuário do funcionário próprio do destino não se mistura
+    // com o do funcionário transferido.
+    let own_b = repo
+        .list_records(&installation_id, &company_b, &employee_b.id)
+        .await
+        .expect("Failed to list employee B records");
+    assert_eq!(own_b.len(), 1);
+    assert_eq!(own_b[0].employee_id, employee_b.id);
+    assert_eq!(own_b[0].category, "promotion");
+
+    // Escrita: a origem não grava mais; o destino grava no mesmo
+    // prontuário, que segue vinculado à mesma matrícula.
+    let origin_write = repo
+        .append_record(
+            &installation_id,
+            &company_a,
+            &employee_a,
+            ACTOR,
+            NewProfessionalRecord::claimed("review", "Tentativa da origem"),
+        )
+        .await;
+    assert!(
+        origin_write.is_err(),
+        "origem não deve gravar após a transferência"
+    );
+
+    repo.append_record(
+        &installation_id,
+        &company_b,
+        &employee_a,
+        ACTOR,
+        NewProfessionalRecord::claimed("transfer", "Transferido para a Empresa Destino"),
+    )
+    .await
+    .expect("Failed to append transfer record from company B");
+
+    let final_b = repo
+        .list_records(&installation_id, &company_b, &employee_a)
+        .await
+        .expect("Failed to list final history from company B");
+    assert_eq!(final_b.len(), 3);
+    assert_eq!(final_b[0].category, "transfer");
+
+    cleanup_test_db(&path);
 }

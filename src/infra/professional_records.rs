@@ -16,10 +16,11 @@
 //!   (`claimed`). Só viram evidência (`verified`) com referência à
 //!   comprovação (`evidence_ref`) — validação no repositório e CHECK no
 //!   banco.
-//! - **Versionamento append-only:** nada é editado ou apagado. Correções
-//!   e comprovações são novos registros com `supersedes_id` apontando
-//!   para a versão anterior do mesmo funcionário; a versão vigente é a
-//!   que não foi substituída.
+//! - **Versionamento append-only:** nada é editado ou apagado. O banco
+//!   bloqueia UPDATE, DELETE e a reescrita via `INSERT OR REPLACE`.
+//!   Correções e comprovações são novos registros com `supersedes_id`
+//!   apontando para a versão anterior do mesmo funcionário; a versão
+//!   vigente é a que não foi substituída.
 //!
 //! Este repositório é interno: quem chama deve ter autenticado e
 //! autorizado o ator antes (autorização unificada no backend). O `actor`

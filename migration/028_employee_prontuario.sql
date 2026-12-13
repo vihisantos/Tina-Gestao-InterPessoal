@@ -19,8 +19,10 @@
 -- Correções e comprovações posteriores são novos registros que apontam
 -- para o anterior via `supersedes_id` (mesmo funcionário, no máximo uma
 -- correção por registro — a cadeia de versões é linear). Triggers
--- bloqueiam UPDATE e DELETE para que nenhum caminho apague ou reescreva
--- o histórico silenciosamente.
+-- bloqueiam UPDATE e DELETE e um guard anti-REPLACE fecha a reescrita
+-- via `INSERT OR REPLACE` (cujo delete interno não dispara o trigger de
+-- DELETE), para que nenhum caminho apague ou reescreva o histórico
+-- silenciosamente.
 --
 -- Migration aditiva e idempotente (`IF NOT EXISTS`): apenas cria a
 -- tabela, índices e triggers novos; nenhuma tabela existente é
@@ -77,6 +79,26 @@ CREATE TRIGGER IF NOT EXISTS professional_record_no_delete
 BEFORE DELETE ON employee_professional_records
 BEGIN
     SELECT RAISE(ABORT, 'preserve professional history');
+END;
+
+-- Fecha a reescrita via INSERT OR REPLACE: sem este trigger, um REPLACE
+-- com `id` existente — ou conflitante no índice único de correção
+-- (`supersedes_id`) — apagaria a versão anterior sem acionar o trigger
+-- de DELETE (o delete interno do REPLACE não dispara triggers com
+-- `recursive_triggers` desligado, padrão do SQLite) e reescreveria o
+-- histórico silenciosamente. Espelha o guard
+-- `employee_identity_no_replace` da migration 024. Inserções legítimas
+-- nunca colidem: o `id` de uma nova versão é novo e cada registro
+-- admite no máximo uma correção.
+CREATE TRIGGER IF NOT EXISTS professional_record_no_replace
+BEFORE INSERT ON employee_professional_records
+WHEN EXISTS (
+    SELECT 1 FROM employee_professional_records
+    WHERE id = NEW.id
+       OR (NEW.supersedes_id IS NOT NULL AND supersedes_id = NEW.supersedes_id)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'append a correction instead of replacing professional history');
 END;
 
 -- Uma correção só pode substituir um registro do mesmo funcionário:

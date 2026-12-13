@@ -7,5 +7,6 @@ mod employee;
 mod hierarchy;
 mod organizational;
 mod owner_auth;
+mod professional_records;
 
 mod migration_repair;

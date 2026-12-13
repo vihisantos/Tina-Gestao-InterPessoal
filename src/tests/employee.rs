@@ -1592,7 +1592,8 @@ async fn test_migration_024_upgrade_preserves_existing_identities() {
             .fetch_all(&pool)
             .await
             .expect("Failed to read migration journal");
-    assert_eq!(applied, (1..=12).chain([24]).collect::<Vec<i64>>());
+    // O migrador aplica 024 (identidade) e 028 (prontuário, issue #57).
+    assert_eq!(applied, (1..=12).chain([24, 28]).collect::<Vec<i64>>());
 
     let triggers_after: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'employee_identity%'",

@@ -1289,3 +1289,369 @@ async fn employee_directory_requires_owner_session() {
     drop(app);
     let _ = std::fs::remove_file(path);
 }
+#[tokio::test]
+async fn test_employee_permanent_identity() {
+    let (db, path) = setup_test_db("permanent_identity").await;
+    let (installation_id, company_id, department_id, position_id) = setup_organization(&db).await;
+    let repo = EmployeeRepository::new(db.pool());
+    let employee = repo
+        .create(&position_id, "Original", None, None)
+        .await
+        .unwrap();
+    let matricula = employee.id.clone();
+
+    // A matrícula é distinta da identidade da Tina Central/instalação e do
+    // proprietário: funcionário, instalação e dono são identidades separadas.
+    let owner_uuid: String =
+        sqlx::query_scalar("SELECT owner_uuid FROM installations WHERE id = ?")
+            .bind(&installation_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_ne!(matricula, installation_id);
+    assert_ne!(matricula, owner_uuid);
+
+    // Renomeação não troca a matrícula.
+    repo.update_info(&employee.id, &company_id, "Novo nome", None)
+        .await
+        .unwrap();
+    let renamed = repo.find_by_id(&matricula).await.unwrap();
+    assert_eq!(renamed.id, matricula);
+    assert_eq!(renamed.name, "Novo nome");
+
+    // Transferência de cargo dentro do mesmo departamento preserva a matrícula.
+    let second = PositionRepository::new(db.pool())
+        .create(&department_id, "Novo cargo", 2, 500, None)
+        .await
+        .unwrap();
+    repo.change_position(&employee.id, &company_id, &second.id)
+        .await
+        .unwrap();
+    assert_eq!(repo.find_by_id(&matricula).await.unwrap().id, matricula);
+
+    // Transferência entre departamentos da mesma empresa preserva a matrícula.
+    let other_department = DepartmentRepository::new(db.pool())
+        .create(&company_id, "DEPT-EMP-2", "Departamento Dois", None)
+        .await
+        .unwrap();
+    let transferred_position = PositionRepository::new(db.pool())
+        .create(&other_department.id, "Cargo Transferido", 3, 600, None)
+        .await
+        .unwrap();
+    repo.change_position(&employee.id, &company_id, &transferred_position.id)
+        .await
+        .unwrap();
+    let transferred = repo.find_by_id(&matricula).await.unwrap();
+    assert_eq!(transferred.id, matricula);
+    assert_eq!(transferred.position_id, transferred_position.id);
+
+    // Troca de supervisor preserva a matrícula.
+    let supervisor = repo
+        .create(&transferred_position.id, "Supervisora", None, None)
+        .await
+        .unwrap();
+    repo.assign_supervisor(&employee.id, &company_id, Some(&supervisor.id))
+        .await
+        .unwrap();
+    assert_eq!(repo.find_by_id(&matricula).await.unwrap().id, matricula);
+
+    // Desligamento é desativação: a identidade continua existindo e a
+    // reativação devolve exatamente a mesma matrícula.
+    repo.deactivate(&employee.id, &company_id).await.unwrap();
+    let deactivated = repo.find_by_id(&matricula).await.unwrap();
+    assert_eq!(deactivated.id, matricula);
+    assert!(!deactivated.is_active());
+    repo.reactivate(&employee.id, &company_id).await.unwrap();
+    let reactivated = repo.find_by_id(&matricula).await.unwrap();
+    assert_eq!(reactivated.id, matricula);
+    assert!(reactivated.is_active());
+
+    // Isolamento entre empresas: operações com a empresa errada falham e não
+    // tocam a identidade; funcionário de outra empresa tem matrícula própria.
+    let other_company = CompanyRepository::new(db.pool())
+        .create(&installation_id, "Outra Empresa Identidade")
+        .await
+        .unwrap();
+    let other_department_b = DepartmentRepository::new(db.pool())
+        .create(&other_company.id, "DEPT-EMP-B", "Departamento B", None)
+        .await
+        .unwrap();
+    let other_position = PositionRepository::new(db.pool())
+        .create(&other_department_b.id, "Cargo B", 1, 100, None)
+        .await
+        .unwrap();
+    let outsider = repo
+        .create(&other_position.id, "Funcionário B", None, None)
+        .await
+        .unwrap();
+    assert_ne!(outsider.id, matricula);
+
+    assert!(repo
+        .update_info(&employee.id, &other_company.id, "Invasão", None)
+        .await
+        .is_err());
+    assert!(repo
+        .change_position(&employee.id, &company_id, &other_position.id)
+        .await
+        .is_err());
+    assert!(repo
+        .deactivate(&employee.id, &other_company.id)
+        .await
+        .is_err());
+    let untouched = repo.find_by_id(&matricula).await.unwrap();
+    assert_eq!(untouched.id, matricula);
+    assert_eq!(untouched.name, "Novo nome");
+    assert_eq!(untouched.position_id, transferred_position.id);
+    assert!(untouched.is_active());
+
+    db.pool().close().await;
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_employee_identity_sql_guards() {
+    let (db, path) = setup_test_db("identity_sql_guards").await;
+    let (_, _, _, position_id) = setup_organization(&db).await;
+    let repo = EmployeeRepository::new(db.pool());
+    let employee = repo
+        .create(&position_id, "Identidade Protegida", None, None)
+        .await
+        .unwrap();
+    let matricula = employee.id.clone();
+
+    // UPDATE direto trocando a matrícula é bloqueado, inclusive para NULL.
+    for forged in [Some("forged-id"), None] {
+        let mutation = sqlx::query("UPDATE employees SET id = ? WHERE id = ?")
+            .bind(forged)
+            .bind(&matricula)
+            .execute(db.pool())
+            .await;
+        assert!(mutation
+            .unwrap_err()
+            .to_string()
+            .contains("employee identity is immutable"));
+    }
+
+    // Reescrever a mesma matrícula e atualizar outros campos continua válido.
+    sqlx::query("UPDATE employees SET id = id, name = 'Nome Via SQL' WHERE id = ?")
+        .bind(&matricula)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(repo.find_by_id(&matricula).await.unwrap().id, matricula);
+
+    // INSERT OR REPLACE com outra matrícula sobre o mesmo (cargo, nome) não
+    // pode apagar a identidade existente.
+    let replace = sqlx::query(
+        "INSERT OR REPLACE INTO employees (id, position_id, name, model_config) \
+         VALUES ('replace-id', ?, 'Nome Via SQL', 'nvidia/nemotron-3.5-bolt-e4b')",
+    )
+    .bind(&position_id)
+    .execute(db.pool())
+    .await;
+    assert!(replace
+        .unwrap_err()
+        .to_string()
+        .contains("employee identity conflict"));
+
+    // Upsert tentando trocar a matrícula também é bloqueado.
+    let upsert = sqlx::query(
+        "INSERT INTO employees (id, position_id, name, model_config) \
+         VALUES ('upsert-id', ?, 'Nome Via SQL', 'nvidia/nemotron-3.5-bolt-e4b') \
+         ON CONFLICT(position_id, name) DO UPDATE SET id = 'upsert-id'",
+    )
+    .bind(&position_id)
+    .execute(db.pool())
+    .await;
+    assert!(upsert.is_err());
+
+    // Funcionário sem matrícula não pode ser inserido.
+    let null_id = sqlx::query(
+        "INSERT INTO employees (id, position_id, name, model_config) \
+         VALUES (NULL, ?, 'Sem Matrícula', 'nvidia/nemotron-3.5-bolt-e4b')",
+    )
+    .bind(&position_id)
+    .execute(db.pool())
+    .await;
+    assert!(null_id
+        .unwrap_err()
+        .to_string()
+        .contains("employee identity conflict"));
+
+    // DELETE direto é bloqueado: desligar é desativar.
+    let deletion = sqlx::query("DELETE FROM employees WHERE id = ?")
+        .bind(&matricula)
+        .execute(db.pool())
+        .await;
+    assert!(deletion
+        .unwrap_err()
+        .to_string()
+        .contains("deactivate employee instead of deleting identity"));
+
+    // A cascata de chave estrangeira também não apaga a identidade: excluir o
+    // cargo com funcionário vinculado é bloqueado.
+    let cascade = sqlx::query("DELETE FROM positions WHERE id = ?")
+        .bind(&position_id)
+        .execute(db.pool())
+        .await;
+    assert!(cascade
+        .unwrap_err()
+        .to_string()
+        .contains("deactivate employee instead of deleting identity"));
+
+    // Depois de todas as tentativas, a identidade original está intacta.
+    let preserved = repo.find_by_id(&matricula).await.unwrap();
+    assert_eq!(preserved.id, matricula);
+    assert_eq!(preserved.name, "Nome Via SQL");
+    assert_eq!(preserved.position_id, position_id);
+
+    db.pool().close().await;
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_migration_024_upgrade_preserves_existing_identities() {
+    // Banco descartável simulando uma instalação existente: primeiro só as
+    // migrations publicadas 001-012, com um funcionário já cadastrado; depois
+    // o upgrade aplica a 024 (a faixa 013-023 pertence a outras frentes).
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "tina-employee-test-identity-upgrade-{}.db",
+        timestamp
+    ));
+    let path_str = path.to_string_lossy().to_string();
+
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("Failed to open test database");
+
+    // Migrador completo embutido, filtrado para a linha de base publicada
+    // (001-012): simula a instalação existente antes do upgrade.
+    let migrator = sqlx::migrate!("./migration");
+    let baseline = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            migrator
+                .iter()
+                .filter(|migration| migration.version <= 12)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    };
+    baseline
+        .run(&pool)
+        .await
+        .expect("Failed to apply migrations 001-012");
+
+    for statement in [
+        "INSERT INTO installations (id, name, root_path, version, owner_uuid) \
+         VALUES ('inst-identity', 'Identity', '/tmp/identity', '0.1.0', 'owner-identity')",
+        "INSERT INTO companies (id, installation_id, name) \
+         VALUES ('comp-identity', 'inst-identity', 'Empresa Identity')",
+        "INSERT INTO departments (id, company_id, name, code) \
+         VALUES ('dept-identity', 'comp-identity', 'Dept Identity', 'DEPT-IDENTITY')",
+        "INSERT INTO positions (id, department_id, name) \
+         VALUES ('pos-identity', 'dept-identity', 'Cargo Identity')",
+        "INSERT INTO employees (id, position_id, name, model_config) \
+         VALUES ('matricula-legada', 'pos-identity', 'Legado', 'nvidia/nemotron-3.5-bolt-e4b')",
+    ] {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("Failed to seed pre-024 database");
+    }
+
+    // Antes do upgrade, os triggers de identidade ainda não existem.
+    let triggers_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'employee_identity%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("Failed to count identity triggers before upgrade");
+    assert_eq!(triggers_before, 0);
+
+    // Upgrade: aplica a 024 sobre o banco existente.
+    migrator
+        .run(&pool)
+        .await
+        .expect("Failed to apply migration 024");
+
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .expect("Failed to read migration journal");
+    assert_eq!(applied, (1..=12).chain([24]).collect::<Vec<i64>>());
+
+    let triggers_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'employee_identity%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("Failed to count identity triggers after upgrade");
+    assert_eq!(triggers_after, 3);
+
+    // A matrícula legada sobrevive ao upgrade e passa a ser protegida.
+    let preserved: String = sqlx::query_scalar("SELECT id FROM employees WHERE name = 'Legado'")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to fetch legacy employee after upgrade");
+    assert_eq!(preserved, "matricula-legada");
+
+    let mutation =
+        sqlx::query("UPDATE employees SET id = 'forged-id' WHERE id = 'matricula-legada'")
+            .execute(&pool)
+            .await;
+    assert!(mutation
+        .unwrap_err()
+        .to_string()
+        .contains("employee identity is immutable"));
+
+    let deletion = sqlx::query("DELETE FROM employees WHERE id = 'matricula-legada'")
+        .execute(&pool)
+        .await;
+    assert!(deletion
+        .unwrap_err()
+        .to_string()
+        .contains("deactivate employee instead of deleting identity"));
+
+    // Renomear continua permitido e mantém a matrícula.
+    sqlx::query("UPDATE employees SET name = 'Legado Renomeado' WHERE id = 'matricula-legada'")
+        .execute(&pool)
+        .await
+        .expect("Rename after upgrade must stay allowed");
+    let renamed: String =
+        sqlx::query_scalar("SELECT id FROM employees WHERE name = 'Legado Renomeado'")
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to fetch renamed legacy employee");
+    assert_eq!(renamed, "matricula-legada");
+
+    // Reaplicar o SQL da 024 manualmente é idempotente (IF NOT EXISTS).
+    apply_migration_sql(
+        &pool,
+        include_str!("../../migration/024_employee_identity.sql"),
+    )
+    .await;
+    let triggers_reapplied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'employee_identity%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("Failed to count identity triggers after reapplying 024");
+    assert_eq!(triggers_reapplied, 3);
+
+    pool.close().await;
+    cleanup_test_db(&path_str);
+}

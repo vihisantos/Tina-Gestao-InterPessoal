@@ -10,7 +10,7 @@
   let filtered = $derived(skills.filter(s => (status === 'all' || s.status === status) && [s.name,s.objective,s.scope].join(' ').toLocaleLowerCase('pt-BR').includes(query.trim().toLocaleLowerCase('pt-BR'))));
 </script>
 <section aria-label="Biblioteca de habilidades">
-  <h1>Habilidades</h1>
+  <Card title="Habilidades">
   <p>Procedimentos reutilizáveis, revisados e versionados. Uma habilidade não concede permissões.</p>
   <div class="filters">
     <label>Buscar<input type="search" bind:value={query} /></label>
@@ -33,6 +33,7 @@
       {/each}
     </div>
   {/if}
+  </Card>
 </section>
 <style>
   .filters, .cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap: 1rem; }

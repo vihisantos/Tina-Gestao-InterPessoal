@@ -1594,7 +1594,8 @@ async fn test_migration_024_upgrade_preserves_existing_identities() {
             .expect("Failed to read migration journal");
     // A 025 (credenciais de agentes, #55) é aplicada na mesma execução do
     // migrador; a lista exata reflete a sequência canônica atual.
-    assert_eq!(applied, (1..=12).chain([24, 25]).collect::<Vec<i64>>());
+    // A 026 (auditoria assinada, #56) é aplicada na mesma execução.
+    assert_eq!(applied, (1..=12).chain([24, 25, 26]).collect::<Vec<i64>>());
 
     let triggers_after: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'employee_identity%'",

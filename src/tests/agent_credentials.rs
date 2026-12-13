@@ -186,6 +186,7 @@ async fn revoked_credential_cannot_sign_or_verify_current() {
 
     let historical = verify_historical(
         pool,
+        &installation_id,
         &credential_id,
         &signed.nonce,
         b"antes",
@@ -359,6 +360,7 @@ async fn rotation_requires_revocation_first() {
     // A assinatura antiga segue auditável historicamente.
     assert!(verify_historical(
         pool,
+        &installation_id,
         &old_id,
         &old_signed.nonce,
         b"antiga",
@@ -408,6 +410,97 @@ async fn credentials_are_isolated_between_installations() {
         &credential_id,
         &signed.nonce,
         b"x",
+        &signed.signature,
+    )
+    .await
+    .unwrap());
+
+    // A verificação histórica também respeita o escopo da instalação:
+    // mesmo após a revogação, a instalação B não audita a assinatura de A.
+    revoke_credential(pool, &credential_id).await.unwrap();
+    assert!(
+        !verify_historical(
+            pool,
+            &installation_b,
+            &credential_id,
+            &signed.nonce,
+            b"x",
+            &signed.signature,
+        )
+        .await
+        .unwrap(),
+        "verificação histórica de outra instalação deve ser rejeitada"
+    );
+    assert!(verify_historical(
+        pool,
+        &installation_a,
+        &credential_id,
+        &signed.nonce,
+        b"x",
+        &signed.signature,
+    )
+    .await
+    .unwrap());
+}
+
+#[tokio::test]
+async fn historical_verification_rejects_forgery() {
+    use ed25519_dalek::Signer;
+
+    let (db, _path) = open_test_db("historical-forgery").await;
+    let pool = db.pool();
+    let (installation_id, employee_id) = seed_employee(pool, "hist").await;
+
+    let key = test_key();
+    let credential_id = register_credential(pool, &employee_id, &key.verifying_key().to_bytes())
+        .await
+        .unwrap();
+    let signed = sign_operation(pool, &installation_id, &credential_id, &key, b"auditavel")
+        .await
+        .unwrap();
+    revoke_credential(pool, &credential_id).await.unwrap();
+
+    // Assinatura adulterada não verifica historicamente.
+    let mut tampered = signed.signature;
+    tampered[0] ^= 0x01;
+    assert!(!verify_historical(
+        pool,
+        &installation_id,
+        &credential_id,
+        &signed.nonce,
+        b"auditavel",
+        &tampered,
+    )
+    .await
+    .unwrap());
+
+    // Assinatura matematicamente válida sobre nonce nunca reservado não
+    // prova pertencimento ao período ativo: rejeitada.
+    let unreserved_nonce = Uuid::new_v4().to_string();
+    let forged = key
+        .sign(&crate::infra::agent_credentials::signing_payload(
+            &unreserved_nonce,
+            b"auditavel",
+        ))
+        .to_bytes();
+    assert!(!verify_historical(
+        pool,
+        &installation_id,
+        &credential_id,
+        &unreserved_nonce,
+        b"auditavel",
+        &forged,
+    )
+    .await
+    .unwrap());
+
+    // Controle: a assinatura genuína segue auditável.
+    assert!(verify_historical(
+        pool,
+        &installation_id,
+        &credential_id,
+        &signed.nonce,
+        b"auditavel",
         &signed.signature,
     )
     .await
@@ -506,9 +599,12 @@ async fn migration_025_upgrades_existing_database() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Smoke do caminho de produção no Windows: provisiona a chave no
+/// Credential Manager (alvo único por credencial), assina a partir do
+/// cofre e confirma que a revogação bloqueia novas assinaturas. Roda na
+/// CI Windows (job de testes) e em máquinas Windows de desenvolvimento.
 #[cfg(windows)]
 #[tokio::test]
-#[ignore = "Teste manual: requer Windows Credential Manager disponível no perfil da sessão"]
 async fn windows_vault_roundtrip_provisions_and_signs() {
     let (db, _path) = open_test_db("vault").await;
     let pool = db.pool();

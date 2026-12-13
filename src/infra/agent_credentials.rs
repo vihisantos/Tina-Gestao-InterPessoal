@@ -53,8 +53,13 @@ pub struct SignedOperation {
 /// Monta o payload efetivamente assinado: domínio, nonce e mensagem.
 ///
 /// O nonce dentro do payload impede reaproveitar uma assinatura com outro
-/// nonce; a unicidade do nonce no banco impede replay da mesma assinatura
-/// como uma nova operação.
+/// nonce, e a reserva única no banco impede assinar duas vezes com o mesmo
+/// nonce. Atenção ao contrato anti-replay: `verify_operation` confirma que
+/// o nonce foi reservado, mas não o consome — quem aceita a operação (a
+/// auditoria da issue #56) deve registrar unicidade de
+/// (credencial, nonce) por operação aceita para impedir que o mesmo trio
+/// (nonce, mensagem, assinatura) seja apresentado de novo como operação
+/// nova.
 pub(crate) fn signing_payload(nonce: &str, message: &[u8]) -> Vec<u8> {
     let mut payload =
         Vec::with_capacity(SIGNING_DOMAIN.len() + 1 + nonce.len() + 1 + message.len());
@@ -217,7 +222,9 @@ pub async fn sign_operation(
 ///
 /// Só aceita credencial ainda ativa, funcionário ativo, escopo da
 /// instalação conferido e nonce previamente reservado. É a verificação
-/// para aceitar uma operação nova.
+/// para aceitar uma operação nova. Não consome o nonce: registrar a
+/// unicidade de (credencial, nonce) da operação aceita é obrigação de
+/// quem aceita (ver o contrato anti-replay em `signing_payload`).
 pub async fn verify_operation(
     pool: &SqlitePool,
     installation_id: &str,
@@ -250,17 +257,33 @@ pub async fn verify_operation(
 /// credencial estava ativa. Exige que o nonce tenha sido reservado (a
 /// reserva só ocorre com a credencial ativa), o que prova que a assinatura
 /// pertence ao período de validade da credencial.
+///
+/// O escopo da instalação é conferido pela mesma cadeia de
+/// `verify_operation` (funcionário → cargo → departamento → empresa →
+/// instalação), mas sem os filtros de funcionário ativo e credencial não
+/// revogada: a cadeia continua existindo após revogação ou desativação, e
+/// uma credencial de outra instalação é indistinguível de inexistente
+/// para o chamador.
 pub async fn verify_historical(
     pool: &SqlitePool,
+    installation_id: &str,
     credential_id: &str,
     nonce: &str,
     message: &[u8],
     signature: &[u8; 64],
 ) -> Result<bool> {
-    let row = sqlx::query("SELECT public_key FROM agent_credentials WHERE id = ?")
-        .bind(credential_id)
-        .fetch_optional(pool)
-        .await?;
+    let row = sqlx::query(
+        "SELECT c.public_key FROM agent_credentials c \
+         JOIN employees e ON e.id = c.employee_id \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies co ON co.id = d.company_id \
+         WHERE c.id = ? AND co.installation_id = ?",
+    )
+    .bind(credential_id)
+    .bind(installation_id)
+    .fetch_optional(pool)
+    .await?;
     let Some(row) = row else {
         return Ok(false);
     };

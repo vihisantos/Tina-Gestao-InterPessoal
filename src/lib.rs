@@ -1300,6 +1300,113 @@ impl TinaApp {
         Ok(entries)
     }
 
+    /// Resolve a empresa de um funcionário dentro da instalação.
+    async fn owner_employee_company_id(&self, employee_id: &str) -> Result<String> {
+        let company_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT c.id
+            FROM employees e
+            JOIN positions p ON e.position_id = p.id
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.id = ? AND c.installation_id = ?
+            "#,
+        )
+        .bind(employee_id)
+        .bind(&self.config.installation_id)
+        .fetch_optional(self.database.pool())
+        .await?;
+
+        company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))
+    }
+
+    /// Transiciona o estado operacional de um funcionário (issue #61).
+    ///
+    /// A transição é validada pela matriz de estados e registrada no
+    /// histórico append-only com origem do proprietário, motivo e
+    /// responsável resolvido pela cadeia de supervisão.
+    pub async fn owner_transition_employee_state(
+        &self,
+        employee_id: &str,
+        new_state: crate::core::OperationalState,
+        reason: &str,
+        delegation_id: Option<&str>,
+    ) -> Result<crate::core::OperationalTransition> {
+        self.require_owner(Operation::Write)?;
+        let installation_id = &self.config.installation_id;
+        let owner_id = &self.config.owner_uuid;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+
+        infra::OperationalStateService::new(self.database.pool())
+            .transition_with_owner(
+                employee_id,
+                &company_id,
+                installation_id,
+                owner_id,
+                new_state,
+                reason,
+                delegation_id,
+            )
+            .await
+    }
+
+    /// Estado operacional atual de um funcionário (issue #61).
+    pub async fn owner_employee_operational_state(
+        &self,
+        employee_id: &str,
+    ) -> Result<crate::core::OperationalSnapshot> {
+        self.require_owner(Operation::Read)?;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+
+        infra::OperationalStateService::new(self.database.pool())
+            .current_state(employee_id, &company_id)
+            .await
+    }
+
+    /// Histórico de transições operacionais de um funcionário (issue #61).
+    pub async fn owner_employee_operational_history(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<crate::core::OperationalTransition>> {
+        self.require_owner(Operation::Read)?;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+
+        infra::OperationalStateService::new(self.database.pool())
+            .history(employee_id, &company_id)
+            .await
+    }
+
+    /// Cadeia de responsabilidade atual de um funcionário (issue #61).
+    pub async fn owner_employee_responsibility(
+        &self,
+        employee_id: &str,
+    ) -> Result<crate::core::ResponsibilityResolution> {
+        self.require_owner(Operation::Read)?;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+
+        infra::OperationalStateService::new(self.database.pool())
+            .resolve_responsibility(employee_id, &company_id)
+            .await
+    }
+
+    /// Estados operacionais atuais de todos os funcionários da empresa.
+    pub async fn owner_company_operational_states(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::core::OperationalSnapshot>> {
+        self.require_owner(Operation::Read)?;
+        let belongs = infra::CompanyRepository::new(self.database.pool())
+            .belongs_to_installation(company_id, &self.config.installation_id)
+            .await?;
+        if !belongs {
+            return Err(TinaError::Unauthorized("empresa fora da instalação".into()));
+        }
+
+        infra::OperationalStateService::new(self.database.pool())
+            .list_by_company(company_id)
+            .await
+    }
+
     /// Lista eventos de auditoria organizacionais para a instalação.
     /// Filtra por empresa, se especificado. Requer sessão de proprietário ativa.
     pub async fn owner_audit_events(

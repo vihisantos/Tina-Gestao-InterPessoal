@@ -9,6 +9,7 @@ mod chat;
 mod employee;
 mod employee_memory;
 mod hierarchy;
+mod operational_state;
 mod organizational;
 mod owner_auth;
 mod performance;

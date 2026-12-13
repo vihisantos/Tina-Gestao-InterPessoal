@@ -76,6 +76,11 @@ impl<'a> AuthorizedOwnerDatabase<'a> {
     pub fn employees(&self) -> infra::EmployeeRepository<'a> {
         infra::EmployeeRepository::new(self.database.pool())
     }
+
+    /// Repositório de memória profissional disponível somente após a autorização do escopo.
+    pub fn employee_memories(&self) -> infra::EmployeeMemoryRepository<'a> {
+        infra::EmployeeMemoryRepository::new(self.database.pool())
+    }
 }
 
 impl TinaApp {
@@ -1116,6 +1121,183 @@ impl TinaApp {
         infra::EmployeeRepository::new(self.database.pool())
             .reactivate_as_owner(employee_id, installation_id, owner_id, &company_id)
             .await
+    }
+
+    /// Resolve a empresa de um funcionário pela cadeia organizacional.
+    async fn employee_company_id(&self, employee_id: &str) -> Result<String> {
+        let company_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT c.id
+            FROM employees e
+            JOIN positions p ON e.position_id = p.id
+            JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON d.company_id = c.id
+            WHERE e.id = ?
+            "#,
+        )
+        .bind(employee_id)
+        .fetch_optional(self.database.pool())
+        .await?;
+        company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))
+    }
+
+    /// Exige sessão desbloqueada para escrita de memória, registrando a
+    /// tentativa negada na trilha de auditoria (padrão de
+    /// `owner_change_employee_position`).
+    async fn require_owner_memory_write(&self, employee_id: &str, action: &str) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "employee_memory",
+                employee_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Propõe um aprendizado candidato para a memória profissional de
+    /// um funcionário (issue #59). A candidata nasce aguardando
+    /// revisão: não é memória vigente até ser aprovada. A
+    /// proveniência é obrigatória e validada no repositório.
+    pub async fn owner_propose_employee_memory(
+        &self,
+        employee_id: &str,
+        candidate: crate::core::memory::NewMemoryCandidate<'_>,
+    ) -> Result<String> {
+        self.require_owner_memory_write(employee_id, "memory_propose")
+            .await?;
+        let company_id = self.employee_company_id(employee_id).await?;
+        infra::EmployeeMemoryRepository::new(self.database.pool())
+            .propose_candidate_as_owner(
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                &company_id,
+                employee_id,
+                candidate,
+            )
+            .await
+    }
+
+    /// Aprova uma candidata de memória na revisão supervisionada,
+    /// tornando-a memória vigente do funcionário. Correções aprovadas
+    /// substituem a versão anterior na mesma transação.
+    pub async fn owner_approve_employee_memory(
+        &self,
+        employee_id: &str,
+        memory_id: &str,
+        review_note: Option<&str>,
+    ) -> Result<()> {
+        self.require_owner_memory_write(employee_id, "memory_approve")
+            .await?;
+        let company_id = self.employee_company_id(employee_id).await?;
+        infra::EmployeeMemoryRepository::new(self.database.pool())
+            .approve_as_owner(
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                &company_id,
+                employee_id,
+                memory_id,
+                review_note,
+            )
+            .await
+    }
+
+    /// Rejeita uma candidata de memória na revisão supervisionada. A
+    /// entrada permanece no histórico e nunca é utilizável.
+    pub async fn owner_reject_employee_memory(
+        &self,
+        employee_id: &str,
+        memory_id: &str,
+        review_note: Option<&str>,
+    ) -> Result<()> {
+        self.require_owner_memory_write(employee_id, "memory_reject")
+            .await?;
+        let company_id = self.employee_company_id(employee_id).await?;
+        infra::EmployeeMemoryRepository::new(self.database.pool())
+            .reject_as_owner(
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                &company_id,
+                employee_id,
+                memory_id,
+                review_note,
+            )
+            .await
+    }
+
+    /// Revoga uma memória vigente, com motivo obrigatório. A entrada
+    /// sai da leitura corrente e permanece no histórico auditável.
+    pub async fn owner_revoke_employee_memory(
+        &self,
+        employee_id: &str,
+        memory_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        self.require_owner_memory_write(employee_id, "memory_revoke")
+            .await?;
+        let company_id = self.employee_company_id(employee_id).await?;
+        infra::EmployeeMemoryRepository::new(self.database.pool())
+            .revoke_as_owner(
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                &company_id,
+                employee_id,
+                memory_id,
+                reason,
+            )
+            .await
+    }
+
+    /// Lista a memória vigente (aprovada) de um funcionário. Somente
+    /// entradas aprovadas são devolvidas: candidatas e revogadas
+    /// nunca são lidas como memória corrente.
+    pub async fn owner_list_employee_memories(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<crate::core::memory::EmployeeMemoryEntry>> {
+        self.require_owner(Operation::Read)?;
+        let company_id = self.employee_company_id(employee_id).await?;
+        let entries = infra::EmployeeMemoryRepository::new(self.database.pool())
+            .list_current(&self.config.installation_id, &company_id, employee_id)
+            .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(entries)
+    }
+
+    /// Lista as candidatas de memória aguardando revisão
+    /// supervisionada para um funcionário.
+    pub async fn owner_list_pending_employee_memories(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<crate::core::memory::EmployeeMemoryEntry>> {
+        self.require_owner(Operation::Read)?;
+        let company_id = self.employee_company_id(employee_id).await?;
+        let entries = infra::EmployeeMemoryRepository::new(self.database.pool())
+            .list_pending_review(&self.config.installation_id, &company_id, employee_id)
+            .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(entries)
+    }
+
+    /// Lista o histórico completo e auditável da memória de um
+    /// funcionário, incluindo versões substituídas e revogadas.
+    pub async fn owner_employee_memory_history(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<crate::core::memory::EmployeeMemoryEntry>> {
+        self.require_owner(Operation::Read)?;
+        let company_id = self.employee_company_id(employee_id).await?;
+        let entries = infra::EmployeeMemoryRepository::new(self.database.pool())
+            .list_history(&self.config.installation_id, &company_id, employee_id)
+            .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(entries)
     }
 
     /// Lista eventos de auditoria organizacionais para a instalação.

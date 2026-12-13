@@ -77,8 +77,10 @@ pub struct AuthorizationPolicy;
 
 impl AuthorizationPolicy {
     /// Autoriza o proprietário na instalação e funcionários apenas para
-    /// leitura na própria empresa. Escritas de funcionários exigem concessões
-    /// explícitas, ainda não implementadas, e portanto são negadas.
+    /// leitura na própria empresa. Escritas e execuções de ferramentas de
+    /// funcionários exigem, além desta política, uma concessão individual
+    /// explícita e ativa verificada em `infra::agent_permissions`
+    /// (migration 027); sem concessão correspondente, são negadas.
     pub fn authorize(
         context: &ActorContext,
         operation: Operation,

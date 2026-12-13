@@ -1,5 +1,6 @@
 //! Infrastructure - database, telemetry, etc.
 
+pub mod agent_audit_chain;
 pub mod agent_credentials;
 mod agent_crypto;
 mod assignment;

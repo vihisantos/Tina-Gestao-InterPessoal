@@ -8,19 +8,29 @@ mod agent_permissions;
 mod assignment;
 pub mod audit;
 pub mod chat;
+/// Ferramentas administrativas do chat e propostas persistidas.
+pub mod chat_tools;
 mod company;
 mod db;
 mod department;
 mod employee;
 mod employee_memory;
+/// Execução experimental isolada de funcionários.
+pub mod employee_runtime;
 mod hierarchy;
+mod hr_contracts;
+mod hr_tools;
 mod installation;
+/// Catálogo e testes sintéticos NVIDIA.
+pub mod nvidia_evaluation;
 mod operational_state;
 mod performance;
 mod position;
 mod professional_records;
 mod redis;
 mod telemetry;
+/// Catálogo de aplicativos e controle de ferramentas por funcionário.
+pub mod tool_access;
 
 pub(crate) use audit::begin_owner_write;
 pub(crate) use audit::begin_owner_write_immediate;

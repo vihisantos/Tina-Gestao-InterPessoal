@@ -251,6 +251,75 @@ impl TinaApp {
         })
     }
 
+    /// Resolve o perfil NVIDIA executável somente para o funcionário e contexto
+    /// autenticados. Ausência ou divergência de contexto retorna `None`.
+    pub async fn approved_agent_model_for_employee(
+        &self,
+        employee_id: &str,
+    ) -> Result<Option<infra::ApprovedAgentModelProfile>> {
+        self.require_owner(Operation::Read)?;
+        let profile = infra::AgentModelProfileRepository::new(self.database.pool())
+            .find_executable_for_employee(
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                employee_id,
+            )
+            .await?;
+        // Revalida a sessão após o await, como `owner_employee_directory`:
+        // se a sessão expirou durante a leitura, o resultado não é entregue.
+        self.require_owner(Operation::Read)?;
+        Ok(profile)
+    }
+
+    /// Aprova explicitamente o modelo NVIDIA fixado para um funcionário.
+    ///
+    /// A sessão do proprietário e o escopo da instalação vêm do backend; os
+    /// IDs organizacionais são revalidados pela migration antes da gravação.
+    pub async fn owner_approve_agent_model(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+        department_id: &str,
+        position_id: &str,
+        nvidia_model_id: &str,
+        justification: &str,
+    ) -> Result<infra::ApprovedAgentModelProfile> {
+        let pool = self.database.pool();
+        let installation_id = self.config.installation_id.clone();
+
+        // Verificar sessão antes de qualquer operação, registrando a
+        // tentativa negada na trilha organizacional (mesmo padrão de
+        // `owner_change_employee_position`). O evento de sucesso é gravado
+        // pelo gatilho da migration 023 na transação da aprovação.
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                pool,
+                &installation_id,
+                "agent_model_profile",
+                employee_id,
+                "approved",
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+
+        self.require_owner(Operation::ManagePermissions)?;
+        infra::AgentModelProfileRepository::new(pool)
+            .approve_for_employee(
+                employee_id,
+                &installation_id,
+                &self.config.owner_uuid,
+                company_id,
+                department_id,
+                position_id,
+                nvidia_model_id,
+                justification,
+            )
+            .await
+    }
+
     /// Consulta o diretório de pessoal da instalação autenticada, somente leitura.
     pub async fn owner_employee_directory(&self) -> Result<Vec<infra::EmployeeDirectoryEntry>> {
         let db = self.owner_database(Operation::Read)?;

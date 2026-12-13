@@ -1596,6 +1596,7 @@ async fn test_migration_024_upgrade_preserves_existing_identities() {
     // intermediárias ou posteriores (013-023, 027...) não devem quebrar esta
     // asserção — com a 022 e a 029 o journal fica [1..12, 22, 24, 27, 29].
     assert_eq!(&applied[..12], (1..=12).collect::<Vec<i64>>().as_slice());
+    assert!(applied.contains(&23));
     assert!(applied.contains(&24));
     assert!(applied.contains(&29));
 

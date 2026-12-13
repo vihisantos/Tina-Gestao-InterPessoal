@@ -15,6 +15,7 @@ mod employee;
 mod hierarchy;
 mod installation;
 mod position;
+mod professional_records;
 mod redis;
 mod telemetry;
 
@@ -32,6 +33,7 @@ pub use employee::*;
 pub use hierarchy::*;
 pub use installation::*;
 pub use position::*;
+pub use professional_records::*;
 pub use redis::*;
 pub use telemetry::*;
 

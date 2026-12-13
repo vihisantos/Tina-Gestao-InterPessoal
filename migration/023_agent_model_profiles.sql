@@ -78,6 +78,23 @@ BEGIN
     ) THEN RAISE(ABORT, 'perfil NVIDIA fora do contexto organizacional') END;
 END;
 
+-- Auditoria organizacional: aprovação de modelo é concessão de permissão
+-- (ManagePermissions) e deve gerar evento de sucesso na mesma transação,
+-- seguindo o padrão das migrations 009/011/012. A autoria vem do contexto
+-- transacional `organizational_audit_actor_context`, inserido pelo backend
+-- autorizado; sem contexto, o evento é registrado sem atribuir autor.
+-- Tentativas negadas (sessão bloqueada) são registradas pelo backend via
+-- `record_denied_owner_audit_write`, fora da transação de negócio.
+CREATE TRIGGER IF NOT EXISTS audit_agent_model_profiles_insert
+AFTER INSERT ON agent_model_profiles
+BEGIN
+    INSERT INTO organizational_audit_events
+      (id, installation_id, company_id, entity_type, entity_id, action, outcome, actor_type, actor_id)
+    VALUES (lower(hex(randomblob(16))), NEW.installation_id, NEW.company_id_at_approval, 'agent_model_profile', NEW.employee_id, 'approved', 'success',
+      (SELECT 'owner' FROM organizational_audit_actor_context WHERE installation_id = NEW.installation_id),
+      (SELECT actor_id FROM organizational_audit_actor_context WHERE installation_id = NEW.installation_id));
+END;
+
 CREATE INDEX IF NOT EXISTS idx_agent_model_profiles_installation
     ON agent_model_profiles(installation_id);
 

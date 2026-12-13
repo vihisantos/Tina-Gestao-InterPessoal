@@ -81,7 +81,7 @@ async fn approved_profile_is_visible_only_for_matching_installation_context() {
     .bind("unused-company")
     .bind("unused-dept")
     .bind(&position_a)
-    .bind("nvidia/test-model")
+    .bind("nvidia/nemotron-3.5-bolt-e4b")
     .bind("owner")
     .bind("owner-a")
     .bind("approved for test")
@@ -97,7 +97,7 @@ async fn approved_profile_is_visible_only_for_matching_installation_context() {
     .bind(&company_b)
     .bind(&department_b)
     .bind(&position_b)
-    .bind("nvidia/test-model")
+    .bind("nvidia/nemotron-3.5-bolt-e4b")
     .bind("owner")
     .bind("owner-b")
     .bind("approved for test")
@@ -139,7 +139,7 @@ async fn profile_is_invalidated_when_position_or_organization_becomes_inactive()
     .bind(&company)
     .bind(&department)
     .bind(&position)
-    .bind("nvidia/test-model")
+    .bind("nvidia/nemotron-3.5-bolt-e4b")
     .bind("owner")
     .bind("owner-status")
     .bind("approved for status test")
@@ -195,7 +195,7 @@ async fn owner_and_approval_constraints_are_enforced() {
     .bind(&company)
     .bind(&department)
     .bind(&position)
-    .bind("nvidia/test-model")
+    .bind("nvidia/nemotron-3.5-bolt-e4b")
     .bind("agent")
     .bind("owner-constraints")
     .bind("must fail")
@@ -243,7 +243,7 @@ async fn executable_lookup_denies_wrong_owner_or_installation() {
     .bind(&company)
     .bind(&department)
     .bind(&position)
-    .bind("nvidia/test-model")
+    .bind("nvidia/nemotron-3.5-bolt-e4b")
     .bind("owner")
     .bind("owner-lookup")
     .bind("approved")
@@ -334,7 +334,7 @@ async fn approval_rejects_forged_hierarchy_even_when_ids_exist() {
     .bind(&company_b)
     .bind(&department_b)
     .bind(&position_b)
-    .bind("nvidia/test-model")
+    .bind("nvidia/nemotron-3.5-bolt-e4b")
     .bind("owner")
     .bind("owner-hierarchy")
     .bind("must reject forged chain")
@@ -381,7 +381,7 @@ async fn updating_approved_profile_cannot_cross_hierarchy() {
     .bind(&company_a)
     .bind(&department_a)
     .bind(&position_a)
-    .bind("nvidia/test-model")
+    .bind("nvidia/nemotron-3.5-bolt-e4b")
     .bind("owner")
     .bind("owner-update-hierarchy")
     .bind("initial approval")
@@ -435,14 +435,14 @@ async fn owner_approval_repository_persists_only_validated_context() {
             &company,
             &department,
             &position,
-            "nvidia/test-model",
+            "nvidia/nemotron-3.5-bolt-e4b",
             "modelo aprovado para o cargo",
         )
         .await
         .unwrap();
 
     assert_eq!(approved.employee_id, employee);
-    assert_eq!(approved.nvidia_model_id, "nvidia/test-model");
+    assert_eq!(approved.nvidia_model_id, "nvidia/nemotron-3.5-bolt-e4b");
     assert_eq!(approved.owner_uuid, "owner-owner-approval");
 
     // A aprovação explícita cria uma nova revisão (modelo do #96): a
@@ -456,13 +456,16 @@ async fn owner_approval_repository_persists_only_validated_context() {
             &company,
             &department,
             &position,
-            "nvidia/other-model",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
             "nova aprovação explícita do proprietário",
         )
         .await
         .expect("nova aprovação explícita deve criar revisão");
     assert_eq!(reapproved.revision, 2);
-    assert_eq!(reapproved.nvidia_model_id, "nvidia/other-model");
+    assert_eq!(
+        reapproved.nvidia_model_id,
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+    );
 
     let invalid = repository
         .approve_for_employee(
@@ -503,7 +506,7 @@ async fn transfer_invalidates_profile_until_explicit_reapproval() {
             &company_a,
             &department_a,
             &position_a,
-            "nvidia/model-origem",
+            "nvidia/nemotron-3.5-bolt-e4b",
             "aprovação no cargo de origem",
         )
         .await
@@ -553,7 +556,7 @@ async fn transfer_invalidates_profile_until_explicit_reapproval() {
             &company_b.id,
             &department_b.id,
             &position_b.id,
-            "nvidia/model-destino",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
             "re-aprovação após transferência",
         )
         .await
@@ -564,7 +567,10 @@ async fn transfer_invalidates_profile_until_explicit_reapproval() {
         .unwrap()
         .expect("re-aprovação deve restaurar a execução");
     assert_eq!(reapproved.position_id_at_approval, position_b.id);
-    assert_eq!(reapproved.nvidia_model_id, "nvidia/model-destino");
+    assert_eq!(
+        reapproved.nvidia_model_id,
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+    );
 
     let _ = std::fs::remove_file(path);
 }
@@ -591,7 +597,7 @@ async fn cross_installation_transfer_starts_revision_context_independently() {
             &company_a,
             &department_a,
             &position_a,
-            "nvidia/model-origem",
+            "nvidia/nemotron-3.5-bolt-e4b",
             "aprovação na instalação de origem",
         )
         .await
@@ -632,7 +638,7 @@ async fn cross_installation_transfer_starts_revision_context_independently() {
             &company_b.id,
             &department_b.id,
             &position_b.id,
-            "nvidia/model-destino",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
             "aprovação na instalação de destino",
         )
         .await
@@ -646,7 +652,10 @@ async fn cross_installation_transfer_starts_revision_context_independently() {
         .await
         .unwrap()
         .expect("perfil da nova instalação deve ser executável");
-    assert_eq!(executable.nvidia_model_id, "nvidia/model-destino");
+    assert_eq!(
+        executable.nvidia_model_id,
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+    );
 
     // ...e o contexto antigo fica negado (a view exige a cadeia atual).
     let old_context = repository
@@ -666,12 +675,41 @@ async fn cross_installation_transfer_starts_revision_context_independently() {
 /// gatilhos e a view, e permanecer idempotente se rodar de novo. Isso cobre o
 /// requisito de não distribuir apenas com banco novo e de não quebrar bancos
 /// anteriores (AGENTS.md, seção "Migrations e dados locais").
+///
+/// O caminho exercitado é o real de inicialização: um migrator sqlx com
+/// somente as migrations legadas registra versões e checksums em
+/// `_sqlx_migrations`, dados legados são inseridos e o migrator completo da
+/// aplicação (`sqlx::migrate!`) aplica a 023 por cima.
 #[tokio::test]
 async fn migration_023_upgrades_legacy_database_and_is_idempotent() {
     let path = std::env::temp_dir().join(format!(
         "tina-agent-profile-upgrade-{}.db",
         uuid::Uuid::new_v4()
     ));
+    // Diretório temporário só com as migrations publicadas antes da 023,
+    // copiadas dos arquivos reais para que os checksums registrados sejam os
+    // mesmos que o migrator completo espera.
+    let legacy_dir =
+        std::env::temp_dir().join(format!("tina-legacy-migrations-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migration");
+    for file in [
+        "001_initial.sql",
+        "002_employee_deactivated_at.sql",
+        "003_employee_status_column.sql",
+        "004_employee_status_sync.sql",
+        "005_employee_supervisor_history.sql",
+        "006_employee_assignment_history.sql",
+        "007_owner_account.sql",
+        "008_owner_key_recovery.sql",
+        "009_organizational_audit_events.sql",
+        "010_chat_sessions.sql",
+        "011_audit_owner_context.sql",
+        "012_audit_extended_owner_context.sql",
+    ] {
+        std::fs::copy(source_dir.join(file), legacy_dir.join(file)).unwrap();
+    }
+
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(&path)
         .create_if_missing(true)
@@ -682,26 +720,13 @@ async fn migration_023_upgrades_legacy_database_and_is_idempotent() {
         .await
         .unwrap();
 
-    // Schema legado: todas as migrations publicadas antes da 023 (001–012).
-    for migration in [
-        include_str!("../../migration/001_initial.sql"),
-        include_str!("../../migration/002_employee_deactivated_at.sql"),
-        include_str!("../../migration/003_employee_status_column.sql"),
-        include_str!("../../migration/004_employee_status_sync.sql"),
-        include_str!("../../migration/005_employee_supervisor_history.sql"),
-        include_str!("../../migration/006_employee_assignment_history.sql"),
-        include_str!("../../migration/007_owner_account.sql"),
-        include_str!("../../migration/008_owner_key_recovery.sql"),
-        include_str!("../../migration/009_organizational_audit_events.sql"),
-        include_str!("../../migration/010_chat_sessions.sql"),
-        include_str!("../../migration/011_audit_owner_context.sql"),
-        include_str!("../../migration/012_audit_extended_owner_context.sql"),
-    ] {
-        sqlx::raw_sql(migration)
-            .execute(&pool)
-            .await
-            .expect("migration legada deve aplicar");
-    }
+    let legacy_migrator = sqlx::migrate::Migrator::new(legacy_dir.clone())
+        .await
+        .unwrap();
+    legacy_migrator
+        .run(&pool)
+        .await
+        .expect("migrator legado (001–012) deve aplicar");
 
     for statement in [
         "INSERT INTO installations (id, name, root_path, version, owner_uuid) \
@@ -721,16 +746,23 @@ async fn migration_023_upgrades_legacy_database_and_is_idempotent() {
             .expect("dados legados devem ser preservados");
     }
 
-    let migration = include_str!("../../migration/023_agent_model_profiles.sql");
-    sqlx::raw_sql(migration)
-        .execute(&pool)
+    // Upgrade real: o migrator da aplicação reconhece 001–012 já aplicadas e
+    // aplica somente a 023, registrando versão e checksum.
+    let migrator = sqlx::migrate!("./migration");
+    migrator
+        .run(&pool)
         .await
-        .expect("migration 023 deve aplicar sobre banco legado");
-    // `IF NOT EXISTS` em tabela, gatilhos, índices e view torna a reaplicação segura.
-    sqlx::raw_sql(migration)
-        .execute(&pool)
+        .expect("migrator deve aplicar a 023 sobre banco legado");
+    let applied_023: Option<i64> =
+        sqlx::query_scalar("SELECT success FROM _sqlx_migrations WHERE version = 23")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert_eq!(applied_023, Some(1), "versão 23 deve constar como aplicada");
+    migrator
+        .run(&pool)
         .await
-        .expect("migration 023 deve ser idempotente");
+        .expect("reexecutar o migrator deve ser idempotente");
 
     // A aprovação funciona sobre o schema migrado e a leitura fail-closed a expõe.
     let repository = crate::infra::AgentModelProfileRepository::new(&pool);
@@ -742,7 +774,7 @@ async fn migration_023_upgrades_legacy_database_and_is_idempotent() {
             "comp-legacy-023",
             "dept-legacy-023",
             "pos-legacy-023",
-            "nvidia/model-legacy",
+            "nvidia/nemotron-3.5-bolt-e4b",
             "aprovação sobre banco migrado",
         )
         .await
@@ -754,7 +786,21 @@ async fn migration_023_upgrades_legacy_database_and_is_idempotent() {
         .await
         .unwrap()
         .expect("perfil aprovado deve ser executável após upgrade");
-    assert_eq!(executable.nvidia_model_id, "nvidia/model-legacy");
+    assert_eq!(executable.nvidia_model_id, "nvidia/nemotron-3.5-bolt-e4b");
+
+    // O gatilho da 023 registrou o sucesso na trilha organizacional com o
+    // ator verificado do contexto transacional.
+    let audit: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT outcome, actor_type, actor_id FROM organizational_audit_events \
+         WHERE installation_id = ? AND entity_type = 'agent_model_profile' AND action = 'approved'",
+    )
+    .bind("inst-legacy-023")
+    .fetch_one(&pool)
+    .await
+    .expect("aprovação migrada deve gerar evento de auditoria");
+    assert_eq!(audit.0, "success");
+    assert_eq!(audit.1.as_deref(), Some("owner"));
+    assert_eq!(audit.2.as_deref(), Some("owner-legacy-023"));
 
     // O dado legado do funcionário continua intacto.
     let model: String = sqlx::query_scalar("SELECT model_config FROM employees WHERE id = ?")
@@ -765,5 +811,334 @@ async fn migration_023_upgrades_legacy_database_and_is_idempotent() {
     assert_eq!(model, "nvidia/nemotron-legacy");
 
     pool.close().await;
+    let _ = std::fs::remove_dir_all(legacy_dir);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn approval_rejects_unknown_or_malformed_nvidia_models() {
+    let (db, path) = setup("install-model-validation", "owner-model-validation").await;
+    let (company, department, position, employee) = seed_employee(
+        &db,
+        "install-model-validation",
+        "Empresa",
+        "Departamento",
+        "Cargo",
+        "Agente",
+    )
+    .await;
+    let repository = crate::infra::AgentModelProfileRepository::new(db.pool());
+
+    // Malformados e bem-formados mas fora do catálogo conhecido (modelo
+    // inexistente/incompatível) são rejeitados sem persistir revisão.
+    for invalid in [
+        "",
+        "nvidia",
+        "nvidia/",
+        "/nemotron-3.5-bolt-e4b",
+        "NVIDIA/nemotron-3.5-bolt-e4b",
+        "nvidia/nemotron 3.5",
+        "nvidia/nemotron-3.5-bolt-e4b ",
+        "nvidia/modelo-inexistente",
+        "meta/llama-3.1-8b-instruct",
+    ] {
+        let result = repository
+            .approve_for_employee(
+                &employee,
+                "install-model-validation",
+                "owner-model-validation",
+                &company,
+                &department,
+                &position,
+                invalid,
+                "tentativa com modelo inválido",
+            )
+            .await;
+        assert!(result.is_err(), "modelo deveria ser rejeitado: {invalid:?}");
+    }
+    let persisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_model_profiles")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(persisted, 0, "modelo inválido não pode persistir perfil");
+
+    // Todos os modelos do catálogo local são aceitos, cada um como nova revisão.
+    for (index, model) in [
+        "nvidia/nemotron-3.5-bolt-e4b",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let approved = repository
+            .approve_for_employee(
+                &employee,
+                "install-model-validation",
+                "owner-model-validation",
+                &company,
+                &department,
+                &position,
+                model,
+                "modelo do catálogo conhecido",
+            )
+            .await
+            .expect("modelo do catálogo deve ser aceito");
+        assert_eq!(approved.revision, index as i64 + 1);
+        assert_eq!(approved.nvidia_model_id, model);
+    }
+    let executable = repository
+        .find_executable_for_employee(
+            "install-model-validation",
+            "owner-model-validation",
+            &employee,
+        )
+        .await
+        .unwrap()
+        .expect("última revisão aprovada deve ser executável");
+    assert_eq!(
+        executable.nvidia_model_id,
+        "nvidia/nemotron-3-ultra-550b-a55b"
+    );
+
+    // Cada aprovação gerou evento de sucesso com autoria do proprietário.
+    let successes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events \
+         WHERE installation_id = ? AND entity_type = 'agent_model_profile' \
+           AND action = 'approved' AND outcome = 'success' \
+           AND actor_type = 'owner' AND actor_id = ?",
+    )
+    .bind("install-model-validation")
+    .bind("owner-model-validation")
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(successes, 4);
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn concurrent_approvals_serialize_revisions_without_collision() {
+    let (db, path) = setup("install-concurrent", "owner-concurrent").await;
+    let (company, department, position, employee) = seed_employee(
+        &db,
+        "install-concurrent",
+        "Empresa",
+        "Departamento",
+        "Cargo",
+        "Agente",
+    )
+    .await;
+
+    // Duas aprovações simultâneas em conexões distintas: a transação
+    // `BEGIN IMMEDIATE` serializa o cálculo da revisão, então ambas
+    // persistem com revisões distintas em vez de colidirem na UNIQUE.
+    let spawn_approval = |model: &'static str| {
+        let pool = db.pool().clone();
+        let employee = employee.clone();
+        let company = company.clone();
+        let department = department.clone();
+        let position = position.clone();
+        tokio::spawn(async move {
+            crate::infra::AgentModelProfileRepository::new(&pool)
+                .approve_for_employee(
+                    &employee,
+                    "install-concurrent",
+                    "owner-concurrent",
+                    &company,
+                    &department,
+                    &position,
+                    model,
+                    "aprovação concorrente",
+                )
+                .await
+        })
+    };
+    let first = spawn_approval("nvidia/nemotron-3.5-bolt-e4b");
+    let second = spawn_approval("nvidia/nemotron-3.5-lightning-30b-a3b");
+    let first = first
+        .await
+        .unwrap()
+        .expect("primeira aprovação concorrente");
+    let second = second
+        .await
+        .unwrap()
+        .expect("segunda aprovação concorrente");
+
+    let mut revisions = [first.revision, second.revision];
+    revisions.sort_unstable();
+    assert_eq!(revisions, [1, 2]);
+
+    let repository = crate::infra::AgentModelProfileRepository::new(db.pool());
+    let executable = repository
+        .find_executable_for_employee("install-concurrent", "owner-concurrent", &employee)
+        .await
+        .unwrap()
+        .expect("revisão corrente deve ser executável");
+    assert_eq!(executable.revision, 2);
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn tina_app_approval_requires_unlocked_owner_session_and_audits_outcome() {
+    let path = std::env::temp_dir().join(format!(
+        "tina-agent-profile-app-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let app = crate::TinaApp::initialize_at(&path, "app-approval-install", "app-approval-owner")
+        .await
+        .unwrap();
+    let pool = app.database().pool();
+    let (company, department, position, employee) = seed_employee(
+        app.database(),
+        "app-approval-install",
+        "Empresa",
+        "Departamento",
+        "Cargo",
+        "Agente",
+    )
+    .await;
+
+    // Sessão bloqueada (sem proprietário autenticado): aprovação e leitura
+    // são negadas na camada da aplicação, nada persiste e a negação é
+    // registrada na trilha organizacional sem atribuir autor.
+    assert!(app
+        .owner_approve_agent_model(
+            &employee,
+            &company,
+            &department,
+            &position,
+            "nvidia/nemotron-3.5-bolt-e4b",
+            "tentativa sem sessão",
+        )
+        .await
+        .is_err());
+    assert!(app
+        .approved_agent_model_for_employee(&employee)
+        .await
+        .is_err());
+    let persisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_model_profiles")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(persisted, 0);
+    let denied: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT outcome, actor_type, actor_id FROM organizational_audit_events \
+         WHERE installation_id = ? AND entity_type = 'agent_model_profile' AND action = 'approved'",
+    )
+    .bind("app-approval-install")
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].0, "denied");
+    assert!(denied[0].1.is_none() && denied[0].2.is_none());
+
+    // Sessão desbloqueada: sem perfil aprovado, a leitura é fail-closed.
+    app.unlock_owner_for_test().unwrap();
+    assert!(app
+        .approved_agent_model_for_employee(&employee)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Modelo fora do catálogo conhecido é rejeitado também nesta camada.
+    assert!(app
+        .owner_approve_agent_model(
+            &employee,
+            &company,
+            &department,
+            &position,
+            "nvidia/modelo-inexistente",
+            "modelo fora do catálogo",
+        )
+        .await
+        .is_err());
+
+    // Aprovação válida persiste, fica legível e gera evento de sucesso com
+    // autoria verificada do proprietário.
+    let approved = app
+        .owner_approve_agent_model(
+            &employee,
+            &company,
+            &department,
+            &position,
+            "nvidia/nemotron-3.5-bolt-e4b",
+            "aprovação do proprietário",
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved.revision, 1);
+    let executable = app
+        .approved_agent_model_for_employee(&employee)
+        .await
+        .unwrap()
+        .expect("perfil aprovado deve ser legível pela aplicação");
+    assert_eq!(executable.nvidia_model_id, "nvidia/nemotron-3.5-bolt-e4b");
+    let success: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT outcome, actor_type, actor_id, company_id FROM organizational_audit_events \
+         WHERE installation_id = ? AND entity_type = 'agent_model_profile' \
+           AND action = 'approved' AND outcome = 'success'",
+    )
+    .bind("app-approval-install")
+    .fetch_one(pool)
+    .await
+    .expect("aprovação deve gerar evento de sucesso");
+    assert_eq!(success.0, "success");
+    assert_eq!(success.1.as_deref(), Some("owner"));
+    assert_eq!(success.2.as_deref(), Some("app-approval-owner"));
+    assert_eq!(success.3.as_deref(), Some(company.as_str()));
+
+    // Bloquear a sessão volta a negar leitura e nova aprovação.
+    app.lock_owner().unwrap();
+    assert!(app
+        .approved_agent_model_for_employee(&employee)
+        .await
+        .is_err());
+    assert!(app
+        .owner_approve_agent_model(
+            &employee,
+            &company,
+            &department,
+            &position,
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "tentativa após bloqueio",
+        )
+        .await
+        .is_err());
+    let persisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_model_profiles")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(persisted, 1, "aprovação negada não pode criar revisão");
+    let denied_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events \
+         WHERE installation_id = ? AND entity_type = 'agent_model_profile' \
+           AND action = 'approved' AND outcome = 'denied'",
+    )
+    .bind("app-approval-install")
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(denied_count, 2);
+
+    // Com a sessão desbloqueada, inativar o funcionário torna a leitura
+    // fail-closed de novo, mesmo com perfil aprovado no histórico.
+    app.unlock_owner_for_test().unwrap();
+    sqlx::query("UPDATE employees SET status = 'inactive', is_active = 0 WHERE id = ?")
+        .bind(&employee)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(app
+        .approved_agent_model_for_employee(&employee)
+        .await
+        .unwrap()
+        .is_none());
+
+    drop(app);
     let _ = std::fs::remove_file(path);
 }

@@ -15,6 +15,7 @@ mod redis;
 mod telemetry;
 
 pub(crate) use audit::begin_owner_write;
+pub(crate) use audit::begin_owner_write_immediate;
 pub(crate) use audit::commit_owner_write;
 pub(crate) use audit::record_denied_owner_audit_write;
 

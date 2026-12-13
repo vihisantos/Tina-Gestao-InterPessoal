@@ -253,13 +253,17 @@ impl TinaApp {
         employee_id: &str,
     ) -> Result<Option<infra::ApprovedAgentModelProfile>> {
         self.require_owner(Operation::Read)?;
-        infra::AgentModelProfileRepository::new(self.database.pool())
+        let profile = infra::AgentModelProfileRepository::new(self.database.pool())
             .find_executable_for_employee(
                 &self.config.installation_id,
                 &self.config.owner_uuid,
                 employee_id,
             )
-            .await
+            .await?;
+        // Revalida a sessão após o await, como `owner_employee_directory`:
+        // se a sessão expirou durante a leitura, o resultado não é entregue.
+        self.require_owner(Operation::Read)?;
+        Ok(profile)
     }
 
     /// Aprova explicitamente o modelo NVIDIA fixado para um funcionário.
@@ -275,11 +279,32 @@ impl TinaApp {
         nvidia_model_id: &str,
         justification: &str,
     ) -> Result<infra::ApprovedAgentModelProfile> {
+        let pool = self.database.pool();
+        let installation_id = self.config.installation_id.clone();
+
+        // Verificar sessão antes de qualquer operação, registrando a
+        // tentativa negada na trilha organizacional (mesmo padrão de
+        // `owner_change_employee_position`). O evento de sucesso é gravado
+        // pelo gatilho da migration 023 na transação da aprovação.
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                pool,
+                &installation_id,
+                "agent_model_profile",
+                employee_id,
+                "approved",
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+
         self.require_owner(Operation::ManagePermissions)?;
-        infra::AgentModelProfileRepository::new(self.database.pool())
+        infra::AgentModelProfileRepository::new(pool)
             .approve_for_employee(
                 employee_id,
-                &self.config.installation_id,
+                &installation_id,
                 &self.config.owner_uuid,
                 company_id,
                 department_id,

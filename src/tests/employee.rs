@@ -1594,9 +1594,10 @@ async fn test_migration_024_upgrade_preserves_existing_identities() {
             .expect("Failed to read migration journal");
     // A base 1..=12 permanece aplicada e a 024 entrou no upgrade; migrations
     // intermediárias ou posteriores (013-023, 027...) não devem quebrar esta
-    // asserção — com a 022 desta PR o journal fica [1..12, 22, 24, 27].
+    // asserção — com a 022 e a 025 o journal fica [1..12, 22, 24, 25, 27].
     assert_eq!(&applied[..12], (1..=12).collect::<Vec<i64>>().as_slice());
     assert!(applied.contains(&24));
+    assert!(applied.contains(&25));
 
     let triggers_after: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'employee_identity%'",

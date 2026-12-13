@@ -701,10 +701,10 @@ async fn migration_026_upgrades_existing_database() {
 
 #[cfg(windows)]
 #[tokio::test]
-#[ignore = "requer cofre Windows real; executar manualmente no Windows"]
 async fn windows_vault_anchor_roundtrip() {
-    // Padrão existente do cofre do proprietário: teste ignorado fora do
-    // Windows e executado manualmente com cofre de teste.
+    // Executa no job Windows da CI (mesmo padrão do smoke do cofre de
+    // credenciais): a âncora precisa de evidência real no cofre, não só
+    // de compilação.
     let (db, _path) = open_test_db("vault").await;
     let pool = db.pool();
     let (installation_id, employee_id) = seed_employee(pool, "w").await;

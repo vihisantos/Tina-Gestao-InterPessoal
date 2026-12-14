@@ -22,7 +22,7 @@ Template de entrada para quando o primeiro componente entrar:
 - Obtenção: código original; nenhuma dependência externa nova.
 - Integridade: arquivos versionados; migrations 013, 014, 015 e 019 aditivas, sem edição de SQL publicado; checksums e upgrades legados cobertos por testes no Windows.
 - Por que: R-4 e R-7.2.
-- Incorporado por: branch feat/R-7.2-create-department-tool, PR #73 em rascunho, sujeita a revisão; nenhum merge realizado.
+- Incorporado por: PR #140 (`feat/pilha-b-contexto-rh-main`), que integra a pilha B sobre a `main` e substitui a PR #73.
 
 ## RH de agentes — ADR 0005
 - Origem: decisão do proprietário e implementação original assistida por IA neste repositório.
@@ -30,7 +30,7 @@ Template de entrada para quando o primeiro componente entrar:
 - Obtenção: código original; nenhuma dependência externa nova.
 - Integridade: arquivos versionados; testes nativos pendentes.
 - Por que: R-5.8 e R-7.2.
-- Incorporado por: branch feat/R-5-rh-agent-hiring, PR #74 em rascunho, sujeita a revisão.
+- Incorporado por: PR #140 (`feat/pilha-b-contexto-rh-main`), que integra a pilha B sobre a `main` e substitui a PR #74.
 
 ## Integração #73 × #74 — ciclo de vida unificado
 - Origem: decisão do proprietário; integração assistida por IA no clone isolado
@@ -43,8 +43,8 @@ Template de entrada para quando o primeiro componente entrar:
   cobertos por testes.
 - Por que: unificar cancelamento, substituição e idempotência entre as cinco
   famílias de propostas sem regredir as ferramentas de RH da PR #74.
-- Incorporado por: branch feat/R-5-rh-agent-hiring, PR #74 em rascunho; a PR
-  #73 permanece aberta em rascunho.
+- Incorporado por: PR #140 (`feat/pilha-b-contexto-rh-main`); as PRs #73/#74
+  são substituídas por ela e fecham após o merge.
 
 ## Pilha B — contexto/RH integrada sobre a main
 - Origem: decisão do proprietário (decisões D1–D5 registradas na Issue #87);
@@ -55,7 +55,8 @@ Template de entrada para quando o primeiro componente entrar:
   migrations 001–012 e 022–031 da main mantidas byte a byte (023 publicada
   intacta; 032 simétrica à 023, inclusive o gatilho de auditoria); migration
   020 mantida byte a byte como na cadeia original e corrigida somente pelo
-  forward-fix 034 (decisão D3, opção B); banco ativo
+  forward-fix 034 (decisão D3, opção B) e pelas guardas de invariantes da
+  migration 035 (auditoria da PR #140); journal final 1..=32 + 34 + 35; banco ativo
   `%APPDATA%\tina\tina.db` não foi alterado; upgrades legados, gap-fill a
   partir do journal da main e o saneamento da 034 cobertos por testes em
   bancos descartáveis.

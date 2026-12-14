@@ -202,6 +202,21 @@ pub(crate) async fn begin_owner_write_immediate<'a>(
     Ok(tx)
 }
 
+/// Guarda de sessão revalidada imediatamente antes do commit de uma escrita
+/// sensível (F10): se a sessão do proprietário expirou ou mudou durante a
+/// transação, a guarda falha e nada é confirmado.
+pub type SessionGuard<'a> = &'a (dyn Fn() -> Result<()> + Send + Sync);
+
+/// Como [`commit_owner_write`], mas revalida a sessão antes de confirmar.
+pub(crate) async fn commit_owner_write_checked(
+    tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    installation_id: &str,
+    session_guard: SessionGuard<'_>,
+) -> Result<()> {
+    session_guard()?;
+    commit_owner_write(tx, installation_id).await
+}
+
 /// Remove o contexto antes de confirmar a mesma transação; rollback em falha.
 pub(crate) async fn commit_owner_write(
     mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,

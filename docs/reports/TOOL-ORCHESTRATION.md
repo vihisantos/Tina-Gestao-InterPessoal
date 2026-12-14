@@ -1,7 +1,7 @@
 # Motor central de orquestração de ferramentas — relatório técnico
 
-Branch: `feat/R-5-rh-agent-hiring` (PR #74, draft). Nenhum merge foi feito em
-`main`; a PR #73 permanece aberta e draft. O banco principal em
+Branch: `feat/pilha-b-contexto-rh-main` (PR #140), que integra a pilha B
+sobre a `main` atual e substitui as PRs #73/#74. O banco principal em
 `%APPDATA%\tina\tina.db` e a instância isolada de validação não foram alterados
 por este trabalho.
 

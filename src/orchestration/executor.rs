@@ -72,24 +72,17 @@ where
     for step in &steps {
         check_session()?;
         if *cancelled.borrow() {
-            let reason = "execução cancelada pelo proprietário";
-            let cancelled_plan =
-                store::cancel_plan(pool, installation, owner_id, session, plan_id, reason).await?;
-            store::record_event(
+            return cancelled_summary(
                 pool,
-                plan_id,
                 installation,
-                "execution_cancelled",
-                &json!({"reason": reason, "executed": executed}),
-            )
-            .await?;
-            return Ok(ExecutionSummary {
-                plan: cancelled_plan,
+                owner_id,
+                session,
+                plan_id,
                 executed,
                 failed,
                 skipped,
-                final_answer: None,
-            });
+            )
+            .await;
         }
         if matches!(step.state.as_str(), "executed" | "skipped" | "cancelled") {
             continue;
@@ -99,6 +92,41 @@ where
         }
         let outcome =
             execute_step(pool, installation, owner_id, session, &plan, step, &results).await;
+        // F11: o cancelamento pode pousar durante `execute_step` (inclusive
+        // durante a criação da proposta da etapa). Rechecar o sinal antes de
+        // persistir qualquer resultado: etapa cancelada não volta a
+        // `executed`/`authorized` e a proposta recém-criada é cancelada em
+        // vez de ficar pendente e decidível.
+        if *cancelled.borrow() {
+            if let Ok(result) = &outcome {
+                if result.get("status").and_then(Value::as_str) == Some("pending") {
+                    if let Some(proposal_id) = result.get("id").and_then(Value::as_str) {
+                        // Cancelar a proposta é fail-closed e a sessão já foi
+                        // revalidada no topo do laço; guarda vazia aqui.
+                        let _ = chat_tools::cancel(
+                            pool,
+                            installation,
+                            owner_id,
+                            session,
+                            proposal_id,
+                            &|| Ok(()),
+                        )
+                        .await;
+                    }
+                }
+            }
+            return cancelled_summary(
+                pool,
+                installation,
+                owner_id,
+                session,
+                plan_id,
+                executed,
+                failed,
+                skipped,
+            )
+            .await;
+        }
         match outcome {
             Ok(result) => {
                 let message = history::append_tool_result_message(
@@ -110,7 +138,7 @@ where
                 )
                 .await?;
                 if result.get("status").and_then(Value::as_str) == Some("pending") {
-                    store::pause_step_for_approval(
+                    if !store::pause_step_for_approval(
                         pool,
                         installation,
                         plan_id,
@@ -118,7 +146,20 @@ where
                         &result,
                         &message.id,
                     )
-                    .await?;
+                    .await?
+                    {
+                        return cancelled_summary(
+                            pool,
+                            installation,
+                            owner_id,
+                            session,
+                            plan_id,
+                            executed,
+                            failed,
+                            skipped,
+                        )
+                        .await;
+                    }
                     store::pause_plan_for_approval(pool, installation, session, plan_id).await?;
                     let paused_plan = store::load_plan(pool, installation, session, plan_id)
                         .await?
@@ -131,8 +172,28 @@ where
                         final_answer: None,
                     });
                 }
-                store::complete_step(pool, installation, plan_id, &step.id, &result, &message.id)
-                    .await?;
+                if !store::complete_step(
+                    pool,
+                    installation,
+                    plan_id,
+                    &step.id,
+                    &result,
+                    &message.id,
+                )
+                .await?
+                {
+                    return cancelled_summary(
+                        pool,
+                        installation,
+                        owner_id,
+                        session,
+                        plan_id,
+                        executed,
+                        failed,
+                        skipped,
+                    )
+                    .await;
+                }
                 results.insert(step.tool_call_id.clone(), result);
                 executed += 1;
                 store::record_event(
@@ -159,16 +220,29 @@ where
                     &result,
                 )
                 .await?;
-                store::fail_step(pool, installation, plan_id, &step.id, &message).await?;
-                store::record_failed_result(
+                if !store::fail_step(
                     pool,
                     installation,
                     plan_id,
                     &step.id,
+                    &message,
                     &result,
                     &recorded.id,
                 )
-                .await?;
+                .await?
+                {
+                    return cancelled_summary(
+                        pool,
+                        installation,
+                        owner_id,
+                        session,
+                        plan_id,
+                        executed,
+                        failed,
+                        skipped,
+                    )
+                    .await;
+                }
                 let blocked = store::skip_dependents(
                     pool,
                     installation,
@@ -266,8 +340,9 @@ async fn execute_step(
             &arguments,
         )
         .await?;
-        store::set_step_proposal_message(pool, installation, &plan.id, &step.id, &created.id)
-            .await?;
+        let _ =
+            store::set_step_proposal_message(pool, installation, &plan.id, &step.id, &created.id)
+                .await?;
         created
     };
     let Some((proposal_id, mut result)) =
@@ -289,4 +364,50 @@ async fn execute_step(
     }
     result["tool_call_id"] = Value::String(step.tool_call_id.clone());
     Ok(result)
+}
+
+/// Encerra a execução como cancelada sem desfazer etapas já concluídas.
+///
+/// Se o plano já estiver cancelado (cancelamento concorrente do
+/// proprietário), apenas devolve o estado persistido; etapas em estados
+/// finais nunca são reescritas por este caminho.
+async fn cancelled_summary(
+    pool: &SqlitePool,
+    installation: &str,
+    owner_id: &str,
+    session: &str,
+    plan_id: &str,
+    executed: usize,
+    failed: Vec<String>,
+    skipped: Vec<String>,
+) -> Result<ExecutionSummary> {
+    let reason = "execução cancelada pelo proprietário";
+    let current = store::load_plan(pool, installation, session, plan_id)
+        .await?
+        .ok_or_else(|| TinaError::Other("plano não encontrado ao cancelar".into()))?;
+    let plan = if matches!(
+        current.state.as_str(),
+        "awaiting_authorization" | "authorized" | "running"
+    ) {
+        let cancelled_plan =
+            store::cancel_plan(pool, installation, owner_id, session, plan_id, reason).await?;
+        store::record_event(
+            pool,
+            plan_id,
+            installation,
+            "execution_cancelled",
+            &json!({"reason": reason, "executed": executed}),
+        )
+        .await?;
+        cancelled_plan
+    } else {
+        current
+    };
+    Ok(ExecutionSummary {
+        plan,
+        executed,
+        failed,
+        skipped,
+        final_answer: None,
+    })
 }

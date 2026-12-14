@@ -258,7 +258,10 @@ impl<'a> AgentModelProfileRepository<'a> {
         .fetch_optional(self.pool)
         .await?;
 
-        Ok(row)
+        // F9: o catálogo conhecido também é imposto na execução, não só na
+        // aprovação — um modelo removido do catálogo deixa de ser executável
+        // mesmo que a view ainda retorne o perfil.
+        Ok(row.filter(|profile| validate_nvidia_model_id(&profile.nvidia_model_id).is_ok()))
     }
 
     /// Indica se o funcionário já possui algum perfil aprovado no contexto

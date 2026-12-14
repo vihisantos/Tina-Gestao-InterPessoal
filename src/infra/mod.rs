@@ -35,7 +35,9 @@ pub mod tool_access;
 pub(crate) use audit::begin_owner_write;
 pub(crate) use audit::begin_owner_write_immediate;
 pub(crate) use audit::commit_owner_write;
+pub(crate) use audit::commit_owner_write_checked;
 pub(crate) use audit::record_denied_owner_audit_write;
+pub use audit::SessionGuard;
 
 pub use agent_model_profile::*;
 pub use assignment::*;

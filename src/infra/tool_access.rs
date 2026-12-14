@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
-use super::audit::{begin_owner_write, commit_owner_write};
+use super::audit::{begin_owner_write, commit_owner_write_checked, SessionGuard};
 use super::chat::ChatMessage;
 use super::chat_tools::assistant;
 use crate::core::authorization::{Actor, ActorContext};
@@ -207,12 +207,13 @@ pub(crate) async fn change(
     employee: &str,
     action: &str,
     key: &str,
+    session_guard: SessionGuard<'_>,
 ) -> Result<()> {
     let keys = expand(action, key)?;
     let mut tx = begin_owner_write(pool, installation, owner).await?;
     let t = target(&mut tx, installation, employee).await?;
     apply(&mut tx, installation, owner, &t, action, &keys, true).await?;
-    commit_owner_write(tx, installation).await
+    commit_owner_write_checked(tx, installation, session_guard).await
 }
 
 /// Verificador de concessão para o futuro dispatcher de funcionários.
@@ -346,6 +347,7 @@ pub(super) async fn decide(
     session: &str,
     proposal: &str,
     approved: bool,
+    session_guard: SessionGuard<'_>,
 ) -> Result<ChatMessage> {
     let p: Proposal = sqlx::query_as("SELECT employee_id,employee_name,company_id,company_name,department_id,department_name,action,tool_keys FROM chat_tool_access_proposals WHERE id=? AND installation_id=? AND session_id=? AND lifecycle_status='pending'")
         .bind(proposal).bind(installation).bind(session).fetch_one(&mut *tx).await?;
@@ -377,7 +379,7 @@ pub(super) async fn decide(
             "proposta não está mais pendente; nenhuma alteração foi gravada".into(),
         ));
     }
-    commit_owner_write(tx, installation).await?;
+    commit_owner_write_checked(tx, installation, session_guard).await?;
     Ok(response)
 }
 

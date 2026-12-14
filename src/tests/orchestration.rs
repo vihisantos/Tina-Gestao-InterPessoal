@@ -108,6 +108,7 @@ async fn create_authorized(
         &created.id,
         &prepared.fingerprint,
         true,
+        &|| Ok(()),
     )
     .await
     .unwrap();
@@ -158,6 +159,7 @@ async fn plan_is_immutable_and_only_one_stays_active_per_session() {
         &created.id,
         "fingerprint-forjado",
         true,
+        &|| Ok(()),
     )
     .await
     .is_err());
@@ -170,6 +172,7 @@ async fn plan_is_immutable_and_only_one_stays_active_per_session() {
         &created.id,
         &prepared.fingerprint,
         true,
+        &|| Ok(()),
     )
     .await
     .unwrap();
@@ -411,6 +414,7 @@ async fn explicit_cancellation_preserves_completed_steps_and_permits_new_plan() 
         &created.id,
         &prepared.fingerprint,
         true,
+        &|| Ok(()),
     )
     .await
     .unwrap();

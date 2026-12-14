@@ -16,9 +16,9 @@ com `CRLF` e com `LF` produz hashes diferentes.
 O banco ativo da instalação atual (`%APPDATA%\tina\tina.db`) foi reparado
 anteriormente, com autorização explícita, para as versões `[1, 7, 8, 9, 10, 11]`.
 Ele **não precisa de novo reparo de checksum nesta etapa** e não foi alterado.
-Ao distribuir esta branch, ele precisará receber as migrations 12 e 23 a 31
-pela inicialização normal; faça backup antes. Não execute a ferramenta “por
-precaução”.
+Ao distribuir esta branch, ele precisará receber as migrations pendentes até
+o journal final 1..=32 + 34 + 35 pela inicialização normal; faça backup
+antes. Não execute a ferramenta “por precaução”.
 
 ## O que a inicialização faz
 

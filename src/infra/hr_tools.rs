@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
-use super::audit::commit_owner_write;
+use super::audit::{commit_owner_write_checked, SessionGuard};
 use super::chat::ChatMessage;
 use super::chat_tools::assistant;
 use crate::error::{Result, TinaError};
@@ -150,6 +150,7 @@ pub(super) async fn decide_position(
     session: &str,
     proposal: &str,
     approved: bool,
+    session_guard: SessionGuard<'_>,
 ) -> Result<ChatMessage> {
     let p: StoredPosition = sqlx::query_as("SELECT company_id,company_name,organization_kind,department_id,department_name,name,level,description FROM chat_position_proposals WHERE id=? AND installation_id=? AND session_id=? AND lifecycle_status='pending'")
         .bind(proposal).bind(installation).bind(session).fetch_one(&mut *tx).await?;
@@ -200,7 +201,7 @@ pub(super) async fn decide_position(
             "proposta não está mais pendente; nenhuma alteração foi gravada".into(),
         ));
     }
-    commit_owner_write(tx, installation).await?;
+    commit_owner_write_checked(tx, installation, session_guard).await?;
     Ok(response)
 }
 

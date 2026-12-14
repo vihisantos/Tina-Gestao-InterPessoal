@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
-use super::audit::{begin_owner_write, commit_owner_write};
+use super::audit::{begin_owner_write, commit_owner_write_checked, SessionGuard};
 use super::chat::ChatMessage;
 use crate::error::{Result, TinaError};
 
@@ -690,6 +690,7 @@ pub(crate) async fn decide(
     session: &str,
     proposal: &str,
     approved: bool,
+    session_guard: SessionGuard<'_>,
 ) -> Result<ChatMessage> {
     let mut tx = begin_owner_write(pool, installation, owner).await?;
     if ensure_decidable(&mut tx, installation, session, proposal, approved).await? {
@@ -703,19 +704,35 @@ pub(crate) async fn decide(
             &message_id.ok_or_else(|| TinaError::Validation("resultado ausente".into()))?,
         )
         .await?;
-        commit_owner_write(tx, installation).await?;
+        commit_owner_write_checked(tx, installation, session_guard).await?;
         return Ok(message);
     }
     let p: DepartmentProposal = pending_by_id(&mut tx, installation, session, proposal)
         .await?
         .ok_or_else(|| TinaError::Unauthorized("proposta inexistente ou substituída".into()))?;
     if super::tool_access::is_management(&p.tool_name) {
-        return super::tool_access::decide(tx, installation, owner, session, proposal, approved)
-            .await;
+        return super::tool_access::decide(
+            tx,
+            installation,
+            owner,
+            session,
+            proposal,
+            approved,
+            session_guard,
+        )
+        .await;
     }
     if p.tool_name == "generate_contract" {
-        return super::hr_contracts::decide(tx, installation, owner, session, proposal, approved)
-            .await;
+        return super::hr_contracts::decide(
+            tx,
+            installation,
+            owner,
+            session,
+            proposal,
+            approved,
+            session_guard,
+        )
+        .await;
     }
     if p.tool_name == "create_position" {
         return super::hr_tools::decide_position(
@@ -725,11 +742,21 @@ pub(crate) async fn decide(
             session,
             proposal,
             approved,
+            session_guard,
         )
         .await;
     }
     if p.tool_name == "create_organization" {
-        return decide_organization(tx, installation, owner, session, &p, approved).await;
+        return decide_organization(
+            tx,
+            installation,
+            owner,
+            session,
+            &p,
+            approved,
+            session_guard,
+        )
+        .await;
     }
     let status;
     let content;
@@ -778,7 +805,7 @@ pub(crate) async fn decide(
             "proposta não está mais pendente; nenhuma alteração foi gravada".into(),
         ));
     }
-    commit_owner_write(tx, installation).await?;
+    commit_owner_write_checked(tx, installation, session_guard).await?;
     Ok(response)
 }
 
@@ -789,6 +816,7 @@ async fn decide_organization(
     session: &str,
     p: &DepartmentProposal,
     approved: bool,
+    session_guard: SessionGuard<'_>,
 ) -> Result<ChatMessage> {
     let (status, entity, company, content) = if approved {
         let existing: Vec<(String, String)> =
@@ -836,7 +864,7 @@ async fn decide_organization(
             "proposta não está mais pendente; nenhuma alteração foi gravada".into(),
         ));
     }
-    commit_owner_write(tx, installation).await?;
+    commit_owner_write_checked(tx, installation, session_guard).await?;
     Ok(response)
 }
 
@@ -848,6 +876,7 @@ pub(crate) async fn cancel(
     owner: &str,
     session: &str,
     proposal: &str,
+    session_guard: SessionGuard<'_>,
 ) -> Result<ChatMessage> {
     let mut tx = begin_owner_write(pool, installation, owner).await?;
     let state = proposal_state(&mut tx, installation, session, proposal).await?;
@@ -858,7 +887,7 @@ pub(crate) async fn cancel(
                     TinaError::Validation("cancelamento sem mensagem registrada".into())
                 })?;
                 let response = result_message(&mut tx, installation, session, &message).await?;
-                commit_owner_write(tx, installation).await?;
+                commit_owner_write_checked(tx, installation, session_guard).await?;
                 return Ok(response);
             }
             "superseded" => {
@@ -923,7 +952,7 @@ pub(crate) async fn cancel(
             "proposta não está mais pendente; nenhuma alteração foi gravada".into(),
         ));
     }
-    commit_owner_write(tx, installation).await?;
+    commit_owner_write_checked(tx, installation, session_guard).await?;
     Ok(response)
 }
 

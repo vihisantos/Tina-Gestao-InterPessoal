@@ -397,6 +397,10 @@ impl TinaApp {
         key: &str,
     ) -> Result<()> {
         self.require_owner(Operation::ManagePermissions)?;
+        let marker = self
+            .owner_access
+            .session_marker()?
+            .ok_or_else(|| TinaError::Unauthorized("sessão bloqueada".into()))?;
         infra::tool_access::change(
             self.database.pool(),
             &self.config.installation_id,
@@ -404,6 +408,7 @@ impl TinaApp {
             employee_id,
             action,
             key,
+            &|| self.assert_plan_session(marker),
         )
         .await
     }
@@ -792,12 +797,14 @@ impl TinaApp {
         session_id: &str,
     ) -> Result<Option<infra::chat_tools::DepartmentProposal>> {
         self.require_owner(Operation::Read)?;
-        infra::chat_tools::pending(
+        let proposal = infra::chat_tools::pending(
             self.database.pool(),
             &self.config.installation_id,
             session_id,
         )
-        .await
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(proposal)
     }
 
     /// Aprova ou recusa uma proposta persistida, com a identidade autenticada do proprietário.
@@ -813,6 +820,10 @@ impl TinaApp {
             .try_lock()
             .map_err(|_| TinaError::Other("há uma geração ativa".into()))?;
         self.require_owner(Operation::Write)?;
+        let marker = self
+            .owner_access
+            .session_marker()?
+            .ok_or_else(|| TinaError::Unauthorized("sessão bloqueada".into()))?;
         infra::chat_tools::decide(
             self.database.pool(),
             &self.config.installation_id,
@@ -820,6 +831,7 @@ impl TinaApp {
             session_id,
             proposal_id,
             approved,
+            &|| self.assert_plan_session(marker),
         )
         .await
     }
@@ -836,12 +848,17 @@ impl TinaApp {
             .try_lock()
             .map_err(|_| TinaError::Other("há uma geração ativa".into()))?;
         self.require_owner(Operation::Write)?;
+        let marker = self
+            .owner_access
+            .session_marker()?
+            .ok_or_else(|| TinaError::Unauthorized("sessão bloqueada".into()))?;
         infra::chat_tools::cancel(
             self.database.pool(),
             &self.config.installation_id,
             &self.config.owner_uuid,
             session_id,
             proposal_id,
+            &|| self.assert_plan_session(marker),
         )
         .await
     }
@@ -849,12 +866,14 @@ impl TinaApp {
     /// Consulta o cartão do plano ativo da sessão, com ações e dependências.
     pub async fn owner_pending_plan(&self, session_id: &str) -> Result<Option<PlanCard>> {
         self.require_owner(Operation::Read)?;
-        orchestration::store::load_card(
+        let card = orchestration::store::load_card(
             self.database.pool(),
             &self.config.installation_id,
             session_id,
         )
-        .await
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(card)
     }
 
     /// Aprova ou recusa a versão imutável de um plano de ferramentas.
@@ -884,6 +903,7 @@ impl TinaApp {
             plan_id,
             fingerprint,
             approved,
+            &|| self.assert_plan_session(marker),
         )
         .await?;
         self.assert_plan_session(marker)?;

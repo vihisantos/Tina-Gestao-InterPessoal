@@ -9,7 +9,9 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::error::{Result, TinaError};
-use crate::infra::{begin_owner_write, commit_owner_write};
+use crate::infra::{
+    begin_owner_write, commit_owner_write, commit_owner_write_checked, SessionGuard,
+};
 
 use super::plan::{PlanCard, PlanLimits, PlanStep, PreparedPlan, PreparedStep, ToolPlan};
 
@@ -206,6 +208,7 @@ pub async fn authorize_plan(
     plan_id: &str,
     fingerprint: &str,
     approved: bool,
+    session_guard: SessionGuard<'_>,
 ) -> Result<ToolPlan> {
     let mut tx = begin_owner_write(pool, installation, owner_id).await?;
     let plan: ToolPlan = sqlx::query_as::<_, ToolPlan>(&format!(
@@ -274,7 +277,7 @@ pub async fn authorize_plan(
     .bind(json!({"fingerprint": fingerprint}).to_string())
     .execute(&mut *tx)
     .await?;
-    commit_owner_write(tx, installation).await?;
+    commit_owner_write_checked(tx, installation, session_guard).await?;
     load_plan(pool, installation, session, plan_id)
         .await?
         .ok_or_else(|| TinaError::Other("plano não encontrado após decisão".into()))
@@ -385,6 +388,9 @@ pub async fn claim_step(
 }
 
 /// Conclui uma etapa com resultado e mensagem `role: tool` persistida.
+///
+/// Retorna `false` sem gravar nada se a etapa não estiver mais executável (`authorized`/`running`)
+/// (ex.: cancelada pelo proprietário durante a execução — F11).
 pub async fn complete_step(
     pool: &SqlitePool,
     installation: &str,
@@ -392,11 +398,11 @@ pub async fn complete_step(
     step_id: &str,
     result: &Value,
     result_message_id: &str,
-) -> Result<()> {
-    sqlx::query(
+) -> Result<bool> {
+    let updated = sqlx::query(
         "UPDATE chat_tool_plan_steps SET state='executed', result_json=?, \
          result_message_id=?, finished_at=datetime('now'), error=NULL \
-         WHERE id=? AND plan_id=? AND installation_id=?",
+         WHERE id=? AND plan_id=? AND installation_id=? AND state IN ('authorized','running')",
     )
     .bind(result.to_string())
     .bind(result_message_id)
@@ -405,10 +411,13 @@ pub async fn complete_step(
     .bind(installation)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(updated.rows_affected() == 1)
 }
 
 /// Persiste uma proposta pendente sem consumar a etapa.
+///
+/// Retorna `false` sem gravar nada se a etapa não estiver mais executável (`authorized`/`running`)
+/// (cancelamento concorrente — F11).
 pub async fn pause_step_for_approval(
     pool: &SqlitePool,
     installation: &str,
@@ -416,9 +425,9 @@ pub async fn pause_step_for_approval(
     step_id: &str,
     result: &Value,
     result_message_id: &str,
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE chat_tool_plan_steps SET state='authorized', result_json=?,          result_message_id=?, finished_at=NULL, error=NULL          WHERE id=? AND plan_id=? AND installation_id=?",
+) -> Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE chat_tool_plan_steps SET state='authorized', result_json=?, result_message_id=?, finished_at=NULL, error=NULL WHERE id=? AND plan_id=? AND installation_id=? AND state IN ('authorized','running')",
     )
     .bind(result.to_string())
     .bind(result_message_id)
@@ -427,7 +436,7 @@ pub async fn pause_step_for_approval(
     .bind(installation)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(updated.rows_affected() == 1)
 }
 
 /// Devolve o plano ao estado autorizado enquanto aguarda decisão do proprietário.
@@ -448,40 +457,21 @@ pub async fn pause_plan_for_approval(
     Ok(())
 }
 
-/// Persista resultado e mensagem de uma etapa falha sem alterar seu estado.
-pub async fn record_failed_result(
-    pool: &SqlitePool,
-    installation: &str,
-    plan_id: &str,
-    step_id: &str,
-    result: &Value,
-    result_message_id: &str,
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE chat_tool_plan_steps SET result_json=?, result_message_id=?, \
-         finished_at=datetime('now') WHERE id=? AND plan_id=? AND installation_id=?",
-    )
-    .bind(result.to_string())
-    .bind(result_message_id)
-    .bind(step_id)
-    .bind(plan_id)
-    .bind(installation)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// Registra a mensagem de proposta criada para uma etapa, permitindo retomada.
+///
+/// Só grava enquanto a etapa está `running` e ainda sem proposta vinculada;
+/// retorna `false` se o cancelamento pousou durante a criação da proposta.
 pub async fn set_step_proposal_message(
     pool: &SqlitePool,
     installation: &str,
     plan_id: &str,
     step_id: &str,
     proposal_message_id: &str,
-) -> Result<()> {
-    sqlx::query(
+) -> Result<bool> {
+    let updated = sqlx::query(
         "UPDATE chat_tool_plan_steps SET proposal_message_id=? \
-         WHERE id=? AND plan_id=? AND installation_id=?",
+         WHERE id=? AND plan_id=? AND installation_id=? AND state IN ('authorized','running') \
+           AND proposal_message_id IS NULL",
     )
     .bind(proposal_message_id)
     .bind(step_id)
@@ -489,28 +479,35 @@ pub async fn set_step_proposal_message(
     .bind(installation)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(updated.rows_affected() == 1)
 }
 
-/// Registra falha de uma etapa sem desfazer efeitos já concluídos.
+/// Registra falha de uma etapa (estado, erro e resultado na mesma escrita)
+/// sem desfazer efeitos já concluídos. Retorna `false` sem gravar nada se a
+/// etapa não estiver mais `running` (cancelamento concorrente — F11).
 pub async fn fail_step(
     pool: &SqlitePool,
     installation: &str,
     plan_id: &str,
     step_id: &str,
     error: &str,
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE chat_tool_plan_steps SET state='failed', error=?, finished_at=datetime('now') \
-         WHERE id=? AND plan_id=? AND installation_id=?",
+    result: &Value,
+    result_message_id: &str,
+) -> Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE chat_tool_plan_steps SET state='failed', error=?, result_json=?, \
+         result_message_id=?, finished_at=datetime('now') \
+         WHERE id=? AND plan_id=? AND installation_id=? AND state IN ('authorized','running')",
     )
     .bind(error)
+    .bind(result.to_string())
+    .bind(result_message_id)
     .bind(step_id)
     .bind(plan_id)
     .bind(installation)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(updated.rows_affected() == 1)
 }
 
 /// Marca dependentes de uma etapa falha como `skipped`, sem repetir efeitos.
@@ -552,7 +549,7 @@ pub async fn skip_dependents(
         }
         sqlx::query(
             "UPDATE chat_tool_plan_steps SET state='skipped', error=?, finished_at=datetime('now') \
-             WHERE id=? AND plan_id=? AND installation_id=?",
+             WHERE id=? AND plan_id=? AND installation_id=? AND state IN ('planned','authorized','running')",
         )
         .bind(reason)
         .bind(&step.id)
@@ -638,7 +635,7 @@ pub async fn cancel_plan(
     .await?;
     sqlx::query(
         "UPDATE chat_tool_plan_steps SET state='cancelled', error=?, finished_at=datetime('now') \
-         WHERE plan_id=? AND installation_id=? AND state NOT IN ('executed','failed')",
+         WHERE plan_id=? AND installation_id=? AND state IN ('planned','authorized','running')",
     )
     .bind(reason)
     .bind(plan_id)
@@ -700,19 +697,21 @@ pub async fn supersede_plan(
     }
     sqlx::query(
         "UPDATE chat_tool_plans SET state='superseded', superseded_by=?, \
-         finished_at=datetime('now'), cancel_reason=?, updated_at=datetime('now') WHERE id=?",
+         finished_at=datetime('now'), cancel_reason=?, updated_at=datetime('now') WHERE id=? AND installation_id=?",
     )
     .bind(&replacement)
     .bind(reason)
     .bind(plan_id)
+    .bind(installation)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         "UPDATE chat_tool_plan_steps SET state='cancelled', error=?, finished_at=datetime('now') \
-         WHERE plan_id=? AND state NOT IN ('executed','failed')",
+         WHERE plan_id=? AND installation_id=? AND state IN ('planned','authorized','running')",
     )
     .bind(reason)
     .bind(plan_id)
+    .bind(installation)
     .execute(&mut *tx)
     .await?;
     record_event_in(

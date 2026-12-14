@@ -146,7 +146,19 @@ impl crate::TinaApp {
                     }));
                 }
             };
-            let model = profile.nvidia_model_id;
+            let model = profile.nvidia_model_id.clone();
+            // F12: o perfil é re-resolvido antes da ferramenta e antes da
+            // entrega; uma nova aprovação concorrente (revisão/modelo
+            // diferentes) aborta a execução em vez de concluir com o modelo
+            // antigo.
+            let ensure_profile = |current: Option<super::ApprovedAgentModelProfile>| {
+                if current.as_ref() != Some(&profile) {
+                    return Err(TinaError::Unauthorized(
+                        "perfil NVIDIA alterado durante a execução".into(),
+                    ));
+                }
+                Ok(())
+            };
             let can_read = match super::tool_access::check_employee_tool(
                 pool,
                 &actor,
@@ -184,6 +196,7 @@ impl crate::TinaApp {
                     "escopo do funcionário alterado".into(),
                 ));
             }
+            ensure_profile(self.approved_agent_model_for_employee(employee).await?)?;
             let mut used = None;
             if output
                 .pointer("/choices/0/finish_reason")
@@ -230,6 +243,7 @@ impl crate::TinaApp {
                 )
                 .await?;
                 check_session()?;
+                ensure_profile(self.approved_agent_model_for_employee(employee).await?)?;
                 let (final_output, elapsed) = super::nvidia_evaluation::complete(&client, &key,
                     json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false})).await?;
                 output = final_output;
@@ -242,6 +256,7 @@ impl crate::TinaApp {
                     "escopo do funcionário alterado".into(),
                 ));
             }
+            ensure_profile(self.approved_agent_model_for_employee(employee).await?)?;
             if used.is_some() {
                 super::tool_access::check_employee_tool(
                     pool,

@@ -918,17 +918,17 @@ async fn forward_fix_034_repairs_broken_superseded_by_from_020_backfill() {
 }
 
 /// Gap-fill a partir do journal da main (001-012 + 022-031): o migrator
-/// completo precisa aplicar 013-021, 032 e 034 abaixo do máximo já aplicado,
-/// preservando os dados. A versão 033 fica vaga de propósito (D3 reserva a
-/// 034 para o forward-fix); o journal final é 1..=32 + 34.
+/// completo precisa aplicar 013-021, 032, 034 e 035 abaixo do máximo já
+/// aplicado, preservando os dados. A versão 033 fica vaga de propósito (D3
+/// reserva a 034 para o forward-fix); o journal final é 1..=32 + 34 + 35.
 #[tokio::test]
 async fn gap_fill_from_main_journal_applies_pilha_b_and_034() {
     let dir = tmp("gap-fill-main-journal");
     let path = dir.join("tina.db");
     assert_eq!(
         expected_versions(),
-        (1..=32).chain([34]).collect::<Vec<_>>(),
-        "journal canônico final: 1..=32 + 34, com 033 vaga"
+        (1..=32).chain([34, 35]).collect::<Vec<_>>(),
+        "journal canônico final: 1..=32 + 34 + 35, com 033 vaga"
     );
     let seeded: Vec<i64> = (1..=12).chain(22..=31).collect();
     {
@@ -980,7 +980,7 @@ async fn gap_fill_from_main_journal_applies_pilha_b_and_034() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(validators, 10, "gatilhos de validação da 034");
+    assert_eq!(validators, 10, "gatilhos de validação estritos da 035");
     drop(db);
     integrity_ok(&path).await;
     let _ = std::fs::remove_dir_all(&dir);

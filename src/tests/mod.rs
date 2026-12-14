@@ -20,3 +20,4 @@ mod skill_library;
 
 mod migration_repair;
 mod orchestration;
+mod pilha_b_035;

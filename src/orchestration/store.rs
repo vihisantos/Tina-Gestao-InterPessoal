@@ -595,6 +595,97 @@ pub async fn finish_plan(
         .ok_or_else(|| TinaError::Other("plano não encontrado ao finalizar".into()))
 }
 
+/// Cancela as propostas pendentes vinculadas às etapas do plano (F11).
+///
+/// Um plano pausado aguardando decisão tem a etapa em `authorized` com uma
+/// proposta `pending` vinculada por `proposal_message_id`. Cancelar ou
+/// substituir o plano sem cancelar essa proposta deixaria a escrita
+/// decidível depois do cancelamento. Cada proposta cancelada ganha a
+/// mensagem de resultado e o evento de auditoria `cancel_proposal`, como
+/// no cancelamento direto pelo proprietário, na mesma transação.
+async fn cancel_plan_proposals(
+    tx: &mut Transaction<'_, Sqlite>,
+    installation: &str,
+    owner_id: &str,
+    session: &str,
+    plan_id: &str,
+    reason: &str,
+) -> Result<()> {
+    // (tabela, possui company_id) nas cinco famílias de propostas.
+    const TABLES: [(&str, bool); 5] = [
+        ("chat_department_proposals", true),
+        ("chat_organization_proposals", false),
+        ("chat_position_proposals", true),
+        ("chat_tool_access_proposals", true),
+        ("chat_contract_drafts", true),
+    ];
+    for (table, has_company) in TABLES {
+        let company_expr = if has_company { "company_id" } else { "NULL" };
+        let pending: Vec<(String, Option<String>)> = sqlx::query_as(&format!(
+            "SELECT id,{company_expr} FROM {table} \
+             WHERE installation_id=? AND session_id=? AND lifecycle_status='pending' \
+               AND proposal_message_id IN (\
+                 SELECT proposal_message_id FROM chat_tool_plan_steps \
+                 WHERE plan_id=? AND proposal_message_id IS NOT NULL)"
+        ))
+        .bind(installation)
+        .bind(session)
+        .bind(plan_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (proposal_id, company_id) in pending {
+            let message_id = Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO chat_messages(id,session_id,installation_id,role,content) \
+                 VALUES (?,?,?,'assistant',?)",
+            )
+            .bind(&message_id)
+            .bind(session)
+            .bind(installation)
+            .bind("Proposta cancelada com o plano. Nada foi criado a partir dela.")
+            .execute(&mut **tx)
+            .await?;
+            let updated = sqlx::query(&format!(
+                "UPDATE {table} SET status='rejected', lifecycle_status='cancelled', \
+                 result_message_id=?, decided_at=datetime('now'), \
+                 cancelled_at=datetime('now'), cancel_reason=?, updated_at=datetime('now') \
+                 WHERE id=? AND installation_id=? AND session_id=? AND lifecycle_status='pending'"
+            ))
+            .bind(&message_id)
+            .bind(reason)
+            .bind(&proposal_id)
+            .bind(installation)
+            .bind(session)
+            .execute(&mut **tx)
+            .await?;
+            if updated.rows_affected() == 1 {
+                sqlx::query(
+                    "INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) \
+                     VALUES (?,?,?,'tool',?,'cancel_proposal','success','owner',?,?)",
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(installation)
+                .bind(company_id)
+                .bind(&proposal_id)
+                .bind(owner_id)
+                .bind(
+                    json!({
+                        "proposal_id": proposal_id,
+                        "session_id": session,
+                        "decision": "cancelled",
+                        "plan_id": plan_id,
+                        "reason": reason
+                    })
+                    .to_string(),
+                )
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Cancela explicitamente um plano ativo, com motivo e auditoria.
 pub async fn cancel_plan(
     pool: &SqlitePool,
@@ -642,6 +733,7 @@ pub async fn cancel_plan(
     .bind(installation)
     .execute(&mut *tx)
     .await?;
+    cancel_plan_proposals(&mut tx, installation, owner_id, session, plan_id, reason).await?;
     record_event_in(
         &mut tx,
         plan_id,
@@ -714,6 +806,7 @@ pub async fn supersede_plan(
     .bind(installation)
     .execute(&mut *tx)
     .await?;
+    cancel_plan_proposals(&mut tx, installation, owner_id, session, plan_id, reason).await?;
     record_event_in(
         &mut tx,
         plan_id,

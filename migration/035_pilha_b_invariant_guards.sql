@@ -31,6 +31,26 @@
 --   F8: `superseded_by` só existe com `lifecycle_status = 'superseded'`
 --       e `status` legado fica sincronizado com o ciclo de vida.
 --
+-- Residuais da reauditoria da PR #140 (mesma migration, ainda não
+-- publicada na main; journal inalterado 1..=32 + 34 + 35):
+--   N1: etapa só pode ser inserida com o plano em estado
+--       pré-autorização ('draft','awaiting_authorization'); etapa
+--       inserida pós-autorização executaria fora do fingerprint
+--       autorizado pelo proprietário.
+--   N2: `superseded_by` de plano com alvo futuro é validado na
+--       entrada — criar o plano alvo em outra instalação/sessão
+--       aborta, preservando o placeholder do `supersede_plan`.
+--   N2b: INSERT de plano ativo com outro plano ativo na sessão
+--       aborta (fecha o REPLACE via índice parcial de plano ativo).
+--   F8 (residual): apagar o elo de uma proposta superseded
+--       (`superseded_by` -> NULL) aborta nas 5 famílias; o
+--       saneamento acima roda antes da criação destes gatilhos e
+--       continua reparando dano pré-035 em upgrade.
+--   Baixos: `result_message_id` só aceita mensagem da mesma
+--       instalação/sessão (propostas e etapas) e `decided_at` é
+--       imutável após a decisão (e não pode vir pré-preenchido em
+--       proposta pendente).
+--
 -- Saneamento: idempotente e sem apagar linhas. Elo inválido vira a
 -- sucessora imediata da mesma instalação/sessão/família (união na D2) ou
 -- NULL quando não há sucessora; pendentes duplicadas dept+org mantêm só
@@ -1220,3 +1240,414 @@ BEGIN
     SELECT RAISE(ABORT, 'chat_tool_plan_events is append-only');
 END;
 
+-- ---------------------------------------------------------------------------
+-- Residuais da reauditoria da PR #140: N1, N2, N2b, F8 e baixos
+-- (gatilhos criados depois do saneamento acima, que continua válido
+-- para upgrade com dano pré-035)
+-- ---------------------------------------------------------------------------
+
+-- ===== Família: chat_department_proposals (residuais) =====
+CREATE TRIGGER IF NOT EXISTS trg035_department_elo_no_erase
+BEFORE UPDATE ON chat_department_proposals
+WHEN OLD.lifecycle_status = 'superseded'
+ AND OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'superseded_by cannot be erased while a successor exists');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_department_result_message_valid_insert
+BEFORE INSERT ON chat_department_proposals
+WHEN NEW.result_message_id IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_department_result_message_valid_update
+BEFORE UPDATE ON chat_department_proposals
+WHEN NEW.result_message_id IS NOT NULL
+ AND NEW.result_message_id IS NOT OLD.result_message_id
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_department_decided_at_no_preset
+BEFORE INSERT ON chat_department_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_department_decided_at_immutable
+BEFORE UPDATE ON chat_department_proposals
+WHEN OLD.decided_at IS NOT NULL AND NEW.decided_at IS NOT OLD.decided_at
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at is immutable after decision');
+END;
+
+-- ===== Família: chat_organization_proposals (residuais) =====
+CREATE TRIGGER IF NOT EXISTS trg035_organization_elo_no_erase
+BEFORE UPDATE ON chat_organization_proposals
+WHEN OLD.lifecycle_status = 'superseded'
+ AND OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'superseded_by cannot be erased while a successor exists');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_organization_result_message_valid_insert
+BEFORE INSERT ON chat_organization_proposals
+WHEN NEW.result_message_id IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_organization_result_message_valid_update
+BEFORE UPDATE ON chat_organization_proposals
+WHEN NEW.result_message_id IS NOT NULL
+ AND NEW.result_message_id IS NOT OLD.result_message_id
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_organization_decided_at_no_preset
+BEFORE INSERT ON chat_organization_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_organization_decided_at_immutable
+BEFORE UPDATE ON chat_organization_proposals
+WHEN OLD.decided_at IS NOT NULL AND NEW.decided_at IS NOT OLD.decided_at
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at is immutable after decision');
+END;
+
+-- ===== Família: chat_position_proposals (residuais) =====
+CREATE TRIGGER IF NOT EXISTS trg035_position_elo_no_erase
+BEFORE UPDATE ON chat_position_proposals
+WHEN OLD.lifecycle_status = 'superseded'
+ AND OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'superseded_by cannot be erased while a successor exists');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_position_result_message_valid_insert
+BEFORE INSERT ON chat_position_proposals
+WHEN NEW.result_message_id IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_position_result_message_valid_update
+BEFORE UPDATE ON chat_position_proposals
+WHEN NEW.result_message_id IS NOT NULL
+ AND NEW.result_message_id IS NOT OLD.result_message_id
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_position_decided_at_no_preset
+BEFORE INSERT ON chat_position_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_position_decided_at_immutable
+BEFORE UPDATE ON chat_position_proposals
+WHEN OLD.decided_at IS NOT NULL AND NEW.decided_at IS NOT OLD.decided_at
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at is immutable after decision');
+END;
+
+-- ===== Família: chat_tool_access_proposals (residuais) =====
+CREATE TRIGGER IF NOT EXISTS trg035_tool_access_elo_no_erase
+BEFORE UPDATE ON chat_tool_access_proposals
+WHEN OLD.lifecycle_status = 'superseded'
+ AND OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'superseded_by cannot be erased while a successor exists');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_access_result_message_valid_insert
+BEFORE INSERT ON chat_tool_access_proposals
+WHEN NEW.result_message_id IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_access_result_message_valid_update
+BEFORE UPDATE ON chat_tool_access_proposals
+WHEN NEW.result_message_id IS NOT NULL
+ AND NEW.result_message_id IS NOT OLD.result_message_id
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_access_decided_at_no_preset
+BEFORE INSERT ON chat_tool_access_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_access_decided_at_immutable
+BEFORE UPDATE ON chat_tool_access_proposals
+WHEN OLD.decided_at IS NOT NULL AND NEW.decided_at IS NOT OLD.decided_at
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at is immutable after decision');
+END;
+
+-- ===== Família: chat_contract_drafts (residuais) =====
+CREATE TRIGGER IF NOT EXISTS trg035_contract_elo_no_erase
+BEFORE UPDATE ON chat_contract_drafts
+WHEN OLD.lifecycle_status = 'superseded'
+ AND OLD.superseded_by IS NOT NULL AND NEW.superseded_by IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'superseded_by cannot be erased while a successor exists');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_contract_result_message_valid_insert
+BEFORE INSERT ON chat_contract_drafts
+WHEN NEW.result_message_id IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_contract_result_message_valid_update
+BEFORE UPDATE ON chat_contract_drafts
+WHEN NEW.result_message_id IS NOT NULL
+ AND NEW.result_message_id IS NOT OLD.result_message_id
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_contract_decided_at_no_preset
+BEFORE INSERT ON chat_contract_drafts
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_contract_decided_at_immutable
+BEFORE UPDATE ON chat_contract_drafts
+WHEN OLD.decided_at IS NOT NULL AND NEW.decided_at IS NOT OLD.decided_at
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at is immutable after decision');
+END;
+
+-- ===== Planos e etapas (N1, N2, N2b e baixos) =====
+CREATE TRIGGER IF NOT EXISTS trg035_tool_plan_single_active
+BEFORE INSERT ON chat_tool_plans
+WHEN NEW.state IN ('draft','awaiting_authorization','authorized','running')
+ AND EXISTS (
+    SELECT 1 FROM chat_tool_plans p
+    WHERE p.installation_id = NEW.installation_id
+      AND p.session_id = NEW.session_id
+      AND p.state IN ('draft','awaiting_authorization','authorized','running')
+      AND p.id <> NEW.id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'an active tool plan already exists in this session');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_plan_incoming_elo_valid
+AFTER INSERT ON chat_tool_plans
+BEGIN
+    SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM chat_tool_plans i
+        WHERE i.superseded_by = NEW.id
+          AND (i.installation_id <> NEW.installation_id OR i.session_id <> NEW.session_id)
+    ) THEN RAISE(ABORT, 'plan superseded_by fora da mesma instalação e sessão') END;
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_plan_decided_at_immutable
+BEFORE UPDATE ON chat_tool_plans
+WHEN OLD.decided_at IS NOT NULL AND NEW.decided_at IS NOT OLD.decided_at
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at is immutable after decision');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_plan_step_plan_state
+BEFORE INSERT ON chat_tool_plan_steps
+WHEN NOT EXISTS (
+    SELECT 1 FROM chat_tool_plans p
+    WHERE p.id = NEW.plan_id
+      AND p.state IN ('draft','awaiting_authorization')
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'tool plan steps can only be inserted before authorization');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_plan_step_result_message_valid_insert
+BEFORE INSERT ON chat_tool_plan_steps
+WHEN NEW.result_message_id IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_plan_step_result_message_valid_update
+BEFORE UPDATE ON chat_tool_plan_steps
+WHEN NEW.result_message_id IS NOT NULL
+ AND NEW.result_message_id IS NOT OLD.result_message_id
+ AND NOT EXISTS (
+    SELECT 1 FROM chat_messages m
+    WHERE m.id = NEW.result_message_id
+      AND m.session_id = NEW.session_id
+      AND m.installation_id = NEW.installation_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id fora da mesma instalação e sessão');
+END;
+
+-- Campos de decisão não podem ser pré-preenchidos em proposta pendente
+-- (a decisão grava lifecycle + decided_at + result_message_id juntos).
+
+CREATE TRIGGER IF NOT EXISTS trg035_department_decided_at_no_preset_update
+BEFORE UPDATE ON chat_department_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_department_result_message_no_preset_insert
+BEFORE INSERT ON chat_department_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_department_result_message_no_preset_update
+BEFORE UPDATE ON chat_department_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg035_organization_decided_at_no_preset_update
+BEFORE UPDATE ON chat_organization_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_organization_result_message_no_preset_insert
+BEFORE INSERT ON chat_organization_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_organization_result_message_no_preset_update
+BEFORE UPDATE ON chat_organization_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg035_position_decided_at_no_preset_update
+BEFORE UPDATE ON chat_position_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_position_result_message_no_preset_insert
+BEFORE INSERT ON chat_position_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_position_result_message_no_preset_update
+BEFORE UPDATE ON chat_position_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg035_tool_access_decided_at_no_preset_update
+BEFORE UPDATE ON chat_tool_access_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_access_result_message_no_preset_insert
+BEFORE INSERT ON chat_tool_access_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_access_result_message_no_preset_update
+BEFORE UPDATE ON chat_tool_access_proposals
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg035_contract_decided_at_no_preset_update
+BEFORE UPDATE ON chat_contract_drafts
+WHEN NEW.lifecycle_status = 'pending' AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_contract_result_message_no_preset_insert
+BEFORE INSERT ON chat_contract_drafts
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_contract_result_message_no_preset_update
+BEFORE UPDATE ON chat_contract_drafts
+WHEN NEW.lifecycle_status = 'pending' AND NEW.result_message_id IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'result_message_id requires a decided proposal');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg035_tool_plan_decided_at_no_preset_insert
+BEFORE INSERT ON chat_tool_plans
+WHEN NEW.state IN ('draft','awaiting_authorization') AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided plan');
+END;
+CREATE TRIGGER IF NOT EXISTS trg035_tool_plan_decided_at_no_preset_update
+BEFORE UPDATE ON chat_tool_plans
+WHEN NEW.state IN ('draft','awaiting_authorization') AND NEW.decided_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'decided_at requires a decided plan');
+END;

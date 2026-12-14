@@ -14,6 +14,7 @@
 //! Executar com: cargo test employee_memory
 
 use crate::core::memory::{MemoryCategory, MemorySourceKind, MemoryStatus, NewMemoryCandidate};
+use crate::error::TinaError;
 use crate::infra::{
     CompanyRepository, DepartmentRepository, EmployeeMemoryRepository, EmployeeRepository,
     InstallationRepository, PositionRepository,
@@ -112,6 +113,17 @@ fn candidate<'a>(content: &'a str) -> NewMemoryCandidate<'a> {
         content,
         MemorySourceKind::Chat,
         "chat-session-test-1",
+    )
+}
+
+/// Candidata do caminho do proprietário: o registro manual só pode
+/// declarar a origem do proprietário (F1 da auditoria da PR #141).
+fn owner_candidate<'a>(content: &'a str) -> NewMemoryCandidate<'a> {
+    NewMemoryCandidate::new(
+        MemoryCategory::Procedure,
+        content,
+        MemorySourceKind::Owner,
+        "observacao:teste-proprietario",
     )
 }
 
@@ -888,7 +900,7 @@ async fn test_memoria_auditoria_organizacional() {
             ACTOR,
             &company_id,
             &employee_id,
-            candidate(secret_content),
+            owner_candidate(secret_content),
         )
         .await
         .expect("Failed to propose as owner");
@@ -957,7 +969,7 @@ async fn test_memoria_fluxo_proprietario_tina_app() {
 
     // Sessao bloqueada: escrita negada e registrada na auditoria.
     let locked = app
-        .owner_propose_employee_memory("funcionario-inexistente", candidate("x"))
+        .owner_propose_employee_memory("funcionario-inexistente", owner_candidate("x"))
         .await;
     assert!(locked.is_err());
 
@@ -983,7 +995,7 @@ async fn test_memoria_fluxo_proprietario_tina_app() {
     let memory_id = app
         .owner_propose_employee_memory(
             &employee.id,
-            candidate("Aprendizado via fluxo do proprietario"),
+            owner_candidate("Aprendizado via fluxo do proprietario"),
         )
         .await
         .expect("propose memory");
@@ -1036,6 +1048,194 @@ async fn test_memoria_fluxo_proprietario_tina_app() {
     .await
     .expect("count denied events");
     assert_eq!(denied, 1);
+
+    drop(app);
+    cleanup_test_db(&path_str);
+}
+
+/// Fluxo de uso completo no nível `TinaApp` (o mesmo caminho dos
+/// commands IPC da tela de memória): propor → pendente (não vigente)
+/// → aprovar → vigente → propor correção → aprovar → versão antiga
+/// substituída → revogar com motivo → sai das vigentes e permanece
+/// no histórico; e o caminho da rejeição.
+#[tokio::test]
+async fn test_memoria_fluxo_de_uso_completo_tina_app() {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-memoria-uso-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let app = crate::TinaApp::initialize_at(&path, "memoria-uso-install", ACTOR)
+        .await
+        .expect("Failed to initialize app");
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    let company = app
+        .owner_create_company("Empresa Uso Memoria")
+        .await
+        .expect("create company");
+    let department = app
+        .owner_create_department(&company.id, "DEPT-USO", "Departamento Uso", None)
+        .await
+        .expect("create department");
+    let position = app
+        .owner_create_position(&department.id, "Cargo Uso", 2, 500, None)
+        .await
+        .expect("create position");
+    let employee = app
+        .owner_create_employee(&position.id, "Funcionaria Uso", None, None)
+        .await
+        .expect("create employee");
+
+    // Propor: nasce candidata, aguardando revisão, fora das vigentes.
+    let v1 = app
+        .owner_propose_employee_memory(
+            &employee.id,
+            NewMemoryCandidate::new(
+                MemoryCategory::Procedure,
+                "Prazo de entrega: 5 dias",
+                MemorySourceKind::Owner,
+                "observacao:reuniao",
+            ),
+        )
+        .await
+        .expect("propose v1");
+    assert!(app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current")
+        .is_empty());
+    let pending = app
+        .owner_list_pending_employee_memories(&employee.id)
+        .await
+        .expect("list pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, v1);
+    assert_eq!(pending[0].status, MemoryStatus::Candidate);
+
+    // Aprovar: vira memória vigente e sai da fila de revisão.
+    app.owner_approve_employee_memory(&employee.id, &v1, Some("confirmado"))
+        .await
+        .expect("approve v1");
+    let current = app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, v1);
+    assert!(app
+        .owner_list_pending_employee_memories(&employee.id)
+        .await
+        .expect("list pending")
+        .is_empty());
+
+    // Correção: nasce candidata; a v1 continua vigente até a aprovação.
+    let v2 = app
+        .owner_propose_employee_memory(
+            &employee.id,
+            NewMemoryCandidate::new(
+                MemoryCategory::Procedure,
+                "Prazo de entrega: 3 dias",
+                MemorySourceKind::Owner,
+                "observacao:novo-acordo",
+            )
+            .superseding(&v1),
+        )
+        .await
+        .expect("propose v2");
+    let current = app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(
+        current[0].id, v1,
+        "v1 segue vigente até a correção ser aprovada"
+    );
+
+    // Aprovar a correção: v2 vigente, v1 substituída no histórico.
+    app.owner_approve_employee_memory(&employee.id, &v2, None)
+        .await
+        .expect("approve v2");
+    let current = app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, v2);
+    assert_eq!(current[0].version, 2);
+    let history = app
+        .owner_employee_memory_history(&employee.id)
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 2);
+    let old = history
+        .iter()
+        .find(|entry| entry.id == v1)
+        .expect("v1 in history");
+    assert_eq!(old.status, MemoryStatus::Superseded);
+    assert_eq!(old.superseded_by.as_deref(), Some(v2.as_str()));
+
+    // Rejeição: candidata rejeitada nunca vira vigente e fica no histórico.
+    let rejected = app
+        .owner_propose_employee_memory(
+            &employee.id,
+            NewMemoryCandidate::new(
+                MemoryCategory::Context,
+                "Aprendizado sem confirmação",
+                MemorySourceKind::Owner,
+                "observacao:duvida",
+            ),
+        )
+        .await
+        .expect("propose rejected candidate");
+    app.owner_reject_employee_memory(&employee.id, &rejected, Some("sem evidência"))
+        .await
+        .expect("reject candidate");
+    let current = app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, v2, "rejeitada não entra nas vigentes");
+
+    // Revogar sem motivo é rejeitado; com motivo, sai das vigentes
+    // e permanece no histórico com o motivo registrado.
+    assert!(app
+        .owner_revoke_employee_memory(&employee.id, &v2, "   ")
+        .await
+        .is_err());
+    app.owner_revoke_employee_memory(&employee.id, &v2, "prazo mudou de novo")
+        .await
+        .expect("revoke v2");
+    assert!(app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current after revoke")
+        .is_empty());
+
+    let history = app
+        .owner_employee_memory_history(&employee.id)
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 3);
+    let revoked = history
+        .iter()
+        .find(|entry| entry.id == v2)
+        .expect("v2 in history");
+    assert_eq!(revoked.status, MemoryStatus::Revoked);
+    assert_eq!(
+        revoked.revocation_reason.as_deref(),
+        Some("prazo mudou de novo")
+    );
+    let rejected_entry = history
+        .iter()
+        .find(|entry| entry.id == rejected)
+        .expect("rejected in history");
+    assert_eq!(rejected_entry.status, MemoryStatus::Rejected);
+    assert_eq!(rejected_entry.review_note.as_deref(), Some("sem evidência"));
 
     drop(app);
     cleanup_test_db(&path_str);
@@ -1805,13 +2005,13 @@ async fn test_memoria_sessao_bloqueada_nega_todas_as_escritas() {
         .expect("create employee");
     let secret = "conteudo secreto da sonda p11";
     let memory_id = app
-        .owner_propose_employee_memory(&employee.id, candidate(secret))
+        .owner_propose_employee_memory(&employee.id, owner_candidate(secret))
         .await
         .expect("propose memory");
 
     app.lock_owner().expect("lock owner");
     assert!(app
-        .owner_propose_employee_memory(&employee.id, candidate("outra"))
+        .owner_propose_employee_memory(&employee.id, owner_candidate("outra"))
         .await
         .is_err());
     assert!(app
@@ -1869,9 +2069,372 @@ async fn test_memoria_sessao_bloqueada_nega_todas_as_escritas() {
     for (_, actor_id, metadata) in &events {
         assert_eq!(actor_id.as_deref(), Some(ACTOR));
         assert!(!metadata.contains(secret));
-        assert!(!metadata.contains("chat-session-test-1"));
+        assert!(!metadata.contains("observacao:teste-proprietario"));
     }
 
     drop(app);
     cleanup_test_db(&path_str);
+}
+
+#[tokio::test]
+async fn test_memoria_proprietario_nao_cunha_proveniencia() {
+    // F1 (auditoria da PR #141): o caminho do proprietário não pode
+    // declarar origem de conversa, tarefa, sistema, importação ou do
+    // funcionário — a proveniência só é declarada por quem a produziu.
+    let (db, path) = setup_test_db("proveniencia-proprietario").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+
+    for forged in [
+        MemorySourceKind::Employee,
+        MemorySourceKind::Chat,
+        MemorySourceKind::Task,
+        MemorySourceKind::System,
+        MemorySourceKind::Import,
+    ] {
+        let error = repo
+            .propose_candidate_as_owner(
+                &installation_id,
+                ACTOR,
+                &company_id,
+                &employee_id,
+                NewMemoryCandidate::new(
+                    MemoryCategory::Procedure,
+                    "aprendizado com origem cunhada",
+                    forged,
+                    "referencia-que-nao-existe",
+                ),
+            )
+            .await
+            .expect_err("proprietário não pode cunhar outra origem");
+        assert!(
+            matches!(&error, TinaError::Validation(message)
+                if message.contains("só pode declarar a origem do proprietário")),
+            "erro deve ser validação clara em pt-BR: {error:?}"
+        );
+    }
+
+    // A origem do proprietário passa, e o caminho genérico continua
+    // aceitando as demais origens para a extração futura.
+    repo.propose_candidate_as_owner(
+        &installation_id,
+        ACTOR,
+        &company_id,
+        &employee_id,
+        owner_candidate("registro manual legítimo"),
+    )
+    .await
+    .expect("origem do proprietário deve ser aceita");
+    repo.propose_candidate(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        ACTOR,
+        candidate("aprendizado extraído de conversa"),
+    )
+    .await
+    .expect("caminho genérico continua aceitando origem de conversa");
+
+    let pending = repo
+        .list_pending_review(&installation_id, &company_id, &employee_id)
+        .await
+        .expect("list pending");
+    assert_eq!(pending.len(), 2, "nenhuma origem cunhada foi gravada");
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_texto_invisivel_rejeitado() {
+    // F2 (auditoria da PR #141): conteúdo, referência e motivo só com
+    // caracteres invisíveis (ZWSP, BOM, word-joiner) não são texto
+    // válido; invisíveis no meio de texto visível continuam aceitos.
+    let (db, path) = setup_test_db("texto-invisivel").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+
+    for invisible in ["\u{200B}\u{200B}", "\u{FEFF}", "\u{200D}\u{2060}"] {
+        let error = repo
+            .propose_candidate(
+                &installation_id,
+                &company_id,
+                &employee_id,
+                ACTOR,
+                candidate(invisible),
+            )
+            .await
+            .expect_err("conteúdo só invisível deve ser rejeitado");
+        assert!(
+            matches!(error, TinaError::Validation(_)),
+            "conteúdo invisível é erro de validação: {error:?}"
+        );
+        let error = repo
+            .propose_candidate(
+                &installation_id,
+                &company_id,
+                &employee_id,
+                ACTOR,
+                NewMemoryCandidate::new(
+                    MemoryCategory::Procedure,
+                    "conteúdo visível",
+                    MemorySourceKind::Chat,
+                    invisible,
+                ),
+            )
+            .await
+            .expect_err("referência só invisível deve ser rejeitada");
+        assert!(
+            matches!(error, TinaError::Validation(_)),
+            "referência invisível é erro de validação: {error:?}"
+        );
+    }
+
+    // F2b (reauditoria): invisíveis fora da antiga lista enumerada —
+    // outros Cf, variation selectors, tags, combinante sem base e
+    // "brancos" Lo/So — também são rejeitados pelo repositório.
+    for invisible in [
+        "\u{061C}",
+        "\u{180E}",
+        "\u{206A}",
+        "\u{E0020}",
+        "\u{FE0F}",
+        "\u{0301}",
+        "\u{2800}",
+        "\u{3164}",
+        "\u{061C}\u{FE0F}\u{2800}\u{0301}",
+    ] {
+        let error = repo
+            .propose_candidate(
+                &installation_id,
+                &company_id,
+                &employee_id,
+                ACTOR,
+                candidate(invisible),
+            )
+            .await
+            .expect_err("conteúdo só invisível (F2b) deve ser rejeitado");
+        assert!(
+            matches!(error, TinaError::Validation(_)),
+            "conteúdo invisível (F2b) é erro de validação: {error:?}"
+        );
+        let error = repo
+            .propose_candidate(
+                &installation_id,
+                &company_id,
+                &employee_id,
+                ACTOR,
+                NewMemoryCandidate::new(
+                    MemoryCategory::Procedure,
+                    "conteúdo visível",
+                    MemorySourceKind::Chat,
+                    invisible,
+                ),
+            )
+            .await
+            .expect_err("referência só invisível (F2b) deve ser rejeitada");
+        assert!(
+            matches!(error, TinaError::Validation(_)),
+            "referência invisível (F2b) é erro de validação: {error:?}"
+        );
+    }
+
+    // ZWJ legítimo no meio de texto visível continua aceito, e
+    // contexto opcional só invisível é gravado como ausente.
+    let memory_id = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("A funcionária usa 👩\u{200D}💻 no suporte").with_source_context("\u{200B}"),
+        )
+        .await
+        .expect("texto visível com ZWJ deve ser aceito");
+    let stored = repo
+        .get(&installation_id, &company_id, &employee_id, &memory_id)
+        .await
+        .expect("get stored")
+        .expect("entry exists");
+    assert_eq!(stored.source_context, None);
+
+    // F2c (reauditoria): nota de revisão só invisível via chamada
+    // direta ao repositório é gravada como ausente, não como texto.
+    repo.approve(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &memory_id,
+        REVIEWER,
+        Some("\u{061C}\u{FE0F}"),
+    )
+    .await
+    .expect("approve");
+    let stored = repo
+        .get(&installation_id, &company_id, &employee_id, &memory_id)
+        .await
+        .expect("get stored")
+        .expect("entry exists");
+    assert_eq!(
+        stored.review_note, None,
+        "nota só invisível deve ser gravada como ausente"
+    );
+
+    // Revogação com motivo só invisível é rejeitada e a memória
+    // continua vigente; com motivo visível, revoga normalmente.
+    // Inclui o U+061C da reauditoria, que revogava com sucesso.
+    for invisible_reason in ["\u{200B}\u{200B}", "\u{061C}", "\u{2800}"] {
+        let error = repo
+            .revoke(
+                &installation_id,
+                &company_id,
+                &employee_id,
+                &memory_id,
+                ACTOR,
+                invisible_reason,
+            )
+            .await
+            .expect_err("motivo só invisível deve ser rejeitado");
+        assert!(
+            matches!(error, TinaError::Validation(_)),
+            "motivo invisível é erro de validação: {error:?}"
+        );
+    }
+    let error = repo
+        .revoke(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            &memory_id,
+            ACTOR,
+            "\u{200B}\u{200B}",
+        )
+        .await
+        .expect_err("motivo só invisível deve ser rejeitado");
+    assert!(
+        matches!(error, TinaError::Validation(_)),
+        "motivo invisível é erro de validação: {error:?}"
+    );
+    assert_eq!(
+        repo.list_current(&installation_id, &company_id, &employee_id)
+            .await
+            .expect("list current")
+            .len(),
+        1,
+        "revogação rejeitada não tira a memória das vigentes"
+    );
+    repo.revoke(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &memory_id,
+        ACTOR,
+        "procedimento substituído",
+    )
+    .await
+    .expect("revoke with visible reason");
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_memoria_segunda_correcao_erro_claro() {
+    // F3 (auditoria da PR #141): propor outra correção enquanto já
+    // existe sucessora aguardando revisão falha com validação clara
+    // em pt-BR, não com o erro genérico da trigger da migration 029.
+    let (db, path) = setup_test_db("segunda-correcao").await;
+    let (installation_id, company_id, _, _, employee_id) =
+        setup_employee(&db, "Empresa Memoria", "Funcionaria Um").await;
+
+    let repo = EmployeeMemoryRepository::new(db.pool());
+
+    let v1 = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Prazo de entrega: 5 dias"),
+        )
+        .await
+        .expect("propose v1");
+    repo.approve(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &v1,
+        REVIEWER,
+        None,
+    )
+    .await
+    .expect("approve v1");
+
+    let correction = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Prazo de entrega: 3 dias").superseding(&v1),
+        )
+        .await
+        .expect("propose first correction");
+
+    let error = repo
+        .propose_candidate(
+            &installation_id,
+            &company_id,
+            &employee_id,
+            ACTOR,
+            candidate("Prazo de entrega: 2 dias").superseding(&v1),
+        )
+        .await
+        .expect_err("segunda correção simultânea deve ser rejeitada");
+    assert!(
+        matches!(&error, TinaError::Validation(message)
+            if message.contains("já existe uma correção aguardando revisão")),
+        "erro deve ser validação clara, não erro de banco: {error:?}"
+    );
+
+    // Rejeitada a correção pendente, uma nova correção pode ser
+    // proposta; o caminho do proprietário recebe o mesmo diagnóstico.
+    repo.reject(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        &correction,
+        REVIEWER,
+        None,
+    )
+    .await
+    .expect("reject first correction");
+    repo.propose_candidate(
+        &installation_id,
+        &company_id,
+        &employee_id,
+        ACTOR,
+        candidate("Prazo de entrega: 2 dias").superseding(&v1),
+    )
+    .await
+    .expect("correction after rejection frees the slot");
+    let error = repo
+        .propose_candidate_as_owner(
+            &installation_id,
+            ACTOR,
+            &company_id,
+            &employee_id,
+            owner_candidate("Prazo de entrega: 1 dia").superseding(&v1),
+        )
+        .await
+        .expect_err("caminho do proprietário também pré-valida a sucessora viva");
+    assert!(
+        matches!(&error, TinaError::Validation(message)
+            if message.contains("já existe uma correção aguardando revisão")),
+        "erro deve ser validação clara, não erro de banco: {error:?}"
+    );
+
+    cleanup_test_db(&path);
 }

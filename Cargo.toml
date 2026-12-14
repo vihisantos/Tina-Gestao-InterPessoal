@@ -40,6 +40,10 @@ keyring = { version = "3.6.3", default-features = false, features = ["windows-na
 
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 serde_json = "1"
+# Categoria geral Unicode (General_Category) para a regra de texto
+# visível da memória profissional; já era dependência transitiva no
+# Cargo.lock, promovida a direta sem troca de versão.
+unicode-properties = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util", "net", "io-util"] }

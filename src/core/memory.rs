@@ -275,3 +275,446 @@ impl<'a> NewMemoryCandidate<'a> {
         self
     }
 }
+
+/// `true` se o caractere, sozinho, renderiza um glifo visível.
+///
+/// A regra é por categoria geral Unicode (`General_Category`), não
+/// por lista de caracteres proibidos: contam letras (L), números
+/// (N), pontuação (P) e símbolos (S). Todo o resto não conta como
+/// conteúdo por si só:
+///
+/// - separadores e whitespace (Z, incl. NBSP) e controles (Cc);
+/// - formatação invisível (Cf): ZWSP/ZWNJ/ZWJ, marcas direcionais
+///   (ex.: U+061C, U+200E), word-joiner e operadores invisíveis
+///   (U+2060–U+2064, U+2066–U+206F), BOM (U+FEFF), hífen suave
+///   (U+00AD), U+180E, interlinear annotation anchors
+///   (U+FFF9–U+FFFB) e tags (U+E0001, U+E0020–U+E007F);
+/// - marcas combinantes (M: Mn, Mc, Me), incluindo variation
+///   selectors (U+FE00–U+FE0F, U+E0100–U+E01EF), U+034F e
+///   U+17B4–U+17B5: marca sem base não tem glifo próprio — ela só
+///   aparece sobre um caractere-base, que é quem conta (ex.:
+///   "e" + U+0301 vale pelo "e"; U+0301 sozinho, não);
+/// - uso privado (Co), não atribuídos (Cn) e surrogates (Cs).
+///
+/// Exceções explícitas dentro de L/S: caracteres classificados
+/// como letra ou símbolo mas desenhados como branco — os hangul
+/// fillers (U+115F, U+1160, U+3164, U+FFA0) e o braille em branco
+/// (U+2800). Sem a exceção, um texto só com eles passaria como
+/// "visível" sem mostrar nada.
+fn is_visible_base_char(c: char) -> bool {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+    if matches!(
+        c,
+        '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+    ) {
+        return false;
+    }
+    matches!(
+        c.general_category_group(),
+        GeneralCategoryGroup::Letter
+            | GeneralCategoryGroup::Number
+            | GeneralCategoryGroup::Punctuation
+            | GeneralCategoryGroup::Symbol
+    )
+}
+
+/// `true` se o texto tem ao menos um caractere visível.
+///
+/// Texto vazio, só com whitespace, só com caracteres invisíveis ou
+/// só com marcas combinantes sem base não tem conteúdo visível e
+/// não pode valer como conteúdo, referência de origem ou motivo de
+/// revogação. Caracteres invisíveis no meio de texto visível
+/// continuam aceitos (ex.: o ZWJ de um emoji composto, marcas
+/// direcionais em texto árabe/hebraico): a regra é sobre texto sem
+/// nenhum caractere que renderize um glifo.
+pub fn has_visible_content(text: &str) -> bool {
+    text.chars().any(is_visible_base_char)
+}
+
+/// Converte os valores textuais recebidos da camada de uso (IPC/UI)
+/// em uma [`NewMemoryCandidate`] validada.
+///
+/// Função pura e testável sem Tauri: categoria e origem desconhecidas
+/// são rejeitadas com mensagem clara em pt-BR, conteúdo e referência
+/// de origem sem conteúdo visível (vazios, só com espaços ou só com
+/// caracteres invisíveis) são rejeitados, e campos opcionais sem
+/// conteúdo visível viram `None`. A validação de escopo, estado e
+/// proveniência continua no repositório.
+pub fn candidate_from_persisted<'a>(
+    category: &str,
+    content: &'a str,
+    source_kind: &str,
+    source_ref: &'a str,
+    source_context: Option<&'a str>,
+    supersedes_id: Option<&'a str>,
+) -> Result<NewMemoryCandidate<'a>, String> {
+    let category = MemoryCategory::from_persisted(category.trim()).ok_or_else(|| {
+        "Categoria de memória desconhecida. Use preferência, procedimento, projeto, cliente, habilidade ou contexto."
+            .to_string()
+    })?;
+    let source_kind = MemorySourceKind::from_persisted(source_kind.trim()).ok_or_else(|| {
+        "Origem do aprendizado desconhecida. Informe uma origem válida para registrar a proveniência."
+            .to_string()
+    })?;
+    if !has_visible_content(content) {
+        return Err(
+            "O conteúdo do aprendizado não pode ficar vazio nem conter apenas caracteres invisíveis."
+                .to_string(),
+        );
+    }
+    if !has_visible_content(source_ref) {
+        return Err(
+            "Informe a referência da origem do aprendizado (conversa, documento ou observação)."
+                .to_string(),
+        );
+    }
+    Ok(NewMemoryCandidate {
+        category,
+        content: content.trim(),
+        source_kind,
+        source_ref: source_ref.trim(),
+        source_context: normalize_optional(source_context),
+        supersedes_id: normalize_optional(supersedes_id),
+    })
+}
+
+/// Garante que um registro do caminho do proprietário declare apenas
+/// a origem do proprietário.
+///
+/// A proveniência só pode ser declarada por quem realmente a
+/// produziu: o registro manual do proprietário não pode cunhar
+/// origem de conversa, tarefa, sistema, importação ou do próprio
+/// funcionário com referência arbitrária. Esses aprendizados terão
+/// caminhos próprios de extração, com ator e referência reais. O
+/// repositório genérico continua aceitando todas as origens para
+/// esses caminhos futuros; a restrição é do caminho do proprietário.
+pub fn ensure_owner_source_kind(source_kind: MemorySourceKind) -> Result<(), String> {
+    if source_kind == MemorySourceKind::Owner {
+        return Ok(());
+    }
+    Err(
+        "O registro manual do proprietário só pode declarar a origem do proprietário. \
+         Aprendizados de conversa, tarefa, sistema, importação ou do próprio funcionário \
+         serão registrados pelos caminhos próprios de extração, com a referência real da origem."
+            .to_string(),
+    )
+}
+
+/// Variante de [`candidate_from_persisted`] para o caminho do
+/// proprietário (IPC de registro manual): além das validações
+/// genéricas, rejeita qualquer origem diferente da do proprietário
+/// (ver [`ensure_owner_source_kind`]).
+pub fn owner_candidate_from_persisted<'a>(
+    category: &str,
+    content: &'a str,
+    source_kind: &str,
+    source_ref: &'a str,
+    source_context: Option<&'a str>,
+    supersedes_id: Option<&'a str>,
+) -> Result<NewMemoryCandidate<'a>, String> {
+    let candidate = candidate_from_persisted(
+        category,
+        content,
+        source_kind,
+        source_ref,
+        source_context,
+        supersedes_id,
+    )?;
+    ensure_owner_source_kind(candidate.source_kind)?;
+    Ok(candidate)
+}
+
+/// Normaliza um texto opcional vindo da camada de uso: vazio, só com
+/// espaços ou só com caracteres invisíveis vira `None`; caso
+/// contrário, devolve o texto aparado.
+pub fn normalize_optional(value: Option<&str>) -> Option<&str> {
+    value
+        .map(str::trim)
+        .filter(|text| has_visible_content(text))
+}
+
+/// Valida o motivo obrigatório de uma revogação de memória.
+///
+/// Função pura e testável sem Tauri: motivo sem conteúdo visível
+/// (vazio, só com espaços ou só com caracteres invisíveis) é
+/// rejeitado; caso contrário, devolve o motivo aparado.
+pub fn validate_revocation_reason(reason: &str) -> Result<&str, String> {
+    let reason = reason.trim();
+    if !has_visible_content(reason) {
+        return Err("Informe o motivo da revogação.".to_string());
+    }
+    Ok(reason)
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_from_persisted_accepts_known_values() {
+        let candidate = candidate_from_persisted(
+            "procedure",
+            "  Enviar o relatório às segundas  ",
+            "owner",
+            " observacao:reuniao-semanal ",
+            Some(" combinado com o cliente "),
+            None,
+        )
+        .expect("valores conhecidos devem ser aceitos");
+        assert_eq!(candidate.category, MemoryCategory::Procedure);
+        assert_eq!(candidate.source_kind, MemorySourceKind::Owner);
+        assert_eq!(candidate.content, "Enviar o relatório às segundas");
+        assert_eq!(candidate.source_ref, "observacao:reuniao-semanal");
+        assert_eq!(candidate.source_context, Some("combinado com o cliente"));
+        assert_eq!(candidate.supersedes_id, None);
+    }
+
+    #[test]
+    fn candidate_from_persisted_rejects_unknown_category_and_source() {
+        let category_error =
+            candidate_from_persisted("segredo", "conteúdo", "owner", "referência", None, None)
+                .expect_err("categoria desconhecida deve ser rejeitada");
+        assert!(category_error.contains("Categoria de memória desconhecida"));
+
+        let source_error =
+            candidate_from_persisted("context", "conteúdo", "telepatia", "referência", None, None)
+                .expect_err("origem desconhecida deve ser rejeitada");
+        assert!(source_error.contains("Origem do aprendizado desconhecida"));
+    }
+
+    #[test]
+    fn candidate_from_persisted_rejects_empty_content_and_reference() {
+        assert!(
+            candidate_from_persisted("context", "   ", "owner", "referência", None, None).is_err()
+        );
+        assert!(
+            candidate_from_persisted("context", "conteúdo", "owner", "  ", None, None).is_err()
+        );
+    }
+
+    #[test]
+    fn candidate_from_persisted_normalizes_optional_fields() {
+        let candidate = candidate_from_persisted(
+            "skill",
+            "conteúdo",
+            "chat",
+            "chat-123",
+            Some("   "),
+            Some("  "),
+        )
+        .expect("opcionais vazios viram None");
+        assert_eq!(candidate.source_context, None);
+        assert_eq!(candidate.supersedes_id, None);
+
+        let correction = candidate_from_persisted(
+            "skill",
+            "conteúdo corrigido",
+            "owner",
+            "observacao:correcao",
+            None,
+            Some("memoria-v1"),
+        )
+        .expect("correção válida");
+        assert_eq!(correction.supersedes_id, Some("memoria-v1"));
+    }
+
+    #[test]
+    fn revocation_reason_must_not_be_empty() {
+        assert!(validate_revocation_reason("").is_err());
+        assert!(validate_revocation_reason("   ").is_err());
+        assert_eq!(
+            validate_revocation_reason("  procedimento mudou  ").expect("motivo válido"),
+            "procedimento mudou"
+        );
+    }
+
+    #[test]
+    fn invisible_only_text_is_rejected_everywhere() {
+        // ZWSP, ZWJ + word-joiner e BOM não são whitespace: sem a
+        // validação de conteúdo visível, passariam como texto válido.
+        for invisible in [
+            "\u{200B}\u{200B}",
+            "\u{200D}\u{2060}",
+            "\u{FEFF}",
+            "\u{00AD}",
+        ] {
+            assert!(
+                candidate_from_persisted("context", invisible, "owner", "referência", None, None)
+                    .is_err(),
+                "conteúdo só invisível deve ser rejeitado: {invisible:?}"
+            );
+            assert!(
+                candidate_from_persisted("context", "conteúdo", "owner", invisible, None, None)
+                    .is_err(),
+                "referência só invisível deve ser rejeitada: {invisible:?}"
+            );
+            assert!(
+                validate_revocation_reason(invisible).is_err(),
+                "motivo só invisível deve ser rejeitado: {invisible:?}"
+            );
+        }
+        // Opcionais só invisíveis viram None, como os vazios.
+        let candidate = candidate_from_persisted(
+            "skill",
+            "conteúdo",
+            "owner",
+            "referência",
+            Some("\u{200B}"),
+            Some("\u{FEFF}"),
+        )
+        .expect("opcionais só invisíveis viram None");
+        assert_eq!(candidate.source_context, None);
+        assert_eq!(candidate.supersedes_id, None);
+    }
+
+    #[test]
+    fn invisible_chars_inside_visible_text_are_accepted() {
+        // A regra é sobre texto sem nenhum caractere visível: ZWJ
+        // legítimo (emoji composto, palavra composta) continua aceito.
+        let candidate = candidate_from_persisted(
+            "context",
+            "A funcionária usa 👩\u{200D}💻 no suporte",
+            "owner",
+            "observacao:\u{200B}reuniao",
+            None,
+            None,
+        )
+        .expect("texto visível com ZWJ no meio deve ser aceito");
+        assert!(candidate.content.contains('\u{200D}'));
+        assert_eq!(
+            validate_revocation_reason("motivo\u{200D}registrado").expect("motivo visível"),
+            "motivo\u{200D}registrado"
+        );
+        assert!(has_visible_content(" \u{200B}texto\u{200B} "));
+        assert!(!has_visible_content(" \u{200B}\u{FEFF} "));
+    }
+
+    #[test]
+    fn invisible_beyond_format_list_is_rejected_everywhere() {
+        // F2b (reauditoria da PR #141): a regra é por categoria
+        // Unicode, não por lista de proibidos. Caracteres invisíveis
+        // fora da antiga enumeração — outros Cf, variation
+        // selectors, tags, marcas combinantes sem base e "brancos"
+        // classificados como letra/símbolo — não valem como texto.
+        for invisible in [
+            "\u{061C}",  // Cf: marca direcional árabe
+            "\u{180E}",  // Cf: separador vocálico mongol
+            "\u{206A}",  // Cf: operador invisível
+            "\u{206F}",  // Cf: forma nominal (deprecated)
+            "\u{FFF9}",  // Cf: âncora de anotação interlinear
+            "\u{E0001}", // Cf: tag de idioma
+            "\u{E0020}", // Cf: tag espaço
+            "\u{FE0F}",  // Mn: variation selector (emoji)
+            "\u{FE00}",  // Mn: variation selector
+            "\u{E0100}", // Mn: variation selector suplementar
+            "\u{0301}",  // Mn: acento combinante sem base
+            "\u{034F}",  // Mn: combining grapheme joiner
+            "\u{17B4}",  // Mn: vogal khmer inerente
+            "\u{093E}",  // Mc: sinal vocálico sem base
+            "\u{2800}",  // So: braille em branco
+            "\u{115F}",  // Lo: hangul filler inicial
+            "\u{1160}",  // Lo: hangul filler medial
+            "\u{3164}",  // Lo: hangul filler
+            "\u{FFA0}",  // Lo: hangul filler halfwidth
+            "\u{00A0}",  // Zs: NBSP
+            // Mistura só de invisíveis de classes diferentes.
+            "\u{061C}\u{FE0F}\u{2800}\u{0301}\u{200B}",
+        ] {
+            assert!(
+                !has_visible_content(invisible),
+                "texto só invisível não tem conteúdo visível: {invisible:?}"
+            );
+            assert!(
+                candidate_from_persisted("context", invisible, "owner", "referência", None, None)
+                    .is_err(),
+                "conteúdo só invisível deve ser rejeitado: {invisible:?}"
+            );
+            assert!(
+                candidate_from_persisted("context", "conteúdo", "owner", invisible, None, None)
+                    .is_err(),
+                "referência só invisível deve ser rejeitada: {invisible:?}"
+            );
+            assert!(
+                validate_revocation_reason(invisible).is_err(),
+                "motivo só invisível deve ser rejeitado: {invisible:?}"
+            );
+            assert_eq!(
+                normalize_optional(Some(invisible)),
+                None,
+                "opcional só invisível vira None: {invisible:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_text_with_marks_and_zwj_is_accepted() {
+        // A regra por categoria não pode rejeitar texto legítimo:
+        // emoji composto com ZWJ, combinante com base, pontuação
+        // sozinha, português acentuado, CJK e marcas direcionais no
+        // meio de texto visível continuam aceitos.
+        for visible in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", // família (ZWJ)
+            "e\u{0301}",                                   // combinante com base
+            "\u{0915}\u{093E}",                            // Mc com base (devanágari)
+            "—",
+            "...",
+            "Relatório às segundas, com acentuação",
+            "会議の記録",
+            "مرحبا\u{200F} بالعالم", // árabe com RLM no meio
+            "שלום\u{200F} עולם",     // hebraico com RLM no meio
+        ] {
+            assert!(
+                has_visible_content(visible),
+                "texto visível deve ser aceito: {visible:?}"
+            );
+            assert!(
+                candidate_from_persisted("context", visible, "owner", "referência", None, None)
+                    .is_ok(),
+                "conteúdo visível deve ser aceito: {visible:?}"
+            );
+            assert!(
+                validate_revocation_reason(visible).is_ok(),
+                "motivo visível deve ser aceito: {visible:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_path_rejects_forged_source_kinds() {
+        for forged in ["employee", "chat", "task", "system", "import"] {
+            let error = owner_candidate_from_persisted(
+                "procedure",
+                "conteúdo",
+                forged,
+                "referência-inventada",
+                None,
+                None,
+            )
+            .expect_err("caminho do proprietário não pode cunhar outra origem");
+            assert!(
+                error.contains("só pode declarar a origem do proprietário"),
+                "mensagem deve explicar a restrição: {error}"
+            );
+        }
+        let candidate = owner_candidate_from_persisted(
+            "procedure",
+            "conteúdo",
+            "owner",
+            "observacao:reuniao",
+            None,
+            None,
+        )
+        .expect("origem do proprietário deve ser aceita");
+        assert_eq!(candidate.source_kind, MemorySourceKind::Owner);
+
+        // A conversão genérica continua aceitando as outras origens
+        // para os caminhos futuros de extração.
+        assert!(
+            candidate_from_persisted("procedure", "conteúdo", "chat", "chat-123", None, None)
+                .is_ok()
+        );
+        assert!(ensure_owner_source_kind(MemorySourceKind::Owner).is_ok());
+        assert!(ensure_owner_source_kind(MemorySourceKind::Chat).is_err());
+    }
+}

@@ -276,31 +276,60 @@ impl<'a> NewMemoryCandidate<'a> {
     }
 }
 
-/// Caracteres de formatação Unicode invisíveis: não ocupam espaço
-/// visível nem são `White_Space`, então o `trim` não os remove.
+/// `true` se o caractere, sozinho, renderiza um glifo visível.
 ///
-/// Inclui os espaços de largura zero e marcas direcionais
-/// (U+200B–U+200F), o word-joiner e os operadores invisíveis
-/// (U+2060–U+2064), o BOM (U+FEFF) e o hífen suave (U+00AD). Esses
-/// caracteres são legítimos no meio de texto visível (ex.: o ZWJ de
-/// um emoji composto); o problema é um texto formado só por eles.
-fn is_invisible_format_char(c: char) -> bool {
-    matches!(
+/// A regra é por categoria geral Unicode (`General_Category`), não
+/// por lista de caracteres proibidos: contam letras (L), números
+/// (N), pontuação (P) e símbolos (S). Todo o resto não conta como
+/// conteúdo por si só:
+///
+/// - separadores e whitespace (Z, incl. NBSP) e controles (Cc);
+/// - formatação invisível (Cf): ZWSP/ZWNJ/ZWJ, marcas direcionais
+///   (ex.: U+061C, U+200E), word-joiner e operadores invisíveis
+///   (U+2060–U+2064, U+2066–U+206F), BOM (U+FEFF), hífen suave
+///   (U+00AD), U+180E, interlinear annotation anchors
+///   (U+FFF9–U+FFFB) e tags (U+E0001, U+E0020–U+E007F);
+/// - marcas combinantes (M: Mn, Mc, Me), incluindo variation
+///   selectors (U+FE00–U+FE0F, U+E0100–U+E01EF), U+034F e
+///   U+17B4–U+17B5: marca sem base não tem glifo próprio — ela só
+///   aparece sobre um caractere-base, que é quem conta (ex.:
+///   "e" + U+0301 vale pelo "e"; U+0301 sozinho, não);
+/// - uso privado (Co), não atribuídos (Cn) e surrogates (Cs).
+///
+/// Exceções explícitas dentro de L/S: caracteres classificados
+/// como letra ou símbolo mas desenhados como branco — os hangul
+/// fillers (U+115F, U+1160, U+3164, U+FFA0) e o braille em branco
+/// (U+2800). Sem a exceção, um texto só com eles passaria como
+/// "visível" sem mostrar nada.
+fn is_visible_base_char(c: char) -> bool {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+    if matches!(
         c,
-        '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{00AD}'
+        '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+    ) {
+        return false;
+    }
+    matches!(
+        c.general_category_group(),
+        GeneralCategoryGroup::Letter
+            | GeneralCategoryGroup::Number
+            | GeneralCategoryGroup::Punctuation
+            | GeneralCategoryGroup::Symbol
     )
 }
 
 /// `true` se o texto tem ao menos um caractere visível.
 ///
-/// Texto vazio, só com whitespace ou só com caracteres de formatação
-/// invisíveis (ex.: ZWSP, BOM) não tem conteúdo visível e não pode
-/// valer como conteúdo, referência de origem ou motivo de revogação.
-/// Caracteres invisíveis no meio de texto visível continuam aceitos:
-/// a regra é sobre texto sem nenhum caractere visível.
+/// Texto vazio, só com whitespace, só com caracteres invisíveis ou
+/// só com marcas combinantes sem base não tem conteúdo visível e
+/// não pode valer como conteúdo, referência de origem ou motivo de
+/// revogação. Caracteres invisíveis no meio de texto visível
+/// continuam aceitos (ex.: o ZWJ de um emoji composto, marcas
+/// direcionais em texto árabe/hebraico): a regra é sobre texto sem
+/// nenhum caractere que renderize um glifo.
 pub fn has_visible_content(text: &str) -> bool {
-    text.chars()
-        .any(|c| !c.is_whitespace() && !is_invisible_format_char(c))
+    text.chars().any(is_visible_base_char)
 }
 
 /// Converte os valores textuais recebidos da camada de uso (IPC/UI)
@@ -559,6 +588,96 @@ mod input_tests {
         );
         assert!(has_visible_content(" \u{200B}texto\u{200B} "));
         assert!(!has_visible_content(" \u{200B}\u{FEFF} "));
+    }
+
+    #[test]
+    fn invisible_beyond_format_list_is_rejected_everywhere() {
+        // F2b (reauditoria da PR #141): a regra é por categoria
+        // Unicode, não por lista de proibidos. Caracteres invisíveis
+        // fora da antiga enumeração — outros Cf, variation
+        // selectors, tags, marcas combinantes sem base e "brancos"
+        // classificados como letra/símbolo — não valem como texto.
+        for invisible in [
+            "\u{061C}",  // Cf: marca direcional árabe
+            "\u{180E}",  // Cf: separador vocálico mongol
+            "\u{206A}",  // Cf: operador invisível
+            "\u{206F}",  // Cf: forma nominal (deprecated)
+            "\u{FFF9}",  // Cf: âncora de anotação interlinear
+            "\u{E0001}", // Cf: tag de idioma
+            "\u{E0020}", // Cf: tag espaço
+            "\u{FE0F}",  // Mn: variation selector (emoji)
+            "\u{FE00}",  // Mn: variation selector
+            "\u{E0100}", // Mn: variation selector suplementar
+            "\u{0301}",  // Mn: acento combinante sem base
+            "\u{034F}",  // Mn: combining grapheme joiner
+            "\u{17B4}",  // Mn: vogal khmer inerente
+            "\u{093E}",  // Mc: sinal vocálico sem base
+            "\u{2800}",  // So: braille em branco
+            "\u{115F}",  // Lo: hangul filler inicial
+            "\u{1160}",  // Lo: hangul filler medial
+            "\u{3164}",  // Lo: hangul filler
+            "\u{FFA0}",  // Lo: hangul filler halfwidth
+            "\u{00A0}",  // Zs: NBSP
+            // Mistura só de invisíveis de classes diferentes.
+            "\u{061C}\u{FE0F}\u{2800}\u{0301}\u{200B}",
+        ] {
+            assert!(
+                !has_visible_content(invisible),
+                "texto só invisível não tem conteúdo visível: {invisible:?}"
+            );
+            assert!(
+                candidate_from_persisted("context", invisible, "owner", "referência", None, None)
+                    .is_err(),
+                "conteúdo só invisível deve ser rejeitado: {invisible:?}"
+            );
+            assert!(
+                candidate_from_persisted("context", "conteúdo", "owner", invisible, None, None)
+                    .is_err(),
+                "referência só invisível deve ser rejeitada: {invisible:?}"
+            );
+            assert!(
+                validate_revocation_reason(invisible).is_err(),
+                "motivo só invisível deve ser rejeitado: {invisible:?}"
+            );
+            assert_eq!(
+                normalize_optional(Some(invisible)),
+                None,
+                "opcional só invisível vira None: {invisible:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_text_with_marks_and_zwj_is_accepted() {
+        // A regra por categoria não pode rejeitar texto legítimo:
+        // emoji composto com ZWJ, combinante com base, pontuação
+        // sozinha, português acentuado, CJK e marcas direcionais no
+        // meio de texto visível continuam aceitos.
+        for visible in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", // família (ZWJ)
+            "e\u{0301}",                                   // combinante com base
+            "\u{0915}\u{093E}",                            // Mc com base (devanágari)
+            "—",
+            "...",
+            "Relatório às segundas, com acentuação",
+            "会議の記録",
+            "مرحبا\u{200F} بالعالم", // árabe com RLM no meio
+            "שלום\u{200F} עולם",     // hebraico com RLM no meio
+        ] {
+            assert!(
+                has_visible_content(visible),
+                "texto visível deve ser aceito: {visible:?}"
+            );
+            assert!(
+                candidate_from_persisted("context", visible, "owner", "referência", None, None)
+                    .is_ok(),
+                "conteúdo visível deve ser aceito: {visible:?}"
+            );
+            assert!(
+                validate_revocation_reason(visible).is_ok(),
+                "motivo visível deve ser aceito: {visible:?}"
+            );
+        }
     }
 
     #[test]

@@ -2193,6 +2193,55 @@ async fn test_memoria_texto_invisivel_rejeitado() {
         );
     }
 
+    // F2b (reauditoria): invisíveis fora da antiga lista enumerada —
+    // outros Cf, variation selectors, tags, combinante sem base e
+    // "brancos" Lo/So — também são rejeitados pelo repositório.
+    for invisible in [
+        "\u{061C}",
+        "\u{180E}",
+        "\u{206A}",
+        "\u{E0020}",
+        "\u{FE0F}",
+        "\u{0301}",
+        "\u{2800}",
+        "\u{3164}",
+        "\u{061C}\u{FE0F}\u{2800}\u{0301}",
+    ] {
+        let error = repo
+            .propose_candidate(
+                &installation_id,
+                &company_id,
+                &employee_id,
+                ACTOR,
+                candidate(invisible),
+            )
+            .await
+            .expect_err("conteúdo só invisível (F2b) deve ser rejeitado");
+        assert!(
+            matches!(error, TinaError::Validation(_)),
+            "conteúdo invisível (F2b) é erro de validação: {error:?}"
+        );
+        let error = repo
+            .propose_candidate(
+                &installation_id,
+                &company_id,
+                &employee_id,
+                ACTOR,
+                NewMemoryCandidate::new(
+                    MemoryCategory::Procedure,
+                    "conteúdo visível",
+                    MemorySourceKind::Chat,
+                    invisible,
+                ),
+            )
+            .await
+            .expect_err("referência só invisível (F2b) deve ser rejeitada");
+        assert!(
+            matches!(error, TinaError::Validation(_)),
+            "referência invisível (F2b) é erro de validação: {error:?}"
+        );
+    }
+
     // ZWJ legítimo no meio de texto visível continua aceito, e
     // contexto opcional só invisível é gravado como ausente.
     let memory_id = repo
@@ -2212,19 +2261,48 @@ async fn test_memoria_texto_invisivel_rejeitado() {
         .expect("entry exists");
     assert_eq!(stored.source_context, None);
 
+    // F2c (reauditoria): nota de revisão só invisível via chamada
+    // direta ao repositório é gravada como ausente, não como texto.
     repo.approve(
         &installation_id,
         &company_id,
         &employee_id,
         &memory_id,
         REVIEWER,
-        None,
+        Some("\u{061C}\u{FE0F}"),
     )
     .await
     .expect("approve");
+    let stored = repo
+        .get(&installation_id, &company_id, &employee_id, &memory_id)
+        .await
+        .expect("get stored")
+        .expect("entry exists");
+    assert_eq!(
+        stored.review_note, None,
+        "nota só invisível deve ser gravada como ausente"
+    );
 
     // Revogação com motivo só invisível é rejeitada e a memória
     // continua vigente; com motivo visível, revoga normalmente.
+    // Inclui o U+061C da reauditoria, que revogava com sucesso.
+    for invisible_reason in ["\u{200B}\u{200B}", "\u{061C}", "\u{2800}"] {
+        let error = repo
+            .revoke(
+                &installation_id,
+                &company_id,
+                &employee_id,
+                &memory_id,
+                ACTOR,
+                invisible_reason,
+            )
+            .await
+            .expect_err("motivo só invisível deve ser rejeitado");
+        assert!(
+            matches!(error, TinaError::Validation(_)),
+            "motivo invisível é erro de validação: {error:?}"
+        );
+    }
     let error = repo
         .revoke(
             &installation_id,

@@ -47,8 +47,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::core::memory::{
-    ensure_owner_source_kind, has_visible_content, EmployeeMemoryEntry, MemoryCategory,
-    MemorySourceKind, MemoryStatus, NewMemoryCandidate,
+    ensure_owner_source_kind, has_visible_content, normalize_optional, EmployeeMemoryEntry,
+    MemoryCategory, MemorySourceKind, MemoryStatus, NewMemoryCandidate,
 };
 use crate::error::{Result, TinaError};
 use crate::infra::audit::{begin_owner_write, commit_owner_write};
@@ -180,7 +180,13 @@ fn validate_candidate(candidate: &NewMemoryCandidate<'_>) -> Result<()> {
     Ok(())
 }
 
-fn validate_note(note: Option<&str>, label: &str) -> Result<()> {
+/// Valida e normaliza uma nota opcional (observação de revisão ou
+/// motivo): acima do limite é erro de validação; nota sem conteúdo
+/// visível (vazia, só com espaços ou só com caracteres invisíveis)
+/// vira ausente (`None`), a mesma regra de `normalize_optional` da
+/// camada pura — nota invisível gravada no histórico seria um
+/// registro vazio disfarçado de texto. Devolve o texto a gravar.
+fn validate_note<'a>(note: Option<&'a str>, label: &str) -> Result<Option<&'a str>> {
     if let Some(note) = note {
         if note.len() > MAX_NOTE_BYTES {
             return Err(TinaError::Validation(format!(
@@ -188,7 +194,7 @@ fn validate_note(note: Option<&str>, label: &str) -> Result<()> {
             )));
         }
     }
-    Ok(())
+    Ok(normalize_optional(note))
 }
 
 /// Repositório da memória profissional individual.
@@ -562,7 +568,7 @@ impl<'a> EmployeeMemoryRepository<'a> {
         review_note: Option<&str>,
     ) -> Result<()> {
         validate_actor(reviewer, "revisar")?;
-        validate_note(review_note, "observação da revisão")?;
+        let review_note = validate_note(review_note, "observação da revisão")?;
 
         let supersedes_id: Option<Option<String>> = sqlx::query_scalar(
             "SELECT supersedes_id FROM employee_memory_entries \
@@ -691,7 +697,7 @@ impl<'a> EmployeeMemoryRepository<'a> {
         review_note: Option<&str>,
     ) -> Result<()> {
         validate_actor(reviewer, "revisar")?;
-        validate_note(review_note, "observação da revisão")?;
+        let review_note = validate_note(review_note, "observação da revisão")?;
 
         let rejected = sqlx::query(
             "UPDATE employee_memory_entries \
@@ -794,7 +800,9 @@ impl<'a> EmployeeMemoryRepository<'a> {
                 "motivo da revogação é obrigatório".to_string(),
             ));
         }
-        validate_note(Some(reason), "motivo da revogação")?;
+        // Só o limite de tamanho: o motivo já passou na regra de
+        // conteúdo visível acima e é gravado como informado.
+        let _ = validate_note(Some(reason), "motivo da revogação")?;
 
         let revoked = sqlx::query(
             "UPDATE employee_memory_entries \

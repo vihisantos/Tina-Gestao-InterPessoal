@@ -35,10 +35,15 @@ Regras do ciclo:
   importação e o próprio funcionário terão caminhos próprios de
   extração, com a referência real da origem.
 - Conteúdo, referência de origem e motivo de revogação precisam de
-  **texto visível**: valores vazios, só com espaços ou só com
-  caracteres de formatação invisíveis (ex.: ZWSP, BOM) são rejeitados.
-  Caracteres invisíveis no meio de texto visível (ex.: o ZWJ de um
-  emoji composto) continuam aceitos.
+  **texto visível**: é preciso ao menos um caractere que renderize um
+  glifo (letra, número, pontuação ou símbolo, por categoria Unicode).
+  Valores vazios, só com espaços, só com caracteres invisíveis (ex.:
+  ZWSP, BOM, marcas direcionais, variation selectors), só com marcas
+  combinantes sem base ou só com "brancos" desenhados vazios (ex.:
+  braille em branco, hangul fillers) são rejeitados. Caracteres
+  invisíveis no meio de texto visível (ex.: o ZWJ de um emoji
+  composto) continuam aceitos. Notas opcionais (contexto da origem,
+  observação de revisão) sem texto visível são gravadas como ausentes.
 - Só a revisão supervisionada torna uma candidata vigente. Aprovar uma
   correção substitui a versão anterior na mesma transação — nunca
   existem duas vigentes da mesma cadeia.

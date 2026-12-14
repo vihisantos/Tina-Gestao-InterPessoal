@@ -58,7 +58,15 @@
     {/if}
 </Card>
 
+<Card title="Memória profissional">
+    <p class="meta">Aprendizados dos funcionários com revisão supervisionada: aprove, rejeite, corrija e revogue memórias.</p>
+    <p class="memory-link"><a href="/admin/memory">Abrir a memória profissional →</a></p>
+</Card>
+
 <style>
+    .memory-link { margin: 4px 0 0; }
+    .memory-link a { color: var(--tina-pink-deep); font-weight: 600; text-decoration: none; }
+    .memory-link a:hover { text-decoration: underline; }
     .admin-header { margin-bottom: var(--tina-spacing-md); }
     .admin-header h1 { margin: 0 0 var(--tina-spacing-xs); color: var(--tina-text); }
     .subtitle { color: var(--tina-text-muted); margin: 0; }

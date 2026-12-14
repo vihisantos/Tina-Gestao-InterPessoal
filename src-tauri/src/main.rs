@@ -594,7 +594,14 @@ fn main() {
             commands::change_employee_position,
             commands::assign_employee_supervisor,
             commands::deactivate_employee,
-            commands::reactivate_employee
+            commands::reactivate_employee,
+            commands::list_employee_memories,
+            commands::list_pending_employee_memories,
+            commands::employee_memory_history,
+            commands::propose_employee_memory,
+            commands::approve_employee_memory,
+            commands::reject_employee_memory,
+            commands::revoke_employee_memory
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar a aplicação desktop Tina");

@@ -275,3 +275,147 @@ impl<'a> NewMemoryCandidate<'a> {
         self
     }
 }
+
+/// Converte os valores textuais recebidos da camada de uso (IPC/UI)
+/// em uma [`NewMemoryCandidate`] validada.
+///
+/// Função pura e testável sem Tauri: categoria e origem desconhecidas
+/// são rejeitadas com mensagem clara em pt-BR, conteúdo e referência
+/// de origem vazios (ou só com espaços) são rejeitados, e campos
+/// opcionais vazios viram `None`. A validação de escopo, estado e
+/// proveniência continua no repositório.
+pub fn candidate_from_persisted<'a>(
+    category: &str,
+    content: &'a str,
+    source_kind: &str,
+    source_ref: &'a str,
+    source_context: Option<&'a str>,
+    supersedes_id: Option<&'a str>,
+) -> Result<NewMemoryCandidate<'a>, String> {
+    let category = MemoryCategory::from_persisted(category.trim()).ok_or_else(|| {
+        "Categoria de memória desconhecida. Use preferência, procedimento, projeto, cliente, habilidade ou contexto."
+            .to_string()
+    })?;
+    let source_kind = MemorySourceKind::from_persisted(source_kind.trim()).ok_or_else(|| {
+        "Origem do aprendizado desconhecida. Informe uma origem válida para registrar a proveniência."
+            .to_string()
+    })?;
+    if content.trim().is_empty() {
+        return Err("O conteúdo do aprendizado não pode ficar vazio.".to_string());
+    }
+    if source_ref.trim().is_empty() {
+        return Err(
+            "Informe a referência da origem do aprendizado (conversa, documento ou observação)."
+                .to_string(),
+        );
+    }
+    Ok(NewMemoryCandidate {
+        category,
+        content: content.trim(),
+        source_kind,
+        source_ref: source_ref.trim(),
+        source_context: normalize_optional(source_context),
+        supersedes_id: normalize_optional(supersedes_id),
+    })
+}
+
+/// Normaliza um texto opcional vindo da camada de uso: vazio ou só
+/// com espaços vira `None`; caso contrário, devolve o texto aparado.
+pub fn normalize_optional(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// Valida o motivo obrigatório de uma revogação de memória.
+///
+/// Função pura e testável sem Tauri: motivo vazio ou só com espaços
+/// é rejeitado; caso contrário, devolve o motivo aparado.
+pub fn validate_revocation_reason(reason: &str) -> Result<&str, String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err("Informe o motivo da revogação.".to_string());
+    }
+    Ok(reason)
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_from_persisted_accepts_known_values() {
+        let candidate = candidate_from_persisted(
+            "procedure",
+            "  Enviar o relatório às segundas  ",
+            "owner",
+            " observacao:reuniao-semanal ",
+            Some(" combinado com o cliente "),
+            None,
+        )
+        .expect("valores conhecidos devem ser aceitos");
+        assert_eq!(candidate.category, MemoryCategory::Procedure);
+        assert_eq!(candidate.source_kind, MemorySourceKind::Owner);
+        assert_eq!(candidate.content, "Enviar o relatório às segundas");
+        assert_eq!(candidate.source_ref, "observacao:reuniao-semanal");
+        assert_eq!(candidate.source_context, Some("combinado com o cliente"));
+        assert_eq!(candidate.supersedes_id, None);
+    }
+
+    #[test]
+    fn candidate_from_persisted_rejects_unknown_category_and_source() {
+        let category_error =
+            candidate_from_persisted("segredo", "conteúdo", "owner", "referência", None, None)
+                .expect_err("categoria desconhecida deve ser rejeitada");
+        assert!(category_error.contains("Categoria de memória desconhecida"));
+
+        let source_error =
+            candidate_from_persisted("context", "conteúdo", "telepatia", "referência", None, None)
+                .expect_err("origem desconhecida deve ser rejeitada");
+        assert!(source_error.contains("Origem do aprendizado desconhecida"));
+    }
+
+    #[test]
+    fn candidate_from_persisted_rejects_empty_content_and_reference() {
+        assert!(
+            candidate_from_persisted("context", "   ", "owner", "referência", None, None).is_err()
+        );
+        assert!(
+            candidate_from_persisted("context", "conteúdo", "owner", "  ", None, None).is_err()
+        );
+    }
+
+    #[test]
+    fn candidate_from_persisted_normalizes_optional_fields() {
+        let candidate = candidate_from_persisted(
+            "skill",
+            "conteúdo",
+            "chat",
+            "chat-123",
+            Some("   "),
+            Some("  "),
+        )
+        .expect("opcionais vazios viram None");
+        assert_eq!(candidate.source_context, None);
+        assert_eq!(candidate.supersedes_id, None);
+
+        let correction = candidate_from_persisted(
+            "skill",
+            "conteúdo corrigido",
+            "owner",
+            "observacao:correcao",
+            None,
+            Some("memoria-v1"),
+        )
+        .expect("correção válida");
+        assert_eq!(correction.supersedes_id, Some("memoria-v1"));
+    }
+
+    #[test]
+    fn revocation_reason_must_not_be_empty() {
+        assert!(validate_revocation_reason("").is_err());
+        assert!(validate_revocation_reason("   ").is_err());
+        assert_eq!(
+            validate_revocation_reason("  procedimento mudou  ").expect("motivo válido"),
+            "procedimento mudou"
+        );
+    }
+}

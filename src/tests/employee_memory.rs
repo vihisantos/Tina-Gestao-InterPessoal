@@ -1041,6 +1041,194 @@ async fn test_memoria_fluxo_proprietario_tina_app() {
     cleanup_test_db(&path_str);
 }
 
+/// Fluxo de uso completo no nível `TinaApp` (o mesmo caminho dos
+/// commands IPC da tela de memória): propor → pendente (não vigente)
+/// → aprovar → vigente → propor correção → aprovar → versão antiga
+/// substituída → revogar com motivo → sai das vigentes e permanece
+/// no histórico; e o caminho da rejeição.
+#[tokio::test]
+async fn test_memoria_fluxo_de_uso_completo_tina_app() {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-memoria-uso-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let app = crate::TinaApp::initialize_at(&path, "memoria-uso-install", ACTOR)
+        .await
+        .expect("Failed to initialize app");
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    let company = app
+        .owner_create_company("Empresa Uso Memoria")
+        .await
+        .expect("create company");
+    let department = app
+        .owner_create_department(&company.id, "DEPT-USO", "Departamento Uso", None)
+        .await
+        .expect("create department");
+    let position = app
+        .owner_create_position(&department.id, "Cargo Uso", 2, 500, None)
+        .await
+        .expect("create position");
+    let employee = app
+        .owner_create_employee(&position.id, "Funcionaria Uso", None, None)
+        .await
+        .expect("create employee");
+
+    // Propor: nasce candidata, aguardando revisão, fora das vigentes.
+    let v1 = app
+        .owner_propose_employee_memory(
+            &employee.id,
+            NewMemoryCandidate::new(
+                MemoryCategory::Procedure,
+                "Prazo de entrega: 5 dias",
+                MemorySourceKind::Owner,
+                "observacao:reuniao",
+            ),
+        )
+        .await
+        .expect("propose v1");
+    assert!(app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current")
+        .is_empty());
+    let pending = app
+        .owner_list_pending_employee_memories(&employee.id)
+        .await
+        .expect("list pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, v1);
+    assert_eq!(pending[0].status, MemoryStatus::Candidate);
+
+    // Aprovar: vira memória vigente e sai da fila de revisão.
+    app.owner_approve_employee_memory(&employee.id, &v1, Some("confirmado"))
+        .await
+        .expect("approve v1");
+    let current = app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, v1);
+    assert!(app
+        .owner_list_pending_employee_memories(&employee.id)
+        .await
+        .expect("list pending")
+        .is_empty());
+
+    // Correção: nasce candidata; a v1 continua vigente até a aprovação.
+    let v2 = app
+        .owner_propose_employee_memory(
+            &employee.id,
+            NewMemoryCandidate::new(
+                MemoryCategory::Procedure,
+                "Prazo de entrega: 3 dias",
+                MemorySourceKind::Owner,
+                "observacao:novo-acordo",
+            )
+            .superseding(&v1),
+        )
+        .await
+        .expect("propose v2");
+    let current = app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(
+        current[0].id, v1,
+        "v1 segue vigente até a correção ser aprovada"
+    );
+
+    // Aprovar a correção: v2 vigente, v1 substituída no histórico.
+    app.owner_approve_employee_memory(&employee.id, &v2, None)
+        .await
+        .expect("approve v2");
+    let current = app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, v2);
+    assert_eq!(current[0].version, 2);
+    let history = app
+        .owner_employee_memory_history(&employee.id)
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 2);
+    let old = history
+        .iter()
+        .find(|entry| entry.id == v1)
+        .expect("v1 in history");
+    assert_eq!(old.status, MemoryStatus::Superseded);
+    assert_eq!(old.superseded_by.as_deref(), Some(v2.as_str()));
+
+    // Rejeição: candidata rejeitada nunca vira vigente e fica no histórico.
+    let rejected = app
+        .owner_propose_employee_memory(
+            &employee.id,
+            NewMemoryCandidate::new(
+                MemoryCategory::Context,
+                "Aprendizado sem confirmação",
+                MemorySourceKind::Owner,
+                "observacao:duvida",
+            ),
+        )
+        .await
+        .expect("propose rejected candidate");
+    app.owner_reject_employee_memory(&employee.id, &rejected, Some("sem evidência"))
+        .await
+        .expect("reject candidate");
+    let current = app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, v2, "rejeitada não entra nas vigentes");
+
+    // Revogar sem motivo é rejeitado; com motivo, sai das vigentes
+    // e permanece no histórico com o motivo registrado.
+    assert!(app
+        .owner_revoke_employee_memory(&employee.id, &v2, "   ")
+        .await
+        .is_err());
+    app.owner_revoke_employee_memory(&employee.id, &v2, "prazo mudou de novo")
+        .await
+        .expect("revoke v2");
+    assert!(app
+        .owner_list_employee_memories(&employee.id)
+        .await
+        .expect("list current after revoke")
+        .is_empty());
+
+    let history = app
+        .owner_employee_memory_history(&employee.id)
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 3);
+    let revoked = history
+        .iter()
+        .find(|entry| entry.id == v2)
+        .expect("v2 in history");
+    assert_eq!(revoked.status, MemoryStatus::Revoked);
+    assert_eq!(
+        revoked.revocation_reason.as_deref(),
+        Some("prazo mudou de novo")
+    );
+    let rejected_entry = history
+        .iter()
+        .find(|entry| entry.id == rejected)
+        .expect("rejected in history");
+    assert_eq!(rejected_entry.status, MemoryStatus::Rejected);
+    assert_eq!(rejected_entry.review_note.as_deref(), Some("sem evidência"));
+
+    drop(app);
+    cleanup_test_db(&path_str);
+}
+
 #[tokio::test]
 async fn test_memoria_upgrade_de_banco_001_012_024_027_para_029() {
     // Banco descartavel simulando uma instalacao existente na main

@@ -47,7 +47,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::core::memory::{
-    EmployeeMemoryEntry, MemoryCategory, MemorySourceKind, MemoryStatus, NewMemoryCandidate,
+    ensure_owner_source_kind, has_visible_content, EmployeeMemoryEntry, MemoryCategory,
+    MemorySourceKind, MemoryStatus, NewMemoryCandidate,
 };
 use crate::error::{Result, TinaError};
 use crate::infra::audit::{begin_owner_write, commit_owner_write};
@@ -146,7 +147,10 @@ fn validate_actor(actor: &str, action: &str) -> Result<()> {
 }
 
 fn validate_candidate(candidate: &NewMemoryCandidate<'_>) -> Result<()> {
-    if candidate.content.trim().is_empty() {
+    // Conteúdo e referência precisam de texto visível: só whitespace
+    // ou só caracteres de formatação invisíveis (ZWSP, BOM…) não
+    // valem como conteúdo nem como proveniência.
+    if !has_visible_content(candidate.content) {
         return Err(TinaError::Validation(
             "conteúdo da memória é obrigatório".to_string(),
         ));
@@ -156,7 +160,7 @@ fn validate_candidate(candidate: &NewMemoryCandidate<'_>) -> Result<()> {
             "conteúdo da memória excede o limite permitido".to_string(),
         ));
     }
-    if candidate.source_ref.trim().is_empty() {
+    if !has_visible_content(candidate.source_ref) {
         return Err(TinaError::Validation(
             "proveniência é obrigatória: referência à origem ausente".to_string(),
         ));
@@ -349,6 +353,13 @@ impl<'a> EmployeeMemoryRepository<'a> {
 
     /// Variante com autoria transacional do proprietário: o evento de
     /// auditoria organizacional é atribuído ao proprietário verificado.
+    ///
+    /// O caminho do proprietário só registra a origem do
+    /// proprietário: a proveniência só pode ser declarada por quem a
+    /// produziu, então conversa, tarefa, sistema, importação ou o
+    /// próprio funcionário não podem ser cunhados aqui. Esses
+    /// aprendizados usarão [`Self::propose_candidate`] pelos
+    /// caminhos próprios de extração, com ator e referência reais.
     pub(crate) async fn propose_candidate_as_owner(
         &self,
         installation_id: &str,
@@ -357,6 +368,7 @@ impl<'a> EmployeeMemoryRepository<'a> {
         employee_id: &str,
         candidate: NewMemoryCandidate<'_>,
     ) -> Result<String> {
+        ensure_owner_source_kind(candidate.source_kind).map_err(TinaError::Validation)?;
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
         let id = Self::propose_in_tx(
             &mut tx,
@@ -407,10 +419,40 @@ impl<'a> EmployeeMemoryRepository<'a> {
                         "correção só pode substituir uma memória vigente (aprovada)".to_string(),
                     ));
                 }
+                // Pré-checagem da sucessora viva: a migration 029
+                // impede duas sucessoras vivas da mesma versão, mas
+                // sem esta validação a falha chegaria como erro
+                // genérico de banco. A trigger continua como última
+                // defesa; aqui o diagnóstico é claro e acionável.
+                let live_successor: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM employee_memory_entries \
+                     WHERE supersedes_id = ? AND status IN ('candidate', 'approved') \
+                       AND employee_id = ? AND installation_id = ? AND company_id = ? \
+                     LIMIT 1",
+                )
+                .bind(previous_id)
+                .bind(employee_id)
+                .bind(installation_id)
+                .bind(company_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if live_successor.is_some() {
+                    return Err(TinaError::Validation(
+                        "já existe uma correção aguardando revisão para esta memória; \
+                         aprove ou rejeite a correção pendente antes de propor outra"
+                            .to_string(),
+                    ));
+                }
                 previous_version + 1
             }
             None => 1,
         };
+
+        // Contexto opcional só com caracteres invisíveis não é
+        // contexto: grava como ausente (mesma regra da camada pura).
+        let source_context = candidate
+            .source_context
+            .filter(|context| has_visible_content(context));
 
         let id = Uuid::new_v4().to_string();
         let result = sqlx::query(
@@ -432,7 +474,7 @@ impl<'a> EmployeeMemoryRepository<'a> {
         .bind(candidate.content)
         .bind(candidate.source_kind.as_str())
         .bind(candidate.source_ref)
-        .bind(candidate.source_context)
+        .bind(source_context)
         .bind(candidate.supersedes_id)
         .bind(version)
         .bind(actor)
@@ -744,7 +786,10 @@ impl<'a> EmployeeMemoryRepository<'a> {
         reason: &str,
     ) -> Result<()> {
         validate_actor(actor, "revogar")?;
-        if reason.trim().is_empty() {
+        // Motivo só com whitespace ou só com caracteres invisíveis
+        // (ZWSP, BOM…) não é motivo: a revogação exige texto visível
+        // registrado no histórico.
+        if !has_visible_content(reason) {
             return Err(TinaError::Validation(
                 "motivo da revogação é obrigatório".to_string(),
             ));

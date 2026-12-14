@@ -29,12 +29,24 @@ Regras do ciclo:
 
 - Toda entrada nasce `candidate`, com **proveniência obrigatória**:
   categoria, conteúdo, tipo de origem, referência verificável à origem
-  e, quando houver, contexto da origem.
+  e, quando houver, contexto da origem. A proveniência só pode ser
+  declarada por quem realmente a produziu: o registro manual do
+  proprietário só aceita a origem `owner` — conversa, tarefa, sistema,
+  importação e o próprio funcionário terão caminhos próprios de
+  extração, com a referência real da origem.
+- Conteúdo, referência de origem e motivo de revogação precisam de
+  **texto visível**: valores vazios, só com espaços ou só com
+  caracteres de formatação invisíveis (ex.: ZWSP, BOM) são rejeitados.
+  Caracteres invisíveis no meio de texto visível (ex.: o ZWJ de um
+  emoji composto) continuam aceitos.
 - Só a revisão supervisionada torna uma candidata vigente. Aprovar uma
   correção substitui a versão anterior na mesma transação — nunca
   existem duas vigentes da mesma cadeia.
 - Correções são novas versões (`supersedes_id` → versão anterior). A
-  versão atual continua vigente até a correção ser aprovada.
+  versão atual continua vigente até a correção ser aprovada. Só pode
+  existir uma correção viva por vez: propor outra enquanto já há uma
+  aguardando revisão é rejeitado com mensagem clara (aprove ou rejeite
+  a correção pendente antes de propor outra).
 - Revogar exige motivo e tira a entrada da leitura corrente sem apagar
   o histórico.
 - Conteúdo e proveniência são imutáveis após o registro (triggers e
@@ -87,17 +99,21 @@ conteúdo digitado — IDs nunca são tratados como autorização.
 | `list_employee_memories` | Memória vigente do funcionário. |
 | `list_pending_employee_memories` | Candidatas aguardando revisão. |
 | `employee_memory_history` | Histórico completo e auditável. |
-| `propose_employee_memory` | Registra candidata (valida categoria/origem). |
+| `propose_employee_memory` | Registra candidata do proprietário (origem restrita a `owner`). |
 | `approve_employee_memory` | Aprova candidata (observação opcional). |
 | `reject_employee_memory` | Rejeita candidata (observação opcional). |
 | `revoke_employee_memory` | Revoga vigente (motivo obrigatório). |
 
 A conversão do pedido textual em `NewMemoryCandidate` é a função pura
-`candidate_from_persisted` em `src/core/memory.rs` (testável sem
-Tauri): categoria ou origem desconhecidas, conteúdo vazio e referência
-de origem vazia são rejeitados com mensagem clara em pt-BR; campos
-opcionais vazios viram `None`. O motivo de revogação passa por
-`validate_revocation_reason`, também pura.
+`owner_candidate_from_persisted` em `src/core/memory.rs` (testável sem
+Tauri): categoria ou origem desconhecidas, origem diferente da do
+proprietário, conteúdo sem texto visível e referência de origem sem
+texto visível são rejeitados com mensagem clara em pt-BR; campos
+opcionais sem texto visível viram `None`. O motivo de revogação passa
+por `validate_revocation_reason`, também pura. O repositório repete as
+validações de texto visível e de origem do proprietário (defesa em
+profundidade) e pré-valida a sucessora viva das correções; as triggers
+da migration 029 continuam como última defesa no banco.
 
 ## O que ainda não fecha a issue #59
 

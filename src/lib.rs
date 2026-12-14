@@ -1812,7 +1812,9 @@ impl TinaApp {
     /// Propõe um aprendizado candidato para a memória profissional de
     /// um funcionário (issue #59). A candidata nasce aguardando
     /// revisão: não é memória vigente até ser aprovada. A
-    /// proveniência é obrigatória e validada no repositório.
+    /// proveniência é obrigatória e validada no repositório; este
+    /// caminho do proprietário só aceita a origem do proprietário
+    /// (outras origens terão caminhos próprios de extração).
     pub async fn owner_propose_employee_memory(
         &self,
         employee_id: &str,

@@ -12,7 +12,8 @@
 use serde::Deserialize;
 use tauri::State;
 use tina::core::memory::{
-    candidate_from_persisted, normalize_optional, validate_revocation_reason, EmployeeMemoryEntry,
+    normalize_optional, owner_candidate_from_persisted, validate_revocation_reason,
+    EmployeeMemoryEntry,
 };
 use tina::{TinaApp, TinaError};
 
@@ -76,9 +77,11 @@ pub async fn employee_memory_history(
 /// Pedido de registro de um aprendizado candidato.
 ///
 /// `category` e `sourceKind` chegam como os valores persistidos
-/// (`preference`, `owner`, …) e são validados no backend. Para o
-/// registro manual do proprietário, o frontend usa `sourceKind`
-/// `"owner"`. `supersedesId` marca uma correção de memória vigente.
+/// (`preference`, `owner`, …) e são validados no backend. Este é o
+/// caminho do proprietário: qualquer `sourceKind` diferente de
+/// `"owner"` é rejeitado — a proveniência só pode ser declarada por
+/// quem realmente a produziu. `supersedesId` marca uma correção de
+/// memória vigente.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProposeMemoryRequest {
@@ -98,7 +101,7 @@ pub async fn propose_employee_memory(
     employee_id: String,
     request: ProposeMemoryRequest,
 ) -> Result<String, String> {
-    let candidate = candidate_from_persisted(
+    let candidate = owner_candidate_from_persisted(
         &request.category,
         &request.content,
         &request.source_kind,
@@ -150,8 +153,9 @@ pub async fn reject_employee_memory(
         .map_err(user_facing_error)
 }
 
-/// Revoga uma memória vigente. O motivo é obrigatório: vazio ou só
-/// com espaços é rejeitado antes de qualquer escrita.
+/// Revoga uma memória vigente. O motivo é obrigatório: sem texto
+/// visível (vazio, só com espaços ou só com caracteres invisíveis)
+/// é rejeitado antes de qualquer escrita.
 #[tauri::command]
 pub async fn revoke_employee_memory(
     state: State<'_, TinaApp>,

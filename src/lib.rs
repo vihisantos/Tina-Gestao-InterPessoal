@@ -112,6 +112,25 @@ impl<'a> AuthorizedOwnerDatabase<'a> {
 }
 
 impl TinaApp {
+    /// Recupera execuções interrompidas por fechamento/crash do
+    /// aplicativo (#61): funcionários em `working` ou
+    /// `awaiting_approval` voltam a `available` (ou a `terminated`,
+    /// se inativados com o aplicativo fechado), com origem
+    /// `recovery`. Suspensos permanecem suspensos. Roda na
+    /// inicialização, após abrir o banco e garantir a instalação,
+    /// antes de qualquer comando — sem isso, um crash durante uma
+    /// execução deixaria o funcionário em `working` entre
+    /// reinícios, agora que o executor real alcança esse estado.
+    async fn recover_interrupted_executions(
+        database: &Database,
+        installation_id: &str,
+    ) -> Result<()> {
+        infra::OperationalStateService::new(database.pool())
+            .recover_after_restart(installation_id)
+            .await?;
+        Ok(())
+    }
+
     /// Carrega configuraÃƒÂ§ÃƒÂ£o, garante os diretÃƒÂ³rios locais, abre/cria o SQLite
     /// aplica as migrations e garante que a instalaÃƒÂ§ÃƒÂ£o exista no banco.
     pub async fn initialize() -> Result<Self> {
@@ -138,6 +157,10 @@ impl TinaApp {
             repo.create_with_id("Tina", &config.installation_id, &config.owner_uuid)
                 .await?;
         }
+
+        // Execuções interrompidas por fechamento/crash voltam a
+        // `available` antes de qualquer comando (#61).
+        Self::recover_interrupted_executions(&database, &config.installation_id).await?;
 
         Ok(Self {
             config,
@@ -193,6 +216,10 @@ impl TinaApp {
             repo.create_with_id("Tina", &config.installation_id, &config.owner_uuid)
                 .await?;
         }
+
+        // Mesmo caminho de inicialização da produção: execuções
+        // interrompidas são recuperadas antes de qualquer comando.
+        Self::recover_interrupted_executions(&database, &config.installation_id).await?;
 
         Ok(Self {
             config,
@@ -2322,7 +2349,8 @@ impl TinaApp {
         occurred_to: Option<&str>,
         limit: i64,
     ) -> Result<Vec<infra::agent_audit_chain::AuditEventRecord>> {
-        self.require_owner(Operation::Read)?;
+        self.require_owner_agent_audit_read(employee_id, "audit_events_read")
+            .await?;
         self.owner_employee_company_id(employee_id).await?;
         let events = infra::agent_audit_chain::list_events(
             self.database.pool(),
@@ -2350,7 +2378,8 @@ impl TinaApp {
         occurred_to: Option<&str>,
         limit: i64,
     ) -> Result<Vec<infra::agent_audit_chain::AuditEventRecord>> {
-        self.require_owner(Operation::Read)?;
+        self.require_owner_agent_audit_read(employee_id, "audit_refusals_read")
+            .await?;
         self.owner_employee_company_id(employee_id).await?;
         let refusals = infra::agent_audit_chain::list_refusals(
             self.database.pool(),
@@ -2375,7 +2404,8 @@ impl TinaApp {
         &self,
         employee_id: &str,
     ) -> Result<infra::agent_audit_chain::AuditHistoryVerification> {
-        self.require_owner(Operation::Read)?;
+        self.require_owner_agent_audit_read(employee_id, "audit_verify_read")
+            .await?;
         self.owner_employee_company_id(employee_id).await?;
         #[cfg(target_os = "windows")]
         {
@@ -2415,6 +2445,27 @@ impl TinaApp {
             anchors,
         )
         .await
+    }
+
+    /// Exige sessão desbloqueada para leitura da auditoria de
+    /// agentes, registrando a tentativa negada na trilha
+    /// organizacional — paridade com `owner_audit_events`, que já
+    /// registra leituras negadas da trilha organizacional.
+    async fn require_owner_agent_audit_read(&self, employee_id: &str, action: &str) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "agent_audit",
+                employee_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        self.require_owner(Operation::Read)
     }
 
     /// Exige sessão desbloqueada para escrita de credencial de
@@ -2479,7 +2530,8 @@ impl TinaApp {
         &self,
         employee_id: &str,
     ) -> Result<Option<infra::agent_credentials::EmployeeCredentialStatus>> {
-        self.require_owner(Operation::Read)?;
+        self.require_owner_agent_audit_read(employee_id, "credential_status_read")
+            .await?;
         self.owner_employee_company_id(employee_id).await?;
         let status = infra::agent_credentials::credential_status_for_employee(
             self.database.pool(),

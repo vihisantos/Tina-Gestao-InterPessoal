@@ -15,12 +15,19 @@
 //!    não executa (fail-closed). A recusa é registrada na trilha
 //!    organizacional, já que uma credencial revogada/inexistente não
 //!    pode assinar a própria recusa.
-//! 3. **Transição operacional do executor (#61)**: a execução entra
-//!    em `working` (origem `executor`, vinculada à delegação quando
-//!    houver) e volta a `available` ao terminar. Se o funcionário
-//!    for bloqueado durante a execução, o resultado é descartado e a
-//!    falha é registrada — trabalho de funcionário suspenso nunca é
-//!    aceito como executado.
+//! 3. **Transição operacional do executor (#61)**: a execução
+//!    reivindica `working` de forma transacional (origem
+//!    `executor`, vinculada à delegação quando houver) e volta a
+//!    `available` ao terminar. A reivindicação é a exclusão de
+//!    concorrência: funcionário já em `working` por outra execução
+//!    recebe recusa registrada e não executa em paralelo. Se o
+//!    funcionário for bloqueado durante a execução — suspenso,
+//!    desligado, inativo ou aguardando aprovação do responsável —
+//!    o resultado é descartado e a falha é registrada: trabalho de
+//!    funcionário bloqueado nunca é aceito como executado, e
+//!    resultado aguardando aprovação só é entregue após a decisão
+//!    do responsável (fluxo de aprovação é follow-up da #61; até
+//!    lá, o descarte com registro é o comportamento seguro).
 //! 4. **Evento de auditoria assinado (#56)**: sucesso registra
 //!    `executed`; bloqueio por estado ou permissão registra
 //!    `denied`; falha de execução registra `failed` — sempre com
@@ -30,8 +37,12 @@
 //!
 //! Falha ao registrar o evento de sucesso reprova a execução (o
 //! trabalho não é entregue sem auditoria). Falha ao registrar
-//! `denied`/`failed` nunca converte a recusa/falha em permissão: o
-//! erro original é o resultado, como no padrão das permissões (#58).
+//! qualquer evento — inclusive pós-trabalho, como quando a
+//! desativação durante a execução revoga a credencial — deixa
+//! rastro na trilha organizacional (com o resultado assinado
+//! pretendido nos metadados) e nunca converte a recusa/falha em
+//! permissão: o erro original é o resultado, como no padrão das
+//! permissões (#58).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -84,19 +95,99 @@ const SENSITIVE_SEGMENTS: &[&str] = &[
     "chave",
 ];
 
+/// Normaliza um segmento de chave para comparação: minúsculas e
+/// acentos latinos removidos (`passwörd` casa com `password`).
+fn fold_segment(segment: &str) -> String {
+    segment
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            other => other,
+        })
+        .collect()
+}
+
+/// Divide um trecho alfanumérico nas transições camelCase:
+/// `authToken` → `auth`/`token`, `APIKey` → `api`/`key`.
+fn split_camel(part: &str) -> Vec<String> {
+    let chars: Vec<char> = part.chars().collect();
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    for (index, ch) in chars.iter().enumerate() {
+        let boundary = index > 0
+            && ch.is_uppercase()
+            && (chars[index - 1].is_lowercase()
+                || chars[index - 1].is_numeric()
+                || (chars[index - 1].is_uppercase()
+                    && chars.get(index + 1).is_some_and(|next| next.is_lowercase())));
+        if boundary {
+            segments.push(std::mem::take(&mut current));
+        }
+        current.push(*ch);
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
 fn sensitive_key(key: &str) -> bool {
-    key.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|segment| !segment.is_empty())
+    key.split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .flat_map(split_camel)
+        .map(|segment| fold_segment(&segment))
         .any(|segment| {
-            SENSITIVE_SEGMENTS
-                .iter()
-                .any(|sensitive| segment.eq_ignore_ascii_case(sensitive))
+            SENSITIVE_SEGMENTS.iter().any(|sensitive| {
+                segment == *sensitive
+                    // Radicais com 4+ letras também casam por
+                    // substring (`userpassword`): só o digest
+                    // persiste, então redigir a mais é seguro.
+                    || (sensitive.len() >= 4 && segment.contains(sensitive))
+            })
         })
 }
 
+/// Comprimento de um JWT (`eyJ….….…`) no início de `rest`, quando
+/// os três segmentos têm cara de base64url. O prefixo `eyJ`
+/// (base64url de `{"`) evita redigir versões e nomes de arquivo.
+fn jwt_len(rest: &str) -> Option<usize> {
+    if !rest.starts_with("eyJ") {
+        return None;
+    }
+    let token_prefix = |segment: &str| {
+        segment
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .map(char::len_utf8)
+            .sum::<usize>()
+    };
+    let mut parts = rest.splitn(3, '.');
+    let header = parts.next()?;
+    let payload = parts.next()?;
+    let signature = parts.next()?;
+    if token_prefix(header) != header.len() || header.len() < 4 {
+        return None;
+    }
+    if token_prefix(payload) != payload.len() || payload.len() < 4 {
+        return None;
+    }
+    let signature_len = token_prefix(signature);
+    if signature_len < 4 {
+        return None;
+    }
+    Some(header.len() + payload.len() + signature_len + 2)
+}
+
 /// Redige formatos de segredo conhecidos dentro de um texto livre:
-/// chaves `nvapi-…` e `sk-…`, tokens `Bearer …`, blocos PEM e
-/// sequências longas de caracteres de token (≥ 40) que não sejam
+/// chaves `nvapi-…` e `sk-…`, tokens `Bearer …`, JWTs, blocos PEM
+/// e sequências longas de caracteres de token (≥ 40) que não sejam
 /// identificadores comuns (UUIDs têm segmentos curtos e sobrevivem).
 fn redact_string(value: &str) -> String {
     if value.contains("-----BEGIN") {
@@ -107,6 +198,11 @@ fn redact_string(value: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         let rest = &value[index..];
+        if let Some(len) = jwt_len(rest) {
+            output.push_str(REDACTED);
+            index += len;
+            continue;
+        }
         let secret_prefix = ["nvapi-", "sk-"]
             .iter()
             .find(|prefix| rest.starts_with(**prefix));
@@ -389,14 +485,22 @@ fn build_input(
     }
 }
 
-/// Registra a recusa na trilha organizacional quando ela não pode ser
-/// assinada (sem credencial ativa). Melhor esforço: a recusa já foi
-/// decidida e nunca depende desta gravação.
-async fn record_denied_organizational(
+/// Registra na trilha organizacional um desfecho que não pôde ser
+/// assinado (sem credencial ativa, credencial revogada durante a
+/// execução ou falha do registrador). Melhor esforço: o desfecho
+/// já foi decidido e nunca depende desta gravação.
+///
+/// A coluna `outcome` da trilha organizacional só admite
+/// `success`/`denied` (CHECK da migration 009): o registro usa
+/// `denied` — a execução não foi aceita nem entregue — e preserva
+/// o resultado assinado pretendido (`denied`/`failed`/`executed`)
+/// em `signed_outcome` nos metadados, sem migration nova.
+async fn record_execution_organizational(
     pool: &SqlitePool,
     installation_id: &str,
     employee_id: &str,
     request: &ExecutionRequest,
+    signed_outcome: &str,
     reason: &str,
 ) {
     let _ = sqlx::query(
@@ -404,7 +508,7 @@ async fn record_denied_organizational(
             (id, installation_id, company_id, entity_type, entity_id, action, outcome, metadata_json) \
          SELECT ?, ?, c.id, 'agent_execution', ?, ?, 'denied', \
                 json_object('task_id', ?, 'resource_type', ?, 'resource_id', ?, \
-                            'model_id', ?, 'reason', ?) \
+                            'model_id', ?, 'signed_outcome', ?, 'reason', ?) \
          FROM employees e \
          JOIN positions p ON p.id = e.position_id \
          JOIN departments d ON d.id = p.department_id \
@@ -419,11 +523,60 @@ async fn record_denied_organizational(
     .bind(&request.resource_type)
     .bind(&request.resource_id)
     .bind(&request.model_id)
+    .bind(signed_outcome)
     .bind(minimize_reason(reason))
     .bind(installation_id)
     .bind(employee_id)
     .execute(pool)
     .await;
+}
+
+/// Registra o evento assinado e, se a assinatura falhar, deixa o
+/// rastro na trilha organizacional antes de propagar o erro.
+/// Usado nos ramos pós-trabalho: desativar o funcionário durante a
+/// execução revoga a credencial e faz o registro assinado de
+/// `failed` falhar — sem este fallback, nenhum rastro restaria.
+/// A falha nunca converte o desfecho em permissão.
+#[allow(clippy::too_many_arguments)]
+async fn record_outcome_with_fallback(
+    pool: &SqlitePool,
+    installation_id: &str,
+    employee_id: &str,
+    credential_id: &str,
+    request: &ExecutionRequest,
+    reviewer_id: &str,
+    outcome: &str,
+    reason: Option<&str>,
+    payload_after: Option<&Value>,
+    recorder: &dyn AuditEventRecorder,
+) -> Result<SignedAuditEvent> {
+    let input = build_input(request, reviewer_id, outcome, reason, payload_after);
+    match recorder
+        .record(pool, installation_id, credential_id, input)
+        .await
+    {
+        Ok(event) => Ok(event),
+        Err(error) => {
+            let fallback_reason = match reason {
+                Some(reason) => {
+                    format!("registro assinado de '{outcome}' falhou ({error}); {reason}")
+                }
+                None => format!(
+                    "registro assinado de '{outcome}' falhou ({error}); resultado retido sem auditoria assinada"
+                ),
+            };
+            record_execution_organizational(
+                pool,
+                installation_id,
+                employee_id,
+                request,
+                outcome,
+                &fallback_reason,
+            )
+            .await;
+            Err(error)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -449,7 +602,15 @@ async fn record_denied(
             };
         }
     }
-    record_denied_organizational(pool, installation_id, employee_id, request, reason).await;
+    record_execution_organizational(
+        pool,
+        installation_id,
+        employee_id,
+        request,
+        "denied",
+        reason,
+    )
+    .await;
     DenialRecord {
         signed: false,
         event_id: None,
@@ -570,109 +731,154 @@ where
         return Err(error);
     };
 
-    // Transição do executor para `working`. A matriz de transições
-    // revalida o gate na mesma transação: uma suspensão concorrente
-    // entre o gate e a transição bloqueia aqui, sem executar.
+    // Reivindicação de `working`: é a exclusão de concorrência do
+    // gateway. Funcionário já em `working` está ocupado por outra
+    // execução e recebe recusa registrada, sem executar em
+    // paralelo. Estado alterado entre o gate e a reivindicação é
+    // revalidado e recusado. A transição em si roda em
+    // `BEGIN IMMEDIATE` com a matriz revalidada na mesma
+    // transação: duas reivindicações simultâneas se serializam e
+    // a segunda falha, sem executar.
     let snapshot = service.current_state(employee_id, &company_id).await?;
-    let mut entered_working = false;
-    if snapshot.state == OperationalState::Available {
-        if let Err(error) = service
-            .transition(
-                employee_id,
-                &company_id,
-                OperationalState::Working,
-                TransitionOrigin::Executor,
-                &format!("Execução iniciada: {}", request.action),
-                Some(employee_id),
-                request.delegation_id.as_deref(),
-            )
+    if snapshot.state == OperationalState::Working {
+        let error = TinaError::PermissionDenied(
+            "funcionário já em execução; execução concorrente recusada".into(),
+        );
+        record_denied(
+            pool,
+            installation_id,
+            employee_id,
+            Some(credential_id),
+            &request,
+            &reviewer_id,
+            &error.to_string(),
+            recorder,
+        )
+        .await;
+        return Err(error);
+    }
+    if snapshot.state != OperationalState::Available || !snapshot.cadastral_active {
+        let error = service
+            .ensure_can_work(employee_id, &company_id)
             .await
-        {
-            record_denied(
-                pool,
-                installation_id,
-                employee_id,
-                Some(credential_id),
-                &request,
-                &reviewer_id,
-                &error.to_string(),
-                recorder,
-            )
-            .await;
-            return Err(error);
-        }
-        entered_working = true;
+            .err()
+            .unwrap_or_else(|| {
+                TinaError::PermissionDenied(
+                    "funcionário bloqueado para execução; reivindicação recusada".into(),
+                )
+            });
+        record_denied(
+            pool,
+            installation_id,
+            employee_id,
+            Some(credential_id),
+            &request,
+            &reviewer_id,
+            &error.to_string(),
+            recorder,
+        )
+        .await;
+        return Err(error);
+    }
+    if let Err(error) = service
+        .transition(
+            employee_id,
+            &company_id,
+            OperationalState::Working,
+            TransitionOrigin::Executor,
+            &format!("Execução iniciada: {}", request.action),
+            Some(employee_id),
+            request.delegation_id.as_deref(),
+        )
+        .await
+    {
+        record_denied(
+            pool,
+            installation_id,
+            employee_id,
+            Some(credential_id),
+            &request,
+            &reviewer_id,
+            &error.to_string(),
+            recorder,
+        )
+        .await;
+        return Err(error);
     }
 
     let outcome = work.await;
 
-    // Estado após o trabalho: quem foi bloqueado durante a execução
-    // não tem o resultado aceito como executado.
+    // Estado após o trabalho: quem foi bloqueado durante a
+    // execução não tem o resultado aceito como executado —
+    // incluindo `awaiting_approval`, cujo resultado só pode ser
+    // entregue após a decisão do responsável. Falha ao reler o
+    // estado é fail-closed: sem prova de que o funcionário segue
+    // apto, o resultado é retido e a falha registrada.
     let after = service.current_state(employee_id, &company_id).await;
     let blocked_during = match &after {
-        Ok(snapshot) => {
-            !snapshot.cadastral_active
-                || (!snapshot.state.allows_execution()
-                    && snapshot.state != OperationalState::AwaitingApproval)
-        }
-        Err(_) => false,
+        Ok(snapshot) => !snapshot.cadastral_active || !snapshot.state.allows_execution(),
+        Err(_) => true,
     };
 
     match outcome {
         Ok(output) if !blocked_during => {
-            if entered_working {
-                if let Ok(snapshot) = &after {
-                    if snapshot.state == OperationalState::Working {
-                        if let Err(error) = service
-                            .transition(
-                                employee_id,
-                                &company_id,
-                                OperationalState::Available,
-                                TransitionOrigin::Executor,
-                                &format!("Execução concluída: {}", request.action),
-                                Some(employee_id),
-                                request.delegation_id.as_deref(),
-                            )
-                            .await
-                        {
-                            let _ = recorder
-                                .record(
-                                    pool,
-                                    installation_id,
-                                    credential_id,
-                                    build_input(
-                                        &request,
-                                        &reviewer_id,
-                                        "failed",
-                                        Some(&error.to_string()),
-                                        output.payload_after.as_ref(),
-                                    ),
-                                )
-                                .await;
-                            return Err(error);
-                        }
+            if let Ok(snapshot) = &after {
+                if snapshot.state == OperationalState::Working {
+                    if let Err(error) = service
+                        .transition(
+                            employee_id,
+                            &company_id,
+                            OperationalState::Available,
+                            TransitionOrigin::Executor,
+                            &format!("Execução concluída: {}", request.action),
+                            Some(employee_id),
+                            request.delegation_id.as_deref(),
+                        )
+                        .await
+                    {
+                        let _ = record_outcome_with_fallback(
+                            pool,
+                            installation_id,
+                            employee_id,
+                            credential_id,
+                            &request,
+                            &reviewer_id,
+                            "failed",
+                            Some(&error.to_string()),
+                            output.payload_after.as_ref(),
+                            recorder,
+                        )
+                        .await;
+                        return Err(error);
                     }
                 }
             }
-            let event = recorder
-                .record(
-                    pool,
-                    installation_id,
-                    credential_id,
-                    build_input(
-                        &request,
-                        &reviewer_id,
-                        "executed",
-                        None,
-                        output.payload_after.as_ref(),
-                    ),
-                )
-                .await
-                .map_err(|error| {
-                    TinaError::Auth(format!(
-                        "trabalho executado, mas o evento de auditoria não foi gravado; resultado retido: {error}"
-                    ))
-                })?;
+            // Limite declarado (F9): os efeitos organizacionais do
+            // trabalho (inserts de sucesso dentro de `run_work`) já
+            // pousaram quando o evento assinado é gravado; se a
+            // gravação falhar, o resultado é retido e o rastro fica
+            // na trilha organizacional, mas as trilhas divergem
+            // quanto ao sucesso. Antes de existirem ferramentas de
+            // escrita, o registro do evento deve preceder os
+            // efeitos organizacionais (outbox/transação única).
+            let event = record_outcome_with_fallback(
+                pool,
+                installation_id,
+                employee_id,
+                credential_id,
+                &request,
+                &reviewer_id,
+                "executed",
+                None,
+                output.payload_after.as_ref(),
+                recorder,
+            )
+            .await
+            .map_err(|error| {
+                TinaError::Auth(format!(
+                    "trabalho executado, mas o evento de auditoria não foi gravado; resultado retido: {error}"
+                ))
+            })?;
             Ok((
                 output.value,
                 ExecutionReceipt {
@@ -686,42 +892,39 @@ where
             let state_label = after
                 .as_ref()
                 .map(|snapshot| snapshot.state.label_pt())
-                .unwrap_or("bloqueado");
+                .unwrap_or("indisponível");
             let error = TinaError::PermissionDenied(format!(
                 "funcionário bloqueado durante a execução (estado: {state_label}); resultado descartado"
             ));
-            let _ = recorder
-                .record(
-                    pool,
-                    installation_id,
-                    credential_id,
-                    build_input(
-                        &request,
-                        &reviewer_id,
-                        "failed",
-                        Some(&error.to_string()),
-                        None,
-                    ),
-                )
-                .await;
+            let _ = record_outcome_with_fallback(
+                pool,
+                installation_id,
+                employee_id,
+                credential_id,
+                &request,
+                &reviewer_id,
+                "failed",
+                Some(&error.to_string()),
+                None,
+                recorder,
+            )
+            .await;
             Err(error)
         }
         Err(error) => {
-            if entered_working {
-                if let Ok(snapshot) = &after {
-                    if snapshot.state == OperationalState::Working {
-                        let _ = service
-                            .transition(
-                                employee_id,
-                                &company_id,
-                                OperationalState::Available,
-                                TransitionOrigin::Executor,
-                                &format!("Execução encerrada com falha: {}", request.action),
-                                Some(employee_id),
-                                request.delegation_id.as_deref(),
-                            )
-                            .await;
-                    }
+            if let Ok(snapshot) = &after {
+                if snapshot.state == OperationalState::Working {
+                    let _ = service
+                        .transition(
+                            employee_id,
+                            &company_id,
+                            OperationalState::Available,
+                            TransitionOrigin::Executor,
+                            &format!("Execução encerrada com falha: {}", request.action),
+                            Some(employee_id),
+                            request.delegation_id.as_deref(),
+                        )
+                        .await;
                 }
             }
             // Bloqueio por permissão/autorização durante o trabalho é
@@ -734,20 +937,19 @@ where
             } else {
                 "failed"
             };
-            let _ = recorder
-                .record(
-                    pool,
-                    installation_id,
-                    credential_id,
-                    build_input(
-                        &request,
-                        &reviewer_id,
-                        outcome,
-                        Some(&error.to_string()),
-                        None,
-                    ),
-                )
-                .await;
+            let _ = record_outcome_with_fallback(
+                pool,
+                installation_id,
+                employee_id,
+                credential_id,
+                &request,
+                &reviewer_id,
+                outcome,
+                Some(&error.to_string()),
+                None,
+                recorder,
+            )
+            .await;
             Err(error)
         }
     }
@@ -807,6 +1009,45 @@ mod tests {
             digest_payload(payload.to_string().as_bytes()),
             "digest minimizado difere do digest do payload cru"
         );
+    }
+
+    #[test]
+    fn minimization_redacts_camel_case_keys_and_jwts() {
+        let payload = json!({
+            "authToken": "valor-1",
+            "apiSecret": "valor-2",
+            "APIKey": "valor-3",
+            "passwörd": "valor-4",
+            "userpassword": "valor-5",
+            "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "versao": "1.2.3",
+            "arquivo": "relatorio.final.pdf",
+            "task": "consultar cargos",
+        });
+        let minimized = minimize_payload(&payload);
+        let text = minimized.to_string();
+        for leaked in [
+            "valor-1",
+            "valor-2",
+            "valor-3",
+            "valor-4",
+            "valor-5",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ] {
+            assert!(!text.contains(leaked), "{leaked} vazou: {text}");
+        }
+        assert_eq!(minimized["authToken"], REDACTED);
+        assert_eq!(minimized["apiSecret"], REDACTED);
+        assert_eq!(minimized["APIKey"], REDACTED);
+        assert_eq!(minimized["passwörd"], REDACTED);
+        assert_eq!(minimized["userpassword"], REDACTED);
+        assert_eq!(minimized["jwt"], REDACTED);
+        // Versões e nomes de arquivo não são JWTs e sobrevivem.
+        assert_eq!(minimized["versao"], "1.2.3");
+        assert_eq!(minimized["arquivo"], "relatorio.final.pdf");
+        assert!(text.contains("consultar cargos"), "{text}");
     }
 
     #[test]

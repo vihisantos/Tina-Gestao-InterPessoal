@@ -8,7 +8,14 @@
 //! concessão gera `denied` e com concessão executa; segredo plantado
 //! é redigido do digest e do motivo; sem credencial não executa;
 //! delegação vincula transições e o responsável pula superior
-//! suspenso; consulta filtra por resultado, período e funcionário.
+//! suspenso; consulta filtra por resultado, período e funcionário;
+//! desativação durante a execução revoga a credencial e o rastro
+//! cai na trilha organizacional; registrador falhando retém o
+//! resultado; execuções concorrentes se excluem pela reivindicação
+//! de `working`; aguardando aprovação durante a execução descarta
+//! o resultado; falha ao reler o estado é fail-closed; leitura de
+//! auditoria com sessão bloqueada registra a tentativa; reinício
+//! recupera execução interrompida e mantém suspensos.
 //!
 //! Todos os testes usam bancos descartáveis, chave de teste e
 //! âncora em memória — nenhum cofre real é tocado. A inferência é
@@ -76,6 +83,52 @@ impl AuditEventRecorder for TestRecorder {
             .await
         })
     }
+}
+
+/// Registrador que sempre falha: prova a retenção do resultado e
+/// o rastro organizacional quando a assinatura não é gravada.
+struct FailingRecorder;
+
+impl AuditEventRecorder for FailingRecorder {
+    fn record<'a>(
+        &'a self,
+        _pool: &'a sqlx::SqlitePool,
+        _installation_id: &'a str,
+        _credential_id: &'a str,
+        _input: AuditEventInput,
+    ) -> Pin<Box<dyn Future<Output = Result<SignedAuditEvent>> + Send + 'a>> {
+        Box::pin(async move { Err(TinaError::Auth("registrador indisponível em teste".into())) })
+    }
+}
+
+/// Pedido de execução direto ao gateway, para os testes de
+/// concorrência, bloqueio durante a execução e falha de registro.
+fn gateway_request(task_id: &str) -> ExecutionRequest {
+    ExecutionRequest {
+        task_id: task_id.into(),
+        delegation_id: None,
+        requester_id: ACTOR.into(),
+        delegator_id: Some(ACTOR.into()),
+        action: "gateway_task".into(),
+        resource_type: "test".into(),
+        resource_id: task_id.into(),
+        model_id: MODEL.into(),
+        model_version: "1".into(),
+        payload_before: Some(json!({"task": task_id})),
+    }
+}
+
+/// Metadados dos registros organizacionais de execução do
+/// funcionário, em ordem de inserção.
+async fn organizational_execution_records(fixture: &Fixture) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT metadata_json FROM organizational_audit_events \
+         WHERE entity_type = 'agent_execution' AND entity_id = ? ORDER BY rowid",
+    )
+    .bind(&fixture.employee)
+    .fetch_all(fixture.app.database().pool())
+    .await
+    .expect("organizational execution records")
 }
 
 /// Inferência roteirizada: devolve as respostas na ordem e guarda
@@ -903,5 +956,416 @@ async fn consulta_filtra_por_resultado_periodo_e_funcionario() {
         .is_err());
 
     fixture.assert_chain_valid(3).await;
+    fixture.cleanup().await;
+}
+
+/// Desativação durante a execução: o trigger revoga a credencial,
+/// o registro assinado de `failed` falha, o resultado é descartado
+/// e o rastro fica na trilha organizacional — nenhum desfecho sem
+/// registro.
+#[tokio::test]
+async fn desativacao_durante_execucao_deixa_rastro_organizacional() {
+    let fixture = Fixture::new("desativacao-durante").await;
+    let pool = fixture.app.database().pool().clone();
+    let employee = fixture.employee.clone();
+
+    let work_pool = pool.clone();
+    let result = execute_employee_work(
+        &pool,
+        INSTALLATION,
+        ACTOR,
+        &fixture.employee,
+        gateway_request("tarefa-desativacao"),
+        &fixture.recorder,
+        async move {
+            sqlx::query(
+                "UPDATE employees SET status = 'inactive', is_active = 0, \
+                 deactivated_at = datetime('now'), updated_at = datetime('now') \
+                 WHERE id = ?",
+            )
+            .bind(&employee)
+            .execute(&work_pool)
+            .await
+            .expect("deactivate during work");
+            Ok(WorkOutput {
+                value: 42,
+                payload_after: Some(json!({"result": "descartado"})),
+            })
+        },
+    )
+    .await;
+
+    let error = result.expect_err("resultado de desativado é descartado");
+    assert!(matches!(error, TinaError::PermissionDenied(_)), "{error}");
+    assert!(error.to_string().contains("bloqueado"), "{error}");
+
+    let status = fixture
+        .app
+        .owner_employee_credential_status(&fixture.employee)
+        .await
+        .expect("credential status")
+        .expect("credential exists");
+    assert!(!status.active, "desativação revoga a credencial");
+
+    assert!(
+        fixture.events().await.is_empty(),
+        "sem credencial ativa, nenhum evento assinado é gravado"
+    );
+    let records = organizational_execution_records(&fixture).await;
+    assert_eq!(records.len(), 1, "um rastro organizacional: {records:?}");
+    assert!(
+        records[0].contains("\"signed_outcome\":\"failed\""),
+        "rastro preserva o resultado assinado pretendido: {}",
+        records[0]
+    );
+    assert!(records[0].contains("bloqueado"), "{}", records[0]);
+    fixture.cleanup().await;
+}
+
+/// Registrador falhando no sucesso: o valor não é entregue, o erro
+/// é de autenticação/auditoria, o estado volta a disponível e o
+/// rastro fica na trilha organizacional.
+#[tokio::test]
+async fn recorder_falhando_no_sucesso_retem_resultado_e_deixa_rastro() {
+    let fixture = Fixture::new("recorder-falha").await;
+    let pool = fixture.app.database().pool();
+
+    let result = execute_employee_work(
+        pool,
+        INSTALLATION,
+        ACTOR,
+        &fixture.employee,
+        gateway_request("tarefa-recorder-falha"),
+        &FailingRecorder,
+        async {
+            Ok(WorkOutput {
+                value: 7,
+                payload_after: Some(json!({"result": "retido"})),
+            })
+        },
+    )
+    .await;
+
+    let error = result.expect_err("sem auditoria gravada, o resultado é retido");
+    assert!(matches!(error, TinaError::Auth(_)), "{error}");
+    assert!(error.to_string().contains("resultado retido"), "{error}");
+    assert_eq!(fixture.state().await, OperationalState::Available);
+    assert!(fixture.events().await.is_empty(), "sem evento assinado");
+
+    let records = organizational_execution_records(&fixture).await;
+    assert_eq!(records.len(), 1, "um rastro organizacional: {records:?}");
+    assert!(
+        records[0].contains("\"signed_outcome\":\"executed\""),
+        "rastro preserva o resultado assinado pretendido: {}",
+        records[0]
+    );
+    fixture.cleanup().await;
+}
+
+/// Concorrência real: com a primeira execução em andamento, a
+/// segunda recebe recusa registrada e o trabalho dela nem começa;
+/// a primeira conclui e encadeia após a recusa.
+#[tokio::test]
+async fn execucoes_concorrentes_se_excluem_com_recusa_registrada() {
+    let fixture = Fixture::new("concorrencia").await;
+    let recorder = Arc::new(TestRecorder {
+        key: SigningKey::from_bytes(&fixture.recorder.key.to_bytes()),
+        anchors: fixture.recorder.anchors.clone(),
+    });
+    let pool = fixture.app.database().pool().clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let second_started = Arc::new(AtomicBool::new(false));
+
+    let first = {
+        let pool = pool.clone();
+        let recorder = recorder.clone();
+        let started = started.clone();
+        let release = release.clone();
+        let employee = fixture.employee.clone();
+        tokio::spawn(async move {
+            execute_employee_work(
+                &pool,
+                INSTALLATION,
+                ACTOR,
+                &employee,
+                gateway_request("tarefa-concorrente-1"),
+                &*recorder,
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(WorkOutput {
+                        value: 1,
+                        payload_after: None,
+                    })
+                },
+            )
+            .await
+        })
+    };
+
+    // A primeira execução já reivindicou `working` e está no trabalho.
+    started.notified().await;
+    assert_eq!(fixture.state().await, OperationalState::Working);
+
+    let second_flag = second_started.clone();
+    let second = execute_employee_work(
+        &pool,
+        INSTALLATION,
+        ACTOR,
+        &fixture.employee,
+        gateway_request("tarefa-concorrente-2"),
+        &*recorder,
+        async move {
+            second_flag.store(true, Ordering::SeqCst);
+            Ok(WorkOutput {
+                value: 2,
+                payload_after: None,
+            })
+        },
+    )
+    .await;
+    let error = second.expect_err("segunda execução concorrente é recusada");
+    assert!(matches!(error, TinaError::PermissionDenied(_)), "{error}");
+    assert!(error.to_string().contains("já em execução"), "{error}");
+    assert!(
+        !second_started.load(Ordering::SeqCst),
+        "trabalho da execução recusada não pode começar"
+    );
+
+    release.notify_one();
+    let (value, receipt) = first
+        .await
+        .expect("primeira execução não pode entrar em pânico")
+        .expect("primeira execução conclui");
+    assert_eq!(value, 1);
+    assert_eq!(receipt.outcome, "executed");
+    assert_eq!(fixture.state().await, OperationalState::Available);
+
+    let events = fixture.events().await;
+    assert_eq!(events.len(), 2);
+    let denied = events
+        .iter()
+        .find(|event| event.outcome == "denied")
+        .expect("recusa registrada");
+    assert_eq!(denied.task_id, "tarefa-concorrente-2");
+    assert!(denied
+        .reason
+        .as_deref()
+        .expect("recusa tem motivo")
+        .contains("já em execução"));
+    let executed = events
+        .iter()
+        .find(|event| event.outcome == "executed")
+        .expect("execução registrada");
+    assert_eq!(
+        executed.previous_digest.as_deref(),
+        Some(denied.event_digest.as_str()),
+        "executed encadeia após a recusa concorrente"
+    );
+    fixture.assert_chain_valid(2).await;
+    fixture.cleanup().await;
+}
+
+/// Aguardando aprovação durante a execução: o resultado não é
+/// aceito como executado antes da decisão do responsável — é
+/// descartado com `failed` registrado e o estado permanece
+/// aguardando aprovação.
+#[tokio::test]
+async fn aguardando_aprovacao_durante_execucao_descarta_resultado() {
+    let fixture = Fixture::new("aguardando-aprovacao").await;
+    let pool = fixture.app.database().pool().clone();
+    let employee = fixture.employee.clone();
+    let company_id = fixture
+        .app
+        .owner_employee_operational_state(&fixture.employee)
+        .await
+        .expect("operational state")
+        .last_transition
+        .company_id;
+
+    let work_pool = pool.clone();
+    let result = execute_employee_work(
+        &pool,
+        INSTALLATION,
+        ACTOR,
+        &fixture.employee,
+        gateway_request("tarefa-aprovacao"),
+        &fixture.recorder,
+        async move {
+            crate::infra::OperationalStateService::new(&work_pool)
+                .transition(
+                    &employee,
+                    &company_id,
+                    OperationalState::AwaitingApproval,
+                    TransitionOrigin::Employee,
+                    "Pedido de aprovação em teste",
+                    Some(&employee),
+                    None,
+                )
+                .await
+                .expect("request approval during work");
+            Ok(WorkOutput {
+                value: 9,
+                payload_after: Some(json!({"result": "aguardando"})),
+            })
+        },
+    )
+    .await;
+
+    let error = result.expect_err("resultado aguardando aprovação não é entregue");
+    assert!(matches!(error, TinaError::PermissionDenied(_)), "{error}");
+    assert!(
+        error.to_string().contains("aguardando aprovação"),
+        "{error}"
+    );
+    assert_eq!(
+        fixture.state().await,
+        OperationalState::AwaitingApproval,
+        "estado permanece aguardando a decisão do responsável"
+    );
+
+    let events = fixture.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].outcome, "failed");
+    assert!(events[0]
+        .reason
+        .as_deref()
+        .expect("falha tem motivo")
+        .contains("aguardando aprovação"));
+    fixture.assert_chain_valid(1).await;
+    fixture.cleanup().await;
+}
+
+/// Falha ao reler o estado após o trabalho é fail-closed: sem
+/// prova de que o funcionário segue apto, o resultado é retido
+/// como bloqueio, nunca aceito como executado.
+#[tokio::test]
+async fn falha_ao_reler_estado_retem_resultado() {
+    let fixture = Fixture::new("releitura-falha").await;
+    let pool = fixture.app.database().pool().clone();
+
+    let work_pool = pool.clone();
+    let result = execute_employee_work(
+        &pool,
+        INSTALLATION,
+        ACTOR,
+        &fixture.employee,
+        gateway_request("tarefa-releitura"),
+        &fixture.recorder,
+        async move {
+            work_pool.close().await;
+            Ok(WorkOutput {
+                value: 3,
+                payload_after: None,
+            })
+        },
+    )
+    .await;
+
+    let error = result.expect_err("sem reler o estado, o resultado é retido");
+    assert!(matches!(error, TinaError::PermissionDenied(_)), "{error}");
+    assert!(error.to_string().contains("indisponível"), "{error}");
+    fixture.cleanup().await;
+}
+
+/// Leitura da auditoria de agentes com sessão bloqueada: negada e
+/// registrada na trilha organizacional, como as leituras da trilha
+/// organizacional já faziam.
+#[tokio::test]
+async fn leitura_de_auditoria_com_sessao_bloqueada_registra_tentativa() {
+    let fixture = Fixture::new("leitura-bloqueada").await;
+    fixture.app.lock_owner().expect("lock owner");
+
+    let denied = fixture
+        .app
+        .owner_list_agent_audit_events(&fixture.employee, None, None, None, 50)
+        .await;
+    assert!(matches!(
+        denied.expect_err("sessão bloqueada nega a leitura"),
+        TinaError::Unauthorized(_)
+    ));
+    let denied_refusals = fixture
+        .app
+        .owner_list_agent_refusals(&fixture.employee, None, None, 50)
+        .await;
+    assert!(matches!(
+        denied_refusals.expect_err("sessão bloqueada nega a leitura de recusas"),
+        TinaError::Unauthorized(_)
+    ));
+
+    let attempts: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM organizational_audit_events \
+         WHERE entity_type = 'agent_audit' AND outcome = 'denied' AND entity_id = ? \
+         ORDER BY rowid",
+    )
+    .bind(&fixture.employee)
+    .fetch_all(fixture.app.database().pool())
+    .await
+    .expect("denied read attempts");
+    assert_eq!(
+        attempts,
+        vec!["audit_events_read", "audit_refusals_read"],
+        "tentativas negadas registradas"
+    );
+    fixture.cleanup().await;
+}
+
+/// Reinício do aplicativo: execução interrompida em `working`
+/// volta a `available` com origem `recovery` na inicialização, e
+/// funcionário suspenso permanece suspenso.
+#[tokio::test]
+async fn reinicio_recupera_execucao_interrompida_e_mantem_suspenso() {
+    let fixture = Fixture::new("reinicio").await;
+    fixture
+        .app
+        .owner_transition_employee_state(
+            &fixture.employee,
+            OperationalState::Working,
+            "Execução interrompida em teste",
+            None,
+        )
+        .await
+        .expect("enter working");
+    fixture
+        .app
+        .owner_transition_employee_state(
+            &fixture.supervisor,
+            OperationalState::Suspended,
+            "Suspensão em teste",
+            None,
+        )
+        .await
+        .expect("suspend supervisor");
+    assert_eq!(fixture.state().await, OperationalState::Working);
+
+    let restarted = crate::TinaApp::initialize_at(&fixture.path, INSTALLATION, ACTOR)
+        .await
+        .expect("restart app");
+    restarted
+        .unlock_owner_for_test()
+        .expect("restarted session");
+
+    let recovered = restarted
+        .owner_employee_operational_state(&fixture.employee)
+        .await
+        .expect("recovered state");
+    assert_eq!(recovered.state, OperationalState::Available);
+    assert_eq!(
+        recovered.last_transition.origin,
+        TransitionOrigin::Recovery,
+        "recuperação registrada com origem recovery"
+    );
+    let supervisor_state = restarted
+        .owner_employee_operational_state(&fixture.supervisor)
+        .await
+        .expect("supervisor state");
+    assert_eq!(
+        supervisor_state.state,
+        OperationalState::Suspended,
+        "recuperação nunca desbloqueia suspenso"
+    );
+
+    restarted.database().pool().close().await;
     fixture.cleanup().await;
 }

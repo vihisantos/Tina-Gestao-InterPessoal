@@ -13,9 +13,12 @@ e o diagnóstico mostrar que a diferença é **exclusivamente** de quebra de lin
 checksum com `SHA-384` sobre os bytes exatos do SQL; por isso o mesmo arquivo
 com `CRLF` e com `LF` produz hashes diferentes.
 
-O banco ativo da instalação atual (`%APPDATA%\tina\tina.db`) está consistente
-com os arquivos embutidos no executável e **não precisa ser reparado**. Não
-execute a ferramenta “por precaução”.
+O banco ativo da instalação atual (`%APPDATA%\tina\tina.db`) foi reparado
+anteriormente, com autorização explícita, para as versões `[1, 7, 8, 9, 10, 11]`.
+Ele **não precisa de novo reparo de checksum nesta etapa** e não foi alterado.
+Ao distribuir esta branch, ele precisará receber as migrations pendentes até
+o journal final 1..=32 + 34 + 35 pela inicialização normal; faça backup
+antes. Não execute a ferramenta “por precaução”.
 
 ## O que a inicialização faz
 
@@ -118,6 +121,80 @@ Migrations embutidas na versão final:
 | 9 | `009_organizational_audit_events.sql` |
 | 10 | `010_chat_sessions.sql` |
 | 11 | `011_audit_owner_context.sql` |
+| 12 | `012_audit_extended_owner_context.sql` |
+| 13 | `013_company_kind.sql` |
+| 14 | `014_chat_department_proposals.sql` |
+| 15 | `015_proactive_organization_proposals.sql` |
+| 16 | `016_chat_position_proposals.sql` |
+| 17 | `017_tool_app_grants.sql` |
+| 18 | `018_chat_contract_drafts.sql` |
+| 19 | `019_proposal_lifecycle.sql` |
+| 20 | `020_proposal_lifecycle_rh.sql` |
+| 21 | `021_tool_orchestration.sql` |
+| 22 | `022_skill_library.sql` |
+| 23 | `023_agent_model_profiles.sql` |
+| 24 | `024_employee_identity.sql` |
+| 25 | `025_agent_credentials.sql` |
+| 26 | `026_agent_audit.sql` |
+| 27 | `027_employee_permissoes.sql` |
+| 28 | `028_employee_prontuario.sql` |
+| 29 | `029_employee_memoria.sql` |
+| 30 | `030_employee_performance_reviews.sql` |
+| 31 | `031_employee_operational_state.sql` |
+| 32 | `032_agent_model_profiles.sql` |
+| 34 | `034_proposal_superseded_by_forward_fix.sql` |
+
+As versões 16, 17 e 18 vêm da PR #74; a 19 foi reservada pela PR #73 para não
+colidir com essa numeração. A 20 unifica o ciclo de vida das cinco famílias de
+propostas (departamento, organização, cargo, acesso a ferramentas e minuta).
+A 21 adiciona planos, etapas, dependências, resultados e o histórico de
+chamadas de ferramentas sem alterar tabelas já publicadas. As versões 22 a 31
+vêm das frentes já integradas na main (habilidades, perfis NVIDIA e
+funcionários) e a 32 é a guarda simétrica da 023 para o executor (ver
+`MIGRATION-023-032-AGENT-MODEL-PROFILES.md`). Nenhuma migration já publicada
+foi editada: todas são aditivas e forward-only. As migrations 019 e 020
+preservam a coluna legada `status` como espelho e tornam `lifecycle_status`
+a fonte autoritativa das propostas.
+
+A versão 33 fica vaga de propósito. A 034 é o forward-fix da decisão D3
+(opção B): a 020 foi mantida byte a byte como na cadeia original das PRs
+#73/#74 — cujo backfill gravava `superseded_by` nulo em cargo e, por uma
+subconsulta sem correlação, podia gravar a vencedora de outra sessão em
+acesso a ferramentas e minutas — e a correção entra somente na 034, que
+saneia os elos inválidos para a sucessora imediata da mesma instalação e
+sessão e instala gatilhos de validação permanentes. Bancos com journal
+parcial (por exemplo, só 001–012 + 022–031 da main) recebem 013–021, 032 e
+034 por gap-fill do migrator, sem troca de bytes de migration aplicada.
+
+## Cobertura automatizada de upgrade
+
+`src/tests/legacy_upgrade.rs` constrói bancos legados com as próprias SQLs
+incorporadas, limitando o `Migrator` até a versão desejada. Os testes cobrem:
+
+- upgrade de v1 preservando `employees.status`, `is_active`, tabelas de
+  histórico e integridade do banco;
+- upgrade de v12 com backfill de `companies.kind` e unicidade de organização
+  pessoal por instalação;
+- upgrade de v25 preservando apenas a proposta pendente mais recente como ativa
+  e marcando a anterior como `superseded`;
+- upgrade de v29 com backfill de `lifecycle_status` nas propostas de cargo,
+  acesso e minuta da PR #74, mantendo uma única proposta ativa por sessão e
+  aplicando as migrations 26 a 28 em bancos que já tinham a 29;
+- upgrade de v30 com criação aditiva das tabelas de plano e das colunas de
+  histórico `tool_call_id`/`tool_calls_json`, preservando conversas antigas;
+- backfill da 020 em múltiplas sessões sem elo `superseded_by` entre sessões;
+- forward-fix 034 reparando os elos quebrados gravados pela 020 original
+  (NULL e elos cruzados) e barrando novos elos inválidos por gatilho;
+- gap-fill a partir do journal da main (001–012 + 022–031) aplicando
+  013–021, 032 e 034 abaixo do máximo já aplicado, preservando os dados;
+- divergência apenas LF/CRLF: startup falha sem tocar no banco; a ferramenta
+  explícita cria backup verificado e repara somente o checksum;
+- divergência real de SQL: nem a inicialização nem a ferramenta explícita
+  reparam, e os dados permanecem intactos;
+- versão futura no journal e migration com `success = 0`: falha fechada, sem
+  backup e sem alteração.
+
+Nenhum teste apaga `tina.db`, WAL/SHM, TOML ou credenciais reais.
 
 ## Verificação rápida
 
@@ -125,5 +202,9 @@ Migrations embutidas na versão final:
 python -c "import os,sqlite3; p=os.path.join(os.environ['APPDATA'],'tina','tina.db'); c=sqlite3.connect('file:'+p.replace('\\\\','/')+'?mode=ro',uri=True); print(c.execute('PRAGMA integrity_check').fetchone()[0]); print(c.execute('SELECT version FROM _sqlx_migrations ORDER BY version').fetchall())"
 ```
 
-Se retornar `ok` e as versões `1..11`, o banco está consistente e não deve ser
-modificado.
+Nesta branch o journal esperado é `1..12,23..31`. Se retornar `ok` com esse
+conjunto, o banco está consistente e não deve ser modificado. Bancos que ainda
+estão em `1..11` devem ser atualizados pela inicialização normal, com backup.
+Um journal em `1..12,23..25` ou `1..12,23..25,29` recebe as migrations
+restantes de forma aditiva, sem apagar dados. A recuperação do checksum histórico da `001_initial.sql` não faz
+parte desta branch e exige autorização explícita e diagnóstico separado.

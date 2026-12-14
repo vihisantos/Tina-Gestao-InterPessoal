@@ -8,7 +8,9 @@ mod audit;
 mod chat;
 mod employee;
 mod employee_memory;
+mod employee_runtime_profile;
 mod hierarchy;
+mod legacy_upgrade;
 mod operational_state;
 mod organizational;
 mod owner_auth;
@@ -17,3 +19,5 @@ mod professional_records;
 mod skill_library;
 
 mod migration_repair;
+mod orchestration;
+mod pilha_b_035;

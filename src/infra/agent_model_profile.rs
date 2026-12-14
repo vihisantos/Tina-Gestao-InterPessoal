@@ -258,6 +258,36 @@ impl<'a> AgentModelProfileRepository<'a> {
         .fetch_optional(self.pool)
         .await?;
 
-        Ok(row)
+        // F9: o catálogo conhecido também é imposto na execução, não só na
+        // aprovação — um modelo removido do catálogo deixa de ser executável
+        // mesmo que a view ainda retorne o perfil.
+        Ok(row.filter(|profile| validate_nvidia_model_id(&profile.nvidia_model_id).is_ok()))
+    }
+
+    /// Indica se o funcionário já possui algum perfil aprovado no contexto
+    /// autenticado, mesmo que a view fail-closed o exclua hoje. Usado apenas
+    /// para diagnosticar a negação: `true` significa que uma aprovação
+    /// anterior existe, mas deixou de ser compatível com o cargo ou a
+    /// organização atual; `false` significa que nunca houve aprovação.
+    pub async fn has_any_profile_for_employee(
+        &self,
+        installation_id: &str,
+        owner_uuid: &str,
+        employee_id: &str,
+    ) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM agent_model_profiles
+            WHERE employee_id = ? AND installation_id = ? AND owner_uuid = ?
+            "#,
+        )
+        .bind(employee_id)
+        .bind(installation_id)
+        .bind(owner_uuid)
+        .fetch_one(self.pool)
+        .await?;
+
+        Ok(count > 0)
     }
 }

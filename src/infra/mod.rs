@@ -3,6 +3,8 @@
 pub mod agent_audit_chain;
 pub mod agent_credentials;
 mod agent_crypto;
+/// Gateway de execução auditada de trabalho de agentes (#56 + #61).
+pub mod agent_execution;
 mod agent_model_profile;
 mod agent_permissions;
 mod assignment;

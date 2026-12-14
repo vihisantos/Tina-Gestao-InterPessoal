@@ -32,6 +32,20 @@ pub struct ModelEvaluation {
     pub cost: Option<f64>,
 }
 
+/// Lê a chave NVIDIA do cofre da instalação, sem expor a chave a
+/// chamadores fora do caminho de inferência.
+pub(super) fn evaluation_key_for(installation_id: &str) -> Result<String> {
+    let entry = keyring::Entry::new("Tina.NVIDIA", installation_id)
+        .map_err(|_| TinaError::Inference("cofre NVIDIA indisponível".into()))?;
+    let key = entry
+        .get_password()
+        .map_err(|_| TinaError::Inference("configure a chave NVIDIA".into()))?;
+    if key.is_empty() {
+        return Err(TinaError::Inference("configure a chave NVIDIA".into()));
+    }
+    Ok(key)
+}
+
 pub(super) fn client(base: &str, timeout: u64) -> Result<reqwest::Client> {
     if base != BASE {
         return Err(TinaError::Config("endpoint NVIDIA não autorizado".into()));
@@ -162,15 +176,7 @@ pub(super) async fn complete(
 impl crate::TinaApp {
     #[cfg(windows)]
     pub(crate) fn evaluation_key(&self) -> Result<String> {
-        let entry = keyring::Entry::new("Tina.NVIDIA", &self.config.installation_id)
-            .map_err(|_| TinaError::Inference("cofre NVIDIA indisponível".into()))?;
-        let key = entry
-            .get_password()
-            .map_err(|_| TinaError::Inference("configure a chave NVIDIA".into()))?;
-        if key.is_empty() {
-            return Err(TinaError::Inference("configure a chave NVIDIA".into()));
-        }
-        Ok(key)
+        evaluation_key_for(&self.config.installation_id)
     }
 
     /// Consulta o catálogo real sem expor credenciais.

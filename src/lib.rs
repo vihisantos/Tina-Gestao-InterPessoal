@@ -2308,6 +2308,189 @@ impl TinaApp {
             .await
     }
 
+    /// Lista eventos de auditoria assinados de um funcionário
+    /// (issue #56), do mais recente ao mais antigo.
+    ///
+    /// Escopo sempre aplicado (instalação + funcionário resolvido
+    /// nela); `outcome` aceita `executed`, `denied` ou `failed` e o
+    /// período aceita datas `AAAA-MM-DD` ou instantes UTC.
+    pub async fn owner_list_agent_audit_events(
+        &self,
+        employee_id: &str,
+        outcome: Option<&str>,
+        occurred_from: Option<&str>,
+        occurred_to: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<infra::agent_audit_chain::AuditEventRecord>> {
+        self.require_owner(Operation::Read)?;
+        self.owner_employee_company_id(employee_id).await?;
+        let events = infra::agent_audit_chain::list_events(
+            self.database.pool(),
+            &self.config.installation_id,
+            &infra::agent_audit_chain::AuditEventFilter {
+                employee_id: Some(employee_id.to_string()),
+                outcome: outcome.map(str::to_string),
+                task_id: None,
+                occurred_from: occurred_from.map(str::to_string),
+                occurred_to: occurred_to.map(str::to_string),
+                limit,
+            },
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(events)
+    }
+
+    /// Lista somente as recusas assinadas de um funcionário
+    /// (`outcome = 'denied'`), separadamente das execuções (#56).
+    pub async fn owner_list_agent_refusals(
+        &self,
+        employee_id: &str,
+        occurred_from: Option<&str>,
+        occurred_to: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<infra::agent_audit_chain::AuditEventRecord>> {
+        self.require_owner(Operation::Read)?;
+        self.owner_employee_company_id(employee_id).await?;
+        let refusals = infra::agent_audit_chain::list_refusals(
+            self.database.pool(),
+            &self.config.installation_id,
+            &infra::agent_audit_chain::AuditEventFilter {
+                employee_id: Some(employee_id.to_string()),
+                outcome: None,
+                task_id: None,
+                occurred_from: occurred_from.map(str::to_string),
+                occurred_to: occurred_to.map(str::to_string),
+                limit,
+            },
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(refusals)
+    }
+
+    /// Verifica as cadeias de auditoria assinadas de um funcionário
+    /// contra as âncoras do cofre Windows (#56).
+    pub async fn owner_verify_agent_audit_history(
+        &self,
+        employee_id: &str,
+    ) -> Result<infra::agent_audit_chain::AuditHistoryVerification> {
+        self.require_owner(Operation::Read)?;
+        self.owner_employee_company_id(employee_id).await?;
+        #[cfg(target_os = "windows")]
+        {
+            let verification = infra::agent_audit_chain::verify_employee_history(
+                self.database.pool(),
+                &self.config.installation_id,
+                employee_id,
+                &infra::agent_audit_chain::WindowsAnchorStore,
+            )
+            .await?;
+            self.require_owner(Operation::Read)?;
+            Ok(verification)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err(TinaError::Auth(
+                "verificação com âncora requer o cofre Windows".into(),
+            ))
+        }
+    }
+
+    /// Verificação de cadeia com âncoras injetadas (testes em bancos
+    /// descartáveis); produção usa
+    /// [`Self::owner_verify_agent_audit_history`].
+    #[cfg(test)]
+    pub(crate) async fn verify_agent_audit_history_with(
+        &self,
+        employee_id: &str,
+        anchors: &dyn infra::agent_audit_chain::AnchorStore,
+    ) -> Result<infra::agent_audit_chain::AuditHistoryVerification> {
+        self.require_owner(Operation::Read)?;
+        self.owner_employee_company_id(employee_id).await?;
+        infra::agent_audit_chain::verify_employee_history(
+            self.database.pool(),
+            &self.config.installation_id,
+            employee_id,
+            anchors,
+        )
+        .await
+    }
+
+    /// Exige sessão desbloqueada para escrita de credencial de
+    /// agente, registrando a tentativa negada na trilha.
+    async fn require_owner_credential_write(&self, employee_id: &str, action: &str) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "agent_credential",
+                employee_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Provisiona a credencial de assinatura de um funcionário
+    /// (#55): gera o par Ed25519, guarda a chave privada no cofre
+    /// Windows e registra a pública. Sem credencial ativa, o
+    /// funcionário não executa trabalho auditado.
+    pub async fn owner_provision_employee_credential(&self, employee_id: &str) -> Result<String> {
+        self.require_owner_credential_write(employee_id, "credential_provision")
+            .await?;
+        self.owner_employee_company_id(employee_id).await?;
+        #[cfg(target_os = "windows")]
+        {
+            infra::agent_credentials::provision_credential(self.database.pool(), employee_id).await
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err(TinaError::Auth(
+                "provisionamento de credencial requer o cofre Windows".into(),
+            ))
+        }
+    }
+
+    /// Revoga permanentemente a credencial ativa de um funcionário
+    /// (#55). O funcionário perde a capacidade de assinar e de
+    /// executar trabalho auditado de imediato; o histórico já
+    /// assinado continua verificável.
+    pub async fn owner_revoke_employee_credential(&self, employee_id: &str) -> Result<()> {
+        self.require_owner_credential_write(employee_id, "credential_revoke")
+            .await?;
+        self.owner_employee_company_id(employee_id).await?;
+        let credential = infra::agent_credentials::active_credential_for_employee(
+            self.database.pool(),
+            employee_id,
+        )
+        .await?
+        .ok_or_else(|| TinaError::Validation("funcionário sem credencial ativa".into()))?;
+        infra::agent_credentials::revoke_credential(self.database.pool(), &credential.id).await
+    }
+
+    /// Estado da credencial de assinatura de um funcionário (#55),
+    /// sem expor material de chave.
+    pub async fn owner_employee_credential_status(
+        &self,
+        employee_id: &str,
+    ) -> Result<Option<infra::agent_credentials::EmployeeCredentialStatus>> {
+        self.require_owner(Operation::Read)?;
+        self.owner_employee_company_id(employee_id).await?;
+        let status = infra::agent_credentials::credential_status_for_employee(
+            self.database.pool(),
+            &self.config.installation_id,
+            employee_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(status)
+    }
+
     /// Lista eventos de auditoria organizacionais para a instalação.
     /// Filtra por empresa, se especificado. Requer sessão de proprietário ativa.
     pub async fn owner_audit_events(

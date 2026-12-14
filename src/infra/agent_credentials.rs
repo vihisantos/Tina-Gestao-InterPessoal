@@ -129,6 +129,48 @@ pub async fn active_credential_for_employee(
     row.map(|row| credential_from_row(&row)).transpose()
 }
 
+/// Estado público da credencial de um funcionário, para revisão do
+/// proprietário. Nunca expõe material de chave.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmployeeCredentialStatus {
+    /// Identidade da credencial mais recente do funcionário.
+    pub credential_id: String,
+    /// `true` quando a credencial pode assinar (não revogada).
+    pub active: bool,
+}
+
+/// Estado da credencial do funcionário dentro da instalação.
+///
+/// Retorna a credencial ativa quando existe; senão, a revogada mais
+/// recente; `None` quando o funcionário nunca teve credencial.
+/// Funcionário de outra instalação é indistinguível de inexistente.
+pub async fn credential_status_for_employee(
+    pool: &SqlitePool,
+    installation_id: &str,
+    employee_id: &str,
+) -> Result<Option<EmployeeCredentialStatus>> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT c.id, c.revoked_at FROM agent_credentials c \
+         JOIN employees e ON e.id = c.employee_id \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies co ON co.id = d.company_id \
+         WHERE c.employee_id = ? AND co.installation_id = ? \
+         ORDER BY (c.revoked_at IS NULL) DESC, c.rowid DESC LIMIT 1",
+    )
+    .bind(employee_id)
+    .bind(installation_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(
+        row.map(|(credential_id, revoked_at)| EmployeeCredentialStatus {
+            credential_id,
+            active: revoked_at.is_none(),
+        }),
+    )
+}
+
 /// Provisiona uma credencial completa no Windows: gera o par de chaves,
 /// guarda a chave privada no cofre e registra a chave pública.
 ///

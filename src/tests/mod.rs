@@ -2,6 +2,7 @@
 
 mod agent_audit_chain;
 mod agent_credentials;
+mod agent_execution;
 mod agent_model_profiles;
 mod assignment;
 mod audit;

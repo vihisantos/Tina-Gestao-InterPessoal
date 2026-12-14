@@ -1950,6 +1950,257 @@ impl TinaApp {
         Ok(entries)
     }
 
+    /// Exige sessão desbloqueada para escrita de avaliações
+    /// profissionais, registrando a tentativa negada na trilha de
+    /// auditoria (padrão de `require_owner_memory_write`).
+    async fn require_owner_performance_write(&self, employee_id: &str, action: &str) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "performance_review",
+                employee_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve o escopo de uma avaliação para o caminho do
+    /// proprietário: a avaliação precisa pertencer ao funcionário, à
+    /// empresa resolvida dele e à instalação. Divergência retorna
+    /// erro de validação genérico, sem vazar a existência da
+    /// avaliação em outro escopo.
+    async fn performance_review_in_scope(
+        &self,
+        employee_id: &str,
+        review_id: &str,
+    ) -> Result<(String, infra::PerformanceReview)> {
+        let company_id = self.employee_company_id(employee_id).await?;
+        let review = infra::PerformanceReviewRepository::new(self.database.pool())
+            .get(review_id, &self.config.installation_id)
+            .await?
+            .filter(|review| review.employee_id == employee_id && review.company_id == company_id)
+            .ok_or_else(|| {
+                TinaError::Validation("avaliação não localizada para este funcionário".to_string())
+            })?;
+        Ok((company_id, review))
+    }
+
+    /// Cria um rascunho de avaliação profissional para um funcionário
+    /// (issue #60). O rascunho só vira registro após evidências,
+    /// critérios e conclusão com revisão do proprietário.
+    ///
+    /// A proveniência não é forjável por este caminho: o avaliador
+    /// gravado é sempre o proprietário (`ReviewerType::Owner` +
+    /// `owner_uuid` da configuração). Rascunhos da Tina Central ou
+    /// de superior terão caminhos próprios futuros.
+    pub async fn owner_create_performance_review(
+        &self,
+        employee_id: &str,
+        draft: crate::core::performance::ValidatedReviewDraft,
+    ) -> Result<infra::PerformanceReview> {
+        self.require_owner_performance_write(employee_id, "performance_create")
+            .await?;
+        let company_id = self.employee_company_id(employee_id).await?;
+        infra::PerformanceReviewRepository::new(self.database.pool())
+            .create_draft(infra::NewPerformanceReview {
+                installation_id: &self.config.installation_id,
+                company_id: &company_id,
+                employee_id,
+                period_start: &draft.period_start,
+                period_end: &draft.period_end,
+                reviewer_type: infra::ReviewerType::Owner,
+                reviewer_id: &self.config.owner_uuid,
+                outcome: draft.outcome,
+                summary: &draft.summary,
+            })
+            .await
+    }
+
+    /// Adiciona uma evidência referenciada a um rascunho de avaliação
+    /// do funcionário.
+    pub async fn owner_add_performance_evidence(
+        &self,
+        employee_id: &str,
+        review_id: &str,
+        evidence: crate::core::performance::ValidatedEvidence,
+    ) -> Result<infra::ReviewEvidence> {
+        self.require_owner_performance_write(employee_id, "performance_add_evidence")
+            .await?;
+        self.performance_review_in_scope(employee_id, review_id)
+            .await?;
+        infra::PerformanceReviewRepository::new(self.database.pool())
+            .add_evidence(
+                review_id,
+                &self.config.installation_id,
+                infra::NewReviewEvidence {
+                    evidence_kind: evidence.evidence_kind,
+                    evidence_ref: &evidence.evidence_ref,
+                    description: &evidence.description,
+                    occurred_at: evidence.occurred_at.as_deref(),
+                },
+            )
+            .await
+    }
+
+    /// Adiciona um critério estruturado a um rascunho de avaliação do
+    /// funcionário.
+    pub async fn owner_add_performance_criterion(
+        &self,
+        employee_id: &str,
+        review_id: &str,
+        criterion: crate::core::performance::ValidatedCriterion,
+    ) -> Result<infra::ReviewCriterion> {
+        self.require_owner_performance_write(employee_id, "performance_add_criterion")
+            .await?;
+        self.performance_review_in_scope(employee_id, review_id)
+            .await?;
+        infra::PerformanceReviewRepository::new(self.database.pool())
+            .add_criterion(
+                review_id,
+                &self.config.installation_id,
+                infra::NewReviewCriterion {
+                    criterion_key: &criterion.criterion_key,
+                    verdict: criterion.verdict,
+                    justification: &criterion.justification,
+                },
+            )
+            .await
+    }
+
+    /// Conclui um rascunho de avaliação com a revisão do
+    /// proprietário. Rascunhos de supersessão concluem pela
+    /// supersessão (a versão anterior sai das vigentes na mesma
+    /// operação); os demais, pela conclusão comum. O repositório
+    /// exige ao menos uma evidência e um critério.
+    pub async fn owner_complete_performance_review(
+        &self,
+        employee_id: &str,
+        review_id: &str,
+    ) -> Result<infra::PerformanceReview> {
+        self.require_owner_performance_write(employee_id, "performance_complete")
+            .await?;
+        let (_, review) = self
+            .performance_review_in_scope(employee_id, review_id)
+            .await?;
+        let repo = infra::PerformanceReviewRepository::new(self.database.pool());
+        if review.supersedes_id.is_some() {
+            repo.complete_supersession(
+                review_id,
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+            )
+            .await
+        } else {
+            repo.complete(
+                review_id,
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+            )
+            .await
+        }
+    }
+
+    /// Cria um rascunho de supersessão que corrige uma avaliação
+    /// concluída, com motivo obrigatório. A versão atual continua
+    /// vigente até o novo rascunho ser lastreado e concluído.
+    pub async fn owner_supersede_performance_review(
+        &self,
+        employee_id: &str,
+        review_id: &str,
+        reason: &str,
+        draft: crate::core::performance::ValidatedReviewDraft,
+    ) -> Result<infra::PerformanceReview> {
+        self.require_owner_performance_write(employee_id, "performance_supersede")
+            .await?;
+        let reason = crate::core::performance::validate_supersession_reason(reason)
+            .map_err(TinaError::Validation)?;
+        let (company_id, _) = self
+            .performance_review_in_scope(employee_id, review_id)
+            .await?;
+        infra::PerformanceReviewRepository::new(self.database.pool())
+            .supersede(
+                review_id,
+                &self.config.installation_id,
+                reason,
+                infra::NewPerformanceReview {
+                    installation_id: &self.config.installation_id,
+                    company_id: &company_id,
+                    employee_id,
+                    period_start: &draft.period_start,
+                    period_end: &draft.period_end,
+                    reviewer_type: infra::ReviewerType::Owner,
+                    reviewer_id: &self.config.owner_uuid,
+                    outcome: draft.outcome,
+                    summary: &draft.summary,
+                },
+            )
+            .await
+    }
+
+    /// Lista o histórico completo de avaliações de um funcionário
+    /// (rascunhos, vigentes e substituídas).
+    pub async fn owner_list_performance_reviews(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<infra::PerformanceReview>> {
+        self.require_owner(Operation::Read)?;
+        self.employee_company_id(employee_id).await?;
+        let reviews = infra::PerformanceReviewRepository::new(self.database.pool())
+            .list_history(employee_id, &self.config.installation_id)
+            .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(reviews)
+    }
+
+    /// Detalha uma avaliação do funcionário com seus critérios e
+    /// evidências, exigindo o escopo exato (funcionário + empresa +
+    /// instalação).
+    pub async fn owner_performance_review_detail(
+        &self,
+        employee_id: &str,
+        review_id: &str,
+    ) -> Result<crate::core::performance::PerformanceReviewDetail> {
+        self.require_owner(Operation::Read)?;
+        let (_, review) = self
+            .performance_review_in_scope(employee_id, review_id)
+            .await?;
+        let repo = infra::PerformanceReviewRepository::new(self.database.pool());
+        let criteria = repo
+            .list_criteria(review_id, &self.config.installation_id)
+            .await?;
+        let evidence = repo
+            .list_evidence(review_id, &self.config.installation_id)
+            .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(crate::core::performance::PerformanceReviewDetail {
+            review,
+            criteria,
+            evidence,
+        })
+    }
+
+    /// Conta os resultados das avaliações vigentes de um funcionário
+    /// (métrica verificável: recusa legítima é contada separadamente
+    /// de falha).
+    pub async fn owner_performance_outcome_counts(
+        &self,
+        employee_id: &str,
+    ) -> Result<infra::OutcomeCounts> {
+        self.require_owner(Operation::Read)?;
+        self.employee_company_id(employee_id).await?;
+        let counts = infra::PerformanceReviewRepository::new(self.database.pool())
+            .outcome_counts(employee_id, &self.config.installation_id)
+            .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(counts)
+    }
+
     /// Resolve a empresa de um funcionário dentro da instalação.
     async fn owner_employee_company_id(&self, employee_id: &str) -> Result<String> {
         let company_id: Option<String> = sqlx::query_scalar(

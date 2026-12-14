@@ -63,6 +63,11 @@
     <p class="memory-link"><a href="/admin/memory">Abrir a memória profissional →</a></p>
 </Card>
 
+<Card title="Avaliações profissionais">
+    <p class="meta">Avaliações por período com evidências e critérios: rascunhe, conclua com a sua revisão e corrija com nova versão.</p>
+    <p class="memory-link"><a href="/admin/performance">Abrir as avaliações profissionais →</a></p>
+</Card>
+
 <style>
     .memory-link { margin: 4px 0 0; }
     .memory-link a { color: var(--tina-pink-deep); font-weight: 600; text-decoration: none; }

@@ -1,5 +1,11 @@
 //! Execução experimental de um funcionário, iniciada diretamente pelo proprietário.
 //! A única ferramenta executável nesta etapa é leitura de cargos do próprio departamento.
+//!
+//! Toda execução passa pelo gateway auditado
+//! ([`super::agent_execution`]): gate de estado operacional (#61),
+//! credencial de assinatura ativa (#55), transição do executor e
+//! evento assinado `executed`/`denied`/`failed` (#56). Funcionário
+//! suspenso ou sem credencial não executa nada.
 
 use crate::core::authorization::{
     Actor, ActorContext, AuthorizationPolicy, Operation, ResourceScope,
@@ -91,9 +97,195 @@ pub struct EmployeeRun {
     pub inference_ms: u64,
 }
 
+/// Trabalho da execução experimental: inferência NIM e a ferramenta
+/// de leitura de cargos, com as revalidações de escopo, sessão e
+/// perfil do caminho original. Só roda dentro do gateway auditado:
+/// o futuro é preguiçoso e nenhum efeito acontece antes do gate.
+#[allow(clippy::too_many_arguments)]
+async fn run_work<F, Fut>(
+    app: &crate::TinaApp,
+    employee: &str,
+    task: &str,
+    profile: &super::ApprovedAgentModelProfile,
+    marker: Option<std::time::Instant>,
+    complete: &mut F,
+) -> Result<super::agent_execution::WorkOutput<EmployeeRun>>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<(Value, u64)>>,
+{
+    let pool = app.database.pool();
+    let installation = &app.config.installation_id;
+    let model = profile.nvidia_model_id.clone();
+    let check_session = || {
+        app.require_owner(Operation::Write)?;
+        if marker != app.owner_access.session_marker()? {
+            return Err(TinaError::Unauthorized("sessão alterada".into()));
+        }
+        Ok(())
+    };
+    // F12: o perfil é re-resolvido antes da ferramenta e antes da
+    // entrega; uma nova aprovação concorrente (revisão/modelo
+    // diferentes) aborta a execução em vez de concluir com o modelo
+    // antigo.
+    let ensure_profile = |current: Option<super::ApprovedAgentModelProfile>| {
+        if current.as_ref() != Some(profile) {
+            return Err(TinaError::Unauthorized(
+                "perfil NVIDIA alterado durante a execução".into(),
+            ));
+        }
+        Ok(())
+    };
+
+    let initial = scope(pool, installation, employee).await?;
+    let actor = context(installation, employee, &initial);
+    let can_read = match super::tool_access::check_employee_tool(
+        pool,
+        &actor,
+        &initial.company_id,
+        &initial.department_id,
+        LIST,
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(TinaError::PermissionDenied(_)) => false,
+        Err(error) => return Err(error),
+    };
+    let mut messages = vec![
+        json!({"role":"system","content":"Você é um funcionário IA da Tina executando uma tarefa pontual do proprietário. Responda no seu papel e não invente ferramentas ou resultados. Não possui autoridade administrativa. Não execute ações externas. Se não houver dados, informe."}),
+        json!({"role":"user","content":format!("Nome cadastrado: {}. Cargo: {}. Tarefa do proprietário: {}",initial.name,initial.position,task)}),
+    ];
+    let mut payload =
+        json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false});
+    if can_read {
+        payload["tools"] = json!([{"type":"function","function":{"name":LIST,"description":"Consulta até 50 cargos ativos do próprio departamento.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}]);
+        payload["tool_choice"] = json!("auto");
+    }
+    check_session()?;
+    let (mut output, mut inference_ms) = complete(payload).await?;
+    check_session()?;
+    if scope(pool, installation, employee).await? != initial {
+        return Err(TinaError::Unauthorized(
+            "escopo do funcionário alterado".into(),
+        ));
+    }
+    ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
+    let mut used = None;
+    if output
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        == Some("tool_calls")
+    {
+        let calls = output
+            .pointer("/choices/0/message/tool_calls")
+            .and_then(Value::as_array)
+            .ok_or_else(|| TinaError::ToolError("chamada inválida".into()))?;
+        if !can_read
+            || calls.len() != 1
+            || calls[0].pointer("/function/name").and_then(Value::as_str) != Some(LIST)
+        {
+            return Err(TinaError::PermissionDenied(
+                "ferramenta não habilitada".into(),
+            ));
+        }
+        let id = calls[0]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .ok_or_else(|| TinaError::ToolError("identificador inválido".into()))?;
+        let args = calls[0]
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() <= 128)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .ok_or_else(|| TinaError::ToolError("argumentos inválidos".into()))?;
+        let result = read_positions(pool, &actor, &initial, &args).await?;
+        check_session()?;
+        sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'tool',?,'list_positions','success','employee',?,?)")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
+            .bind(employee).bind(employee).bind(json!({"initiated_by":app.config.owner_uuid,"arguments":args,"result":result}).to_string())
+            .execute(pool).await?;
+        messages.push(json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":LIST,"arguments":"{}"}}]}));
+        messages.push(json!({"role":"tool","tool_call_id":id,"content":result.to_string()}));
+        super::tool_access::check_employee_tool(
+            pool,
+            &actor,
+            &initial.company_id,
+            &initial.department_id,
+            LIST,
+        )
+        .await?;
+        check_session()?;
+        ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
+        let (final_output, elapsed) = complete(
+            json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false}),
+        )
+        .await?;
+        output = final_output;
+        inference_ms = inference_ms.saturating_add(elapsed);
+        used = Some(LIST.to_owned());
+    }
+    check_session()?;
+    if scope(pool, installation, employee).await? != initial {
+        return Err(TinaError::Unauthorized(
+            "escopo do funcionário alterado".into(),
+        ));
+    }
+    ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
+    if used.is_some() {
+        super::tool_access::check_employee_tool(
+            pool,
+            &actor,
+            &initial.company_id,
+            &initial.department_id,
+            LIST,
+        )
+        .await?;
+    }
+    if output
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        != Some("stop")
+    {
+        return Err(TinaError::Inference(
+            "resposta do funcionário incompleta".into(),
+        ));
+    }
+    let answer = output
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && s.len() <= 32_768)
+        .ok_or_else(|| TinaError::Inference("resposta inválida".into()))?
+        .to_owned();
+    sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'employee',?,'experimental_run','success','owner',?,?)")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
+        .bind(employee).bind(&app.config.owner_uuid)
+        .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms}).to_string())
+        .execute(pool).await?;
+    Ok(super::agent_execution::WorkOutput {
+        value: EmployeeRun {
+            answer: answer.clone(),
+            model: model.clone(),
+            tool: used.clone(),
+            inference_ms,
+        },
+        payload_after: Some(json!({
+            "answer": answer,
+            "tool": used,
+            "inference_ms": inference_ms,
+        })),
+    })
+}
+
 impl crate::TinaApp {
     /// Executa uma tarefa isolada para funcionário ativo, mediante ação do proprietário.
     /// Não concede acesso, não contrata e não permite ferramentas administrativas.
+    ///
+    /// A execução passa pelo gateway auditado (#56 + #61): gate de
+    /// estado operacional, credencial de assinatura ativa, transição
+    /// do executor e evento assinado `executed`/`denied`/`failed`.
+    /// Funcionário suspenso, sem credencial ou sem perfil aprovado
+    /// não executa nada — a recusa fica registrada.
     pub async fn owner_run_employee(&self, employee: &str, task: &str) -> Result<EmployeeRun> {
         self.require_owner(Operation::Write)?;
         if task.trim().is_empty() || task.len() > 4000 {
@@ -110,189 +302,148 @@ impl crate::TinaApp {
                 .chat_generation
                 .try_lock()
                 .map_err(|_| TinaError::Other("já existe uma geração ativa".into()))?;
-            let marker = self.owner_access.session_marker()?;
-            let check_session = || {
-                self.require_owner(Operation::Write)?;
-                if marker != self.owner_access.session_marker()? {
-                    return Err(TinaError::Unauthorized("sessão alterada".into()));
-                }
-                Ok(())
-            };
-            let pool = self.database.pool();
-            let installation = &self.config.installation_id;
-            let initial = scope(pool, installation, employee).await?;
-            let actor = context(installation, employee, &initial);
-            // O modelo executável vem somente do perfil aprovado no escopo
-            // autenticado (instalação + owner), nunca de `employees.model_config`.
-            let profile = match self.approved_agent_model_for_employee(employee).await? {
-                Some(profile) => profile,
-                None => {
-                    // Falha fechada com diagnóstico: sem nenhum perfil no
-                    // contexto, o funcionário nunca foi aprovado; com perfil
-                    // existente fora da view, transferência ou mudança
-                    // organizacional invalidou a aprovação anterior e uma
-                    // nova aprovação é exigida.
-                    let reapprovable = super::AgentModelProfileRepository::new(pool)
-                        .has_any_profile_for_employee(
-                            installation,
-                            &self.config.owner_uuid,
-                            employee,
-                        )
-                        .await?;
-                    return Err(TinaError::Unauthorized(if reapprovable {
-                        "perfil NVIDIA aprovado anteriormente não é mais compatível com o cargo ou a organização atual do funcionário; requer nova aprovação do proprietário".into()
-                    } else {
-                        "nenhum perfil NVIDIA aprovado para o funcionário nesta instalação; requer aprovação do proprietário".into()
-                    }));
+            // Cliente e chave nascem preguiçosamente na primeira
+            // inferência: recusas anteriores (perfil, estado,
+            // credencial) não dependem do cofre NVIDIA configurado.
+            let inference =
+                std::sync::Arc::new(std::sync::Mutex::new(None::<(reqwest::Client, String)>));
+            let installation_id = self.config.installation_id.clone();
+            let base_url = self.config.nvidia.base_url.clone();
+            let timeout = self.config.nvidia.timeout_seconds;
+            let complete = move |payload: Value| {
+                let inference = inference.clone();
+                let installation_id = installation_id.clone();
+                let base_url = base_url.clone();
+                async move {
+                    let (client, key) = {
+                        let mut guard = inference.lock().map_err(|_| {
+                            TinaError::Other("estado de inferência indisponível".into())
+                        })?;
+                        if guard.is_none() {
+                            let key =
+                                super::nvidia_evaluation::evaluation_key_for(&installation_id)?;
+                            let client = super::nvidia_evaluation::client(&base_url, timeout)?;
+                            *guard = Some((client, key));
+                        }
+                        guard.clone().expect("inferência inicializada")
+                    };
+                    super::nvidia_evaluation::complete(&client, &key, payload).await
                 }
             };
-            let model = profile.nvidia_model_id.clone();
-            // F12: o perfil é re-resolvido antes da ferramenta e antes da
-            // entrega; uma nova aprovação concorrente (revisão/modelo
-            // diferentes) aborta a execução em vez de concluir com o modelo
-            // antigo.
-            let ensure_profile = |current: Option<super::ApprovedAgentModelProfile>| {
-                if current.as_ref() != Some(&profile) {
-                    return Err(TinaError::Unauthorized(
-                        "perfil NVIDIA alterado durante a execução".into(),
-                    ));
-                }
-                Ok(())
-            };
-            let can_read = match super::tool_access::check_employee_tool(
-                pool,
-                &actor,
-                &initial.company_id,
-                &initial.department_id,
-                LIST,
+            self.run_employee_with(
+                employee,
+                task,
+                &super::agent_execution::VaultAuditRecorder,
+                complete,
             )
             .await
-            {
-                Ok(()) => true,
-                Err(TinaError::PermissionDenied(_)) => false,
-                Err(error) => return Err(error),
-            };
-            let key = self.evaluation_key()?;
-            let client = super::nvidia_evaluation::client(
-                &self.config.nvidia.base_url,
-                self.config.nvidia.timeout_seconds,
-            )?;
-            let mut messages = vec![
-                json!({"role":"system","content":"Você é um funcionário IA da Tina executando uma tarefa pontual do proprietário. Responda no seu papel e não invente ferramentas ou resultados. Não possui autoridade administrativa. Não execute ações externas. Se não houver dados, informe."}),
-                json!({"role":"user","content":format!("Nome cadastrado: {}. Cargo: {}. Tarefa do proprietário: {}",initial.name,initial.position,task)}),
-            ];
-            let mut payload =
-                json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false});
-            if can_read {
-                payload["tools"] = json!([{"type":"function","function":{"name":LIST,"description":"Consulta até 50 cargos ativos do próprio departamento.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}]);
-                payload["tool_choice"] = json!("auto");
-            }
-            check_session()?;
-            let (mut output, mut inference_ms) =
-                super::nvidia_evaluation::complete(&client, &key, payload).await?;
-            check_session()?;
-            if scope(pool, installation, employee).await? != initial {
-                return Err(TinaError::Unauthorized(
-                    "escopo do funcionário alterado".into(),
-                ));
-            }
-            ensure_profile(self.approved_agent_model_for_employee(employee).await?)?;
-            let mut used = None;
-            if output
-                .pointer("/choices/0/finish_reason")
-                .and_then(Value::as_str)
-                == Some("tool_calls")
-            {
-                let calls = output
-                    .pointer("/choices/0/message/tool_calls")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| TinaError::ToolError("chamada inválida".into()))?;
-                if !can_read
-                    || calls.len() != 1
-                    || calls[0].pointer("/function/name").and_then(Value::as_str) != Some(LIST)
-                {
-                    return Err(TinaError::PermissionDenied(
-                        "ferramenta não habilitada".into(),
-                    ));
-                }
-                let id = calls[0]["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && id.len() <= 256)
-                    .ok_or_else(|| TinaError::ToolError("identificador inválido".into()))?;
-                let args = calls[0]
-                    .pointer("/function/arguments")
-                    .and_then(Value::as_str)
-                    .filter(|s| s.len() <= 128)
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                    .ok_or_else(|| TinaError::ToolError("argumentos inválidos".into()))?;
-                let result = read_positions(pool, &actor, &initial, &args).await?;
-                check_session()?;
-                sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'tool',?,'list_positions','success','employee',?,?)")
-                    .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
-                    .bind(employee).bind(employee).bind(json!({"initiated_by":self.config.owner_uuid,"arguments":args,"result":result}).to_string())
-                    .execute(pool).await?;
-                messages.push(json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":LIST,"arguments":"{}"}}]}));
-                messages
-                    .push(json!({"role":"tool","tool_call_id":id,"content":result.to_string()}));
-                super::tool_access::check_employee_tool(
-                    pool,
-                    &actor,
-                    &initial.company_id,
-                    &initial.department_id,
-                    LIST,
-                )
-                .await?;
-                check_session()?;
-                ensure_profile(self.approved_agent_model_for_employee(employee).await?)?;
-                let (final_output, elapsed) = super::nvidia_evaluation::complete(&client, &key,
-                    json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false})).await?;
-                output = final_output;
-                inference_ms = inference_ms.saturating_add(elapsed);
-                used = Some(LIST.to_owned());
-            }
-            check_session()?;
-            if scope(pool, installation, employee).await? != initial {
-                return Err(TinaError::Unauthorized(
-                    "escopo do funcionário alterado".into(),
-                ));
-            }
-            ensure_profile(self.approved_agent_model_for_employee(employee).await?)?;
-            if used.is_some() {
-                super::tool_access::check_employee_tool(
-                    pool,
-                    &actor,
-                    &initial.company_id,
-                    &initial.department_id,
-                    LIST,
-                )
-                .await?;
-            }
-            if output
-                .pointer("/choices/0/finish_reason")
-                .and_then(Value::as_str)
-                != Some("stop")
-            {
-                return Err(TinaError::Inference(
-                    "resposta do funcionário incompleta".into(),
-                ));
-            }
-            let answer = output
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty() && s.len() <= 32_768)
-                .ok_or_else(|| TinaError::Inference("resposta inválida".into()))?
-                .to_owned();
-            sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'employee',?,'experimental_run','success','owner',?,?)")
-                .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
-                .bind(employee).bind(&self.config.owner_uuid)
-                .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms}).to_string())
-                .execute(pool).await?;
-            Ok(EmployeeRun {
-                answer,
-                model: model.clone(),
-                tool: used,
-                inference_ms,
-            })
         }
+    }
+
+    /// Núcleo da execução experimental, com transporte de inferência
+    /// e registrador de auditoria injetáveis para teste ponta a
+    /// ponta em bancos descartáveis. Produção injeta o cliente
+    /// NVIDIA NIM real e o registrador do cofre Windows; o restante
+    /// (perfil aprovado, gateway auditado, ferramenta, escopos) é o
+    /// mesmo caminho.
+    pub(crate) async fn run_employee_with<F, Fut>(
+        &self,
+        employee: &str,
+        task: &str,
+        recorder: &dyn super::agent_execution::AuditEventRecorder,
+        mut complete: F,
+    ) -> Result<EmployeeRun>
+    where
+        F: FnMut(Value) -> Fut,
+        Fut: std::future::Future<Output = Result<(Value, u64)>>,
+    {
+        use super::agent_execution::{
+            execute_employee_work, record_execution_denial, ExecutionRequest, WorkOutput,
+        };
+
+        let marker = self.owner_access.session_marker()?;
+        let check_session = || {
+            self.require_owner(Operation::Write)?;
+            if marker != self.owner_access.session_marker()? {
+                return Err(TinaError::Unauthorized("sessão alterada".into()));
+            }
+            Ok(())
+        };
+        check_session()?;
+        let pool = self.database.pool();
+        let installation = &self.config.installation_id;
+        let owner_id = &self.config.owner_uuid;
+
+        // O modelo executável vem somente do perfil aprovado no escopo
+        // autenticado (instalação + owner), nunca de `employees.model_config`.
+        // Sem perfil, a recusa é registrada antes de retornar o erro
+        // (evento assinado quando há credencial; trilha organizacional
+        // caso contrário), com modelo sentinela explícito.
+        let profile = match self.approved_agent_model_for_employee(employee).await? {
+            Some(profile) => profile,
+            None => {
+                // Falha fechada com diagnóstico: sem nenhum perfil no
+                // contexto, o funcionário nunca foi aprovado; com perfil
+                // existente fora da view, transferência ou mudança
+                // organizacional invalidou a aprovação anterior e uma
+                // nova aprovação é exigida.
+                let reapprovable = super::AgentModelProfileRepository::new(pool)
+                    .has_any_profile_for_employee(installation, owner_id, employee)
+                    .await?;
+                let error = TinaError::Unauthorized(if reapprovable {
+                    "perfil NVIDIA aprovado anteriormente não é mais compatível com o cargo ou a organização atual do funcionário; requer nova aprovação do proprietário".into()
+                } else {
+                    "nenhum perfil NVIDIA aprovado para o funcionário nesta instalação; requer aprovação do proprietário".into()
+                });
+                let denial_request = ExecutionRequest {
+                    task_id: uuid::Uuid::new_v4().to_string(),
+                    delegation_id: None,
+                    requester_id: owner_id.clone(),
+                    delegator_id: Some(owner_id.clone()),
+                    action: "experimental_run".into(),
+                    resource_type: "employee".into(),
+                    resource_id: employee.to_string(),
+                    model_id: "sem-modelo-aprovado".into(),
+                    model_version: "0".into(),
+                    payload_before: Some(json!({"task": task})),
+                };
+                record_execution_denial(
+                    pool,
+                    installation,
+                    owner_id,
+                    employee,
+                    &denial_request,
+                    &error.to_string(),
+                    recorder,
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        let model = profile.nvidia_model_id.clone();
+        let request = ExecutionRequest {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            delegation_id: None,
+            requester_id: owner_id.clone(),
+            delegator_id: Some(owner_id.clone()),
+            action: "experimental_run".into(),
+            resource_type: "employee".into(),
+            resource_id: employee.to_string(),
+            model_id: model.clone(),
+            model_version: profile.revision.to_string(),
+            payload_before: Some(json!({"task": task})),
+        };
+
+        let (run, _receipt) = execute_employee_work(
+            pool,
+            installation,
+            owner_id,
+            employee,
+            request,
+            recorder,
+            run_work(self, employee, task, &profile, marker, &mut complete),
+        )
+        .await?;
+        Ok(run)
     }
 }

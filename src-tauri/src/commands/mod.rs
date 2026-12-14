@@ -1,5 +1,6 @@
 //! Commands Tauri - comunicação frontend ↔ backend
 
+pub mod agent_audit;
 pub mod auth;
 pub mod company;
 pub mod department;
@@ -8,6 +9,7 @@ pub mod memory;
 pub mod performance;
 pub mod position;
 
+pub use agent_audit::*;
 pub use auth::*;
 pub use company::*;
 pub use department::*;

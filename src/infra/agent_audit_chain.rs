@@ -540,6 +540,287 @@ pub async fn verify_stored_history(
     Ok(previous == expected_head)
 }
 
+// -- consulta de eventos e recusas (#56) ------------------------------------
+
+/// Evento de auditoria assinado exposto para consulta.
+///
+/// Expõe apenas o necessário para revisão: identidade do evento,
+/// participantes, tarefa, resultado, motivo, modelo e os digests da
+/// cadeia. Nonce e assinatura não são expostos (a verificação da
+/// cadeia é feita por [`verify_employee_history`], não pelo cliente).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEventRecord {
+    /// Identidade do evento.
+    pub id: String,
+    /// Funcionário executor (dono da credencial que assinou).
+    pub employee_id: String,
+    /// Tarefa à qual o evento pertence.
+    pub task_id: String,
+    /// Quem solicitou a ação.
+    pub requester_id: String,
+    /// Quem delegou a tarefa ao executor, quando houve delegação.
+    pub delegator_id: Option<String>,
+    /// Quem aprovou ou recusou (responsável resolvido), quando houve.
+    pub reviewer_id: Option<String>,
+    /// Ação executada, recusada ou que falhou.
+    pub action: String,
+    /// Tipo do recurso afetado.
+    pub resource_type: String,
+    /// Identificador do recurso afetado.
+    pub resource_id: String,
+    /// Resultado: `executed`, `denied` ou `failed`.
+    pub outcome: String,
+    /// Motivo registrado (obrigatório em recusas e falhas).
+    pub reason: Option<String>,
+    /// Modelo que executou a ação.
+    pub model_id: String,
+    /// Versão/revisão do modelo que executou a ação.
+    pub model_version: String,
+    /// Horário do evento (ISO 8601 UTC).
+    pub occurred_at: String,
+    /// Digest do payload antes/depois minimizado e redigido (hex).
+    pub payload_digest: String,
+    /// Digest do elo anterior da cadeia (hex); `None` no primeiro.
+    pub previous_digest: Option<String>,
+    /// Digest deste evento na cadeia (hex).
+    pub event_digest: String,
+}
+
+/// Filtros da consulta de eventos de auditoria.
+///
+/// Todos os filtros são opcionais e combináveis; o escopo da
+/// instalação é sempre aplicado. `limit` é limitado ao intervalo
+/// 1..=500 (valores fora são ajustados, nunca ignorados).
+#[derive(Debug, Clone, Default)]
+pub struct AuditEventFilter {
+    /// Restringe ao funcionário executor.
+    pub employee_id: Option<String>,
+    /// Restringe ao resultado (`executed`, `denied` ou `failed`).
+    pub outcome: Option<String>,
+    /// Restringe à tarefa.
+    pub task_id: Option<String>,
+    /// Início do período (data `AAAA-MM-DD` ou instante ISO UTC).
+    pub occurred_from: Option<String>,
+    /// Fim do período, inclusivo (data ou instante ISO UTC).
+    pub occurred_to: Option<String>,
+    /// Máximo de eventos retornados (1..=500).
+    pub limit: i64,
+}
+
+/// Resultado da verificação da cadeia de um funcionário.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditHistoryVerification {
+    /// Funcionário verificado.
+    pub employee_id: String,
+    /// `true` quando todas as cadeias do funcionário verificam
+    /// contra as âncoras externas.
+    pub valid: bool,
+    /// Credenciais verificadas (ativas e revogadas).
+    pub credentials: usize,
+    /// Eventos cobertos pela verificação.
+    pub events: i64,
+}
+
+fn hex_digest(raw: &[u8]) -> String {
+    raw.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Normaliza um limite de período para o formato persistido
+/// (`AAAA-MM-DDTHH:MM:SSZ`), aceitando data simples ou instante UTC.
+fn normalize_period_bound(value: &str, end_of_day: bool) -> Result<String> {
+    let value = value.trim();
+    if chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok() {
+        return Ok(format!(
+            "{value}T{}Z",
+            if end_of_day { "23:59:59" } else { "00:00:00" }
+        ));
+    }
+    if chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%SZ").is_ok() {
+        return Ok(value.to_string());
+    }
+    Err(TinaError::Validation(
+        "período de consulta de auditoria inválido; use AAAA-MM-DD ou instante UTC".into(),
+    ))
+}
+
+/// Lista eventos de auditoria da instalação, do mais recente ao mais
+/// antigo, com os filtros informados.
+///
+/// O escopo é transitivo e sempre aplicado (credencial → funcionário
+/// → cargo → departamento → empresa → instalação): eventos de outra
+/// instalação nunca aparecem, mesmo com filtros forjados.
+pub async fn list_events(
+    pool: &SqlitePool,
+    installation_id: &str,
+    filter: &AuditEventFilter,
+) -> Result<Vec<AuditEventRecord>> {
+    if let Some(outcome) = &filter.outcome {
+        if !matches!(outcome.as_str(), "executed" | "denied" | "failed") {
+            return Err(TinaError::Validation(
+                "resultado de auditoria inválido para consulta".into(),
+            ));
+        }
+    }
+    let from = filter
+        .occurred_from
+        .as_deref()
+        .map(|value| normalize_period_bound(value, false))
+        .transpose()?;
+    let to = filter
+        .occurred_to
+        .as_deref()
+        .map(|value| normalize_period_bound(value, true))
+        .transpose()?;
+    if let (Some(from), Some(to)) = (&from, &to) {
+        if from > to {
+            return Err(TinaError::Validation(
+                "período de consulta de auditoria invertido".into(),
+            ));
+        }
+    }
+    let limit = filter.limit.clamp(1, 500);
+
+    let mut builder = sqlx::QueryBuilder::new(
+        "SELECT ev.id, c.employee_id, ev.task_id, ev.requester_id, ev.delegator_id, \
+                ev.reviewer_id, ev.action, ev.resource_type, ev.resource_id, ev.outcome, \
+                ev.reason, ev.model_id, ev.model_version, ev.occurred_at, \
+                ev.payload_digest, ev.previous_digest, ev.event_digest \
+         FROM agent_audit_events ev \
+         JOIN agent_credentials c ON c.id = ev.credential_id \
+         JOIN employees e ON e.id = c.employee_id \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies co ON co.id = d.company_id \
+         WHERE co.installation_id = ",
+    );
+    builder.push_bind(installation_id);
+    if let Some(employee_id) = &filter.employee_id {
+        builder.push(" AND c.employee_id = ");
+        builder.push_bind(employee_id);
+    }
+    if let Some(outcome) = &filter.outcome {
+        builder.push(" AND ev.outcome = ");
+        builder.push_bind(outcome);
+    }
+    if let Some(task_id) = &filter.task_id {
+        builder.push(" AND ev.task_id = ");
+        builder.push_bind(task_id);
+    }
+    if let Some(from) = &from {
+        builder.push(" AND ev.occurred_at >= ");
+        builder.push_bind(from);
+    }
+    if let Some(to) = &to {
+        builder.push(" AND ev.occurred_at <= ");
+        builder.push_bind(to);
+    }
+    builder.push(" ORDER BY ev.occurred_at DESC, ev.rowid DESC LIMIT ");
+    builder.push_bind(limit);
+
+    let rows = builder.build().fetch_all(pool).await?;
+    rows.iter().map(record_from_row).collect()
+}
+
+/// Lista somente as recusas (`outcome = 'denied'`) da instalação.
+///
+/// Recusas são consultáveis separadamente das execuções, como pede a
+/// issue #56; os demais filtros funcionam como em [`list_events`].
+pub async fn list_refusals(
+    pool: &SqlitePool,
+    installation_id: &str,
+    filter: &AuditEventFilter,
+) -> Result<Vec<AuditEventRecord>> {
+    let mut refusals = filter.clone();
+    refusals.outcome = Some("denied".into());
+    list_events(pool, installation_id, &refusals).await
+}
+
+/// Verifica as cadeias de auditoria de todas as credenciais do
+/// funcionário (ativas e revogadas) contra as âncoras externas.
+///
+/// Funcionário sem credencial tem histórico vazio válido (nenhum
+/// evento, nenhuma âncora). Funcionário fora da instalação é erro de
+/// escopo, sem vazar existência em outra instalação.
+pub async fn verify_employee_history(
+    pool: &SqlitePool,
+    installation_id: &str,
+    employee_id: &str,
+    anchors: &dyn AnchorStore,
+) -> Result<AuditHistoryVerification> {
+    let in_scope: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM employees e \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies co ON co.id = d.company_id \
+         WHERE e.id = ? AND co.installation_id = ?)",
+    )
+    .bind(employee_id)
+    .bind(installation_id)
+    .fetch_one(pool)
+    .await?;
+    if in_scope != 1 {
+        return Err(TinaError::Unauthorized(
+            "funcionário não localizado nesta instalação".into(),
+        ));
+    }
+
+    let credential_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT c.id FROM agent_credentials c WHERE c.employee_id = ? ORDER BY c.rowid",
+    )
+    .bind(employee_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut valid = true;
+    let mut events = 0i64;
+    for credential_id in &credential_ids {
+        let anchor = anchors.load(credential_id)?;
+        let chain_valid =
+            verify_stored_history(pool, installation_id, credential_id, anchor).await?;
+        valid &= chain_valid;
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agent_audit_events WHERE credential_id = ?")
+                .bind(credential_id)
+                .fetch_one(pool)
+                .await?;
+        events += count;
+    }
+
+    Ok(AuditHistoryVerification {
+        employee_id: employee_id.to_string(),
+        valid,
+        credentials: credential_ids.len(),
+        events,
+    })
+}
+
+fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AuditEventRecord> {
+    let payload: Vec<u8> = row.try_get("payload_digest")?;
+    let event_digest: Vec<u8> = row.try_get("event_digest")?;
+    let previous: Option<Vec<u8>> = row.try_get("previous_digest")?;
+    Ok(AuditEventRecord {
+        id: row.try_get("id")?,
+        employee_id: row.try_get("employee_id")?,
+        task_id: row.try_get("task_id")?,
+        requester_id: row.try_get("requester_id")?,
+        delegator_id: row.try_get("delegator_id")?,
+        reviewer_id: row.try_get("reviewer_id")?,
+        action: row.try_get("action")?,
+        resource_type: row.try_get("resource_type")?,
+        resource_id: row.try_get("resource_id")?,
+        outcome: row.try_get("outcome")?,
+        reason: row.try_get("reason")?,
+        model_id: row.try_get("model_id")?,
+        model_version: row.try_get("model_version")?,
+        occurred_at: row.try_get("occurred_at")?,
+        payload_digest: hex_digest(&payload),
+        previous_digest: previous.as_deref().map(hex_digest),
+        event_digest: hex_digest(&event_digest),
+    })
+}
+
 /// Cabeça atual da cadeia segundo o banco (sem confiar na âncora).
 async fn stored_head(
     tx: &mut Transaction<'_, sqlx::Sqlite>,

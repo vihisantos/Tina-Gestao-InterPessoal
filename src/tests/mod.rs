@@ -15,6 +15,7 @@ mod operational_state;
 mod organizational;
 mod owner_auth;
 mod performance;
+mod performance_owner;
 mod professional_records;
 mod skill_library;
 

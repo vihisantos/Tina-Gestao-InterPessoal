@@ -15,6 +15,7 @@ pub mod key_recovery;
 pub mod memory;
 pub mod operational_state;
 pub mod owner_auth;
+pub mod performance;
 pub mod position;
 mod scheduler;
 mod tina;

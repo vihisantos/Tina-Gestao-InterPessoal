@@ -20,6 +20,10 @@
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use crate::core::memory::has_visible_content;
+use crate::core::performance::{
+    validate_criterion_key, validate_iso_date, validate_iso_date_or_datetime,
+};
 use crate::error::{Result, TinaError};
 
 /// Resultado profissional avaliado em um período.
@@ -218,11 +222,14 @@ impl EvidenceKind {
 }
 
 /// Dados de uma avaliação profissional.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PerformanceReview {
     /// Identidade da avaliação.
     pub id: String,
-    /// Instalação à qual a avaliação pertence.
+    /// Instalação à qual a avaliação pertence. Identificador interno
+    /// de escopo: não é exposto à camada de uso.
+    #[serde(skip_serializing)]
     pub installation_id: String,
     /// Empresa do funcionário no momento do registro.
     pub company_id: String,
@@ -233,14 +240,17 @@ pub struct PerformanceReview {
     /// Fim do período avaliado (ISO 8601).
     pub period_end: String,
     /// Tipo do avaliador.
+    #[serde(serialize_with = "serialize_reviewer_type")]
     pub reviewer_type: ReviewerType,
     /// Identidade do avaliador (proprietário, Tina Central ou superior).
     pub reviewer_id: String,
     /// Resultado profissional do período.
+    #[serde(serialize_with = "serialize_outcome")]
     pub outcome: ReviewOutcome,
     /// Síntese contextualizada da avaliação.
     pub summary: String,
     /// Estado do ciclo de vida.
+    #[serde(serialize_with = "serialize_status")]
     pub status: ReviewStatus,
     /// Versão na cadeia de supersessão (1 = avaliação original).
     pub version: i64,
@@ -259,7 +269,8 @@ pub struct PerformanceReview {
 }
 
 /// Critério estruturado de uma avaliação.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReviewCriterion {
     /// Identidade do critério.
     pub id: String,
@@ -268,6 +279,7 @@ pub struct ReviewCriterion {
     /// Chave estável do critério (ex.: `qualidade_entrega`).
     pub criterion_key: String,
     /// Veredito do critério.
+    #[serde(serialize_with = "serialize_verdict")]
     pub verdict: CriterionVerdict,
     /// Justificativa do veredito.
     pub justification: String,
@@ -276,13 +288,15 @@ pub struct ReviewCriterion {
 }
 
 /// Evidência referenciada por uma avaliação.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReviewEvidence {
     /// Identidade da evidência.
     pub id: String,
     /// Avaliação à qual a evidência pertence.
     pub review_id: String,
     /// Tipo da fonte referenciada.
+    #[serde(serialize_with = "serialize_evidence_kind")]
     pub evidence_kind: EvidenceKind,
     /// Referência (ID) do registro na fonte.
     pub evidence_ref: String,
@@ -345,7 +359,8 @@ pub struct NewReviewEvidence<'a> {
 ///
 /// Derivada apenas de avaliações concluídas (lastreadas em evidências);
 /// rascunhos e avaliações supersedidas não entram na contagem.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OutcomeCounts {
     /// Avaliações concluídas com sucesso.
     pub success: i64,
@@ -357,6 +372,53 @@ pub struct OutcomeCounts {
     pub legitimate_refusal: i64,
     /// Avaliações concluídas com resultado misto.
     pub mixed: i64,
+}
+
+fn serialize_outcome<S>(
+    value: &ReviewOutcome,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(value.as_str())
+}
+
+fn serialize_reviewer_type<S>(
+    value: &ReviewerType,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(value.as_str())
+}
+
+fn serialize_status<S>(value: &ReviewStatus, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(value.as_str())
+}
+
+fn serialize_verdict<S>(
+    value: &CriterionVerdict,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(value.as_str())
+}
+
+fn serialize_evidence_kind<S>(
+    value: &EvidenceKind,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(value.as_str())
 }
 
 /// Linha bruta de `performance_reviews`.
@@ -463,21 +525,41 @@ impl<'a> PerformanceReviewRepository<'a> {
         supersession_reason: Option<&str>,
         version: i64,
     ) -> Result<PerformanceReview> {
-        if new.summary.trim().is_empty() {
+        // Valores textuais são aparados antes de gravar e textos sem
+        // conteúdo visível são rejeitados aqui, com mensagem de
+        // domínio — a exposição (IPC/UI) nunca vaza o erro cru dos
+        // CHECKs da migration 030.
+        let summary = new.summary.trim();
+        if !has_visible_content(summary) {
             return Err(TinaError::Validation(
                 "avaliação exige síntese contextualizada".to_string(),
             ));
         }
-        if new.reviewer_id.trim().is_empty() {
+        let reviewer_id = new.reviewer_id.trim();
+        if reviewer_id.is_empty() {
             return Err(TinaError::Validation(
                 "avaliação exige avaliador identificado".to_string(),
             ));
         }
-        if new.period_end < new.period_start {
+        let period_start = validate_iso_date(new.period_start).map_err(TinaError::Validation)?;
+        let period_end = validate_iso_date(new.period_end).map_err(TinaError::Validation)?;
+        if period_end < period_start {
             return Err(TinaError::Validation(
                 "período da avaliação termina antes de começar".to_string(),
             ));
         }
+        let supersession_reason = match supersession_reason {
+            Some(reason) => {
+                let reason = reason.trim();
+                if !has_visible_content(reason) {
+                    return Err(TinaError::Validation(
+                        "supersessão exige justificativa".to_string(),
+                    ));
+                }
+                Some(reason)
+            }
+            None => None,
+        };
 
         let id = Uuid::new_v4().to_string();
         sqlx::query(
@@ -493,12 +575,12 @@ impl<'a> PerformanceReviewRepository<'a> {
         .bind(new.installation_id)
         .bind(new.company_id)
         .bind(new.employee_id)
-        .bind(new.period_start)
-        .bind(new.period_end)
+        .bind(period_start)
+        .bind(period_end)
         .bind(new.reviewer_type.as_str())
-        .bind(new.reviewer_id)
+        .bind(reviewer_id)
         .bind(new.outcome.as_str())
-        .bind(new.summary)
+        .bind(summary)
         .bind(version)
         .bind(supersedes_id)
         .bind(supersession_reason)
@@ -518,11 +600,26 @@ impl<'a> PerformanceReviewRepository<'a> {
         evidence: NewReviewEvidence<'_>,
     ) -> Result<ReviewEvidence> {
         self.require_draft(review_id, installation_id).await?;
-        if evidence.evidence_ref.trim().is_empty() || evidence.description.trim().is_empty() {
+        let evidence_ref = evidence.evidence_ref.trim();
+        let description = evidence.description.trim();
+        if !has_visible_content(evidence_ref) || !has_visible_content(description) {
             return Err(TinaError::Validation(
                 "evidência exige referência e descrição".to_string(),
             ));
         }
+        // Data do fato: aparada; vazia ou só com caracteres invisíveis
+        // vira `None`; presente, precisa ser data ISO real (datetime
+        // com `T` também é aceito).
+        let occurred_at = match evidence
+            .occurred_at
+            .map(str::trim)
+            .filter(|text| has_visible_content(text))
+        {
+            Some(value) => {
+                Some(validate_iso_date_or_datetime(value).map_err(TinaError::Validation)?)
+            }
+            None => None,
+        };
 
         let id = Uuid::new_v4().to_string();
         sqlx::query(
@@ -535,9 +632,9 @@ impl<'a> PerformanceReviewRepository<'a> {
         .bind(&id)
         .bind(review_id)
         .bind(evidence.evidence_kind.as_str())
-        .bind(evidence.evidence_ref)
-        .bind(evidence.description)
-        .bind(evidence.occurred_at)
+        .bind(evidence_ref)
+        .bind(description)
+        .bind(occurred_at)
         .execute(self.pool)
         .await?;
 
@@ -567,7 +664,13 @@ impl<'a> PerformanceReviewRepository<'a> {
         criterion: NewReviewCriterion<'_>,
     ) -> Result<ReviewCriterion> {
         self.require_draft(review_id, installation_id).await?;
-        if criterion.criterion_key.trim().is_empty() || criterion.justification.trim().is_empty() {
+        // A chave é um identificador estável: aparada, com conteúdo
+        // visível e sem whitespace (nem caracteres invisíveis) no
+        // meio. A justificativa também exige conteúdo visível.
+        let criterion_key =
+            validate_criterion_key(criterion.criterion_key).map_err(TinaError::Validation)?;
+        let justification = criterion.justification.trim();
+        if !has_visible_content(justification) {
             return Err(TinaError::Validation(
                 "critério exige chave e justificativa".to_string(),
             ));
@@ -583,9 +686,9 @@ impl<'a> PerformanceReviewRepository<'a> {
         )
         .bind(&id)
         .bind(review_id)
-        .bind(criterion.criterion_key)
+        .bind(criterion_key)
         .bind(criterion.verdict.as_str())
-        .bind(criterion.justification)
+        .bind(justification)
         .execute(self.pool)
         .await?;
 
@@ -619,7 +722,8 @@ impl<'a> PerformanceReviewRepository<'a> {
         installation_id: &str,
         owner_reviewer_id: &str,
     ) -> Result<PerformanceReview> {
-        if owner_reviewer_id.trim().is_empty() {
+        let owner_reviewer_id = owner_reviewer_id.trim();
+        if owner_reviewer_id.is_empty() {
             return Err(TinaError::Validation(
                 "conclusão exige revisão do proprietário identificado".to_string(),
             ));
@@ -696,7 +800,8 @@ impl<'a> PerformanceReviewRepository<'a> {
         reason: &str,
         replacement: NewPerformanceReview<'_>,
     ) -> Result<PerformanceReview> {
-        if reason.trim().is_empty() {
+        let reason = reason.trim();
+        if !has_visible_content(reason) {
             return Err(TinaError::Validation(
                 "supersessão exige justificativa".to_string(),
             ));
@@ -745,7 +850,8 @@ impl<'a> PerformanceReviewRepository<'a> {
         installation_id: &str,
         owner_reviewer_id: &str,
     ) -> Result<PerformanceReview> {
-        if owner_reviewer_id.trim().is_empty() {
+        let owner_reviewer_id = owner_reviewer_id.trim();
+        if owner_reviewer_id.is_empty() {
             return Err(TinaError::Validation(
                 "conclusão exige revisão do proprietário identificado".to_string(),
             ));

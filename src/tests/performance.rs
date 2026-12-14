@@ -1342,3 +1342,288 @@ async fn test_version_follows_supersession_chain() {
 
     cleanup_test_db(&path);
 }
+
+#[tokio::test]
+async fn test_repository_trims_padding_before_storing() {
+    let (db, path) = setup_test_db("trim_padding").await;
+    let org = setup_organization(&db, "trim_padding").await;
+    let employee = create_employee(&db, &org.position_id, "Funcionário Padding").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+
+    // Síntese, avaliador e período com padding são gravados aparados
+    // (antes, o CHECK abortava com o erro cru do banco).
+    let review = repo
+        .create_draft(NewPerformanceReview {
+            installation_id: &org.installation_id,
+            company_id: &org.company_id,
+            employee_id: &employee.id,
+            period_start: " 2026-11-01 ",
+            period_end: "\t2026-11-30\n",
+            reviewer_type: ReviewerType::Owner,
+            reviewer_id: " owner-padding ",
+            outcome: ReviewOutcome::Success,
+            summary: "  Avaliação com espaços nas bordas.  ",
+        })
+        .await
+        .expect("Failed to create padded draft");
+    assert_eq!(review.summary, "Avaliação com espaços nas bordas.");
+    assert_eq!(review.reviewer_id, "owner-padding");
+    assert_eq!(review.period_start, "2026-11-01");
+    assert_eq!(review.period_end, "2026-11-30");
+
+    let evidence = repo
+        .add_evidence(
+            &review.id,
+            &org.installation_id,
+            NewReviewEvidence {
+                evidence_kind: EvidenceKind::Task,
+                evidence_ref: " task-padding ",
+                description: " Descrição com padding. ",
+                occurred_at: Some(" 2026-11-15 "),
+            },
+        )
+        .await
+        .expect("Failed to add padded evidence");
+    assert_eq!(evidence.evidence_ref, "task-padding");
+    assert_eq!(evidence.description, "Descrição com padding.");
+    assert_eq!(evidence.occurred_at.as_deref(), Some("2026-11-15"));
+
+    let criterion = repo
+        .add_criterion(
+            &review.id,
+            &org.installation_id,
+            NewReviewCriterion {
+                criterion_key: " qualidade_entrega ",
+                verdict: CriterionVerdict::Met,
+                justification: " Justificativa com padding. ",
+            },
+        )
+        .await
+        .expect("Failed to add padded criterion");
+    assert_eq!(criterion.criterion_key, "qualidade_entrega");
+    assert_eq!(criterion.justification, "Justificativa com padding.");
+
+    // Proprietário revisor com padding conclui gravando o valor aparado.
+    let completed = repo
+        .complete(&review.id, &org.installation_id, " owner-padding ")
+        .await
+        .expect("Failed to complete with padded owner");
+    assert_eq!(
+        completed.owner_reviewer_id.as_deref(),
+        Some("owner-padding")
+    );
+
+    // Motivo de supersessão com padding também é gravado aparado.
+    let replacement = repo
+        .supersede(
+            &review.id,
+            &org.installation_id,
+            "  motivo com padding  ",
+            draft(&org, &employee.id, ReviewOutcome::Mixed),
+        )
+        .await
+        .expect("Failed to supersede with padded reason");
+    assert_eq!(
+        replacement.supersession_reason.as_deref(),
+        Some("motivo com padding")
+    );
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_repository_rejects_invisible_only_text() {
+    let (db, path) = setup_test_db("invisible_text").await;
+    let org = setup_organization(&db, "invisible_text").await;
+    let employee = create_employee(&db, &org.position_id, "Funcionário Invisível").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+
+    // Síntese só com caracteres invisíveis não nasce.
+    for invisible in ["\u{200B}\u{200B}", "\u{FEFF}", "\u{061C}", "\u{2800}"] {
+        let rejected = repo
+            .create_draft(NewPerformanceReview {
+                summary: invisible,
+                ..draft(&org, &employee.id, ReviewOutcome::Success)
+            })
+            .await;
+        assert!(
+            rejected
+                .unwrap_err()
+                .to_string()
+                .contains("síntese contextualizada"),
+            "síntese só invisível deve ser rejeitada: {invisible:?}"
+        );
+    }
+
+    let review = repo
+        .create_draft(draft(&org, &employee.id, ReviewOutcome::Success))
+        .await
+        .expect("Failed to create draft review");
+
+    // Evidência com referência ou descrição só invisível é rejeitada.
+    for (evidence_ref, description) in [
+        ("\u{200B}", "Descrição válida."),
+        ("task-001", "\u{FEFF}\u{200D}"),
+    ] {
+        let rejected = repo
+            .add_evidence(
+                &review.id,
+                &org.installation_id,
+                NewReviewEvidence {
+                    evidence_kind: EvidenceKind::Task,
+                    evidence_ref,
+                    description,
+                    occurred_at: None,
+                },
+            )
+            .await;
+        assert!(rejected
+            .unwrap_err()
+            .to_string()
+            .contains("evidência exige referência e descrição"));
+    }
+
+    // Critério com justificativa só invisível é rejeitado; chave com
+    // whitespace interno ou invisível também.
+    let rejected = repo
+        .add_criterion(
+            &review.id,
+            &org.installation_id,
+            NewReviewCriterion {
+                criterion_key: "prazo",
+                verdict: CriterionVerdict::Met,
+                justification: "\u{061C}\u{FE0F}",
+            },
+        )
+        .await;
+    assert!(rejected
+        .unwrap_err()
+        .to_string()
+        .contains("critério exige chave e justificativa"));
+    for key in [
+        "qualidade entrega",
+        "qualidade\u{200B}entrega",
+        "qualidade\tentrega",
+    ] {
+        let rejected = repo
+            .add_criterion(
+                &review.id,
+                &org.installation_id,
+                NewReviewCriterion {
+                    criterion_key: key,
+                    verdict: CriterionVerdict::Met,
+                    justification: "Justificativa válida.",
+                },
+            )
+            .await;
+        assert!(
+            rejected
+                .unwrap_err()
+                .to_string()
+                .contains("chave do critério"),
+            "chave instável deve ser rejeitada: {key:?}"
+        );
+    }
+
+    // Data do fato só invisível vira None; data inválida é rejeitada.
+    let evidence = repo
+        .add_evidence(
+            &review.id,
+            &org.installation_id,
+            NewReviewEvidence {
+                evidence_kind: EvidenceKind::Event,
+                evidence_ref: "event-001",
+                description: "Evento registrado no período.",
+                occurred_at: Some("\u{FEFF}"),
+            },
+        )
+        .await
+        .expect("Failed to add evidence with invisible date");
+    assert_eq!(evidence.occurred_at, None);
+    let rejected = repo
+        .add_evidence(
+            &review.id,
+            &org.installation_id,
+            NewReviewEvidence {
+                evidence_kind: EvidenceKind::Event,
+                evidence_ref: "event-002",
+                description: "Evento com data inválida.",
+                occurred_at: Some("ontem"),
+            },
+        )
+        .await;
+    assert!(rejected.unwrap_err().to_string().contains("AAAA-MM-DD"));
+
+    // Motivo de supersessão só invisível é rejeitado.
+    let completed = completed_review(&db, &org, &employee.id, ReviewOutcome::Failure).await;
+    let rejected = repo
+        .supersede(
+            &completed.id,
+            &org.installation_id,
+            "\u{200B}\u{FEFF}",
+            draft(&org, &employee.id, ReviewOutcome::Success),
+        )
+        .await;
+    assert!(rejected
+        .unwrap_err()
+        .to_string()
+        .contains("supersessão exige justificativa"));
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_repository_rejects_period_outside_iso_date_format() {
+    let (db, path) = setup_test_db("period_format").await;
+    let org = setup_organization(&db, "period_format").await;
+    let employee = create_employee(&db, &org.position_id, "Funcionário Período").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+
+    for invalid in [
+        "ontem",
+        "2026-13-40",
+        "2026-02-30",
+        "2026-11-01T08:00:00",
+        "01/11/2026",
+    ] {
+        let rejected = repo
+            .create_draft(NewPerformanceReview {
+                period_start: invalid,
+                ..draft(&org, &employee.id, ReviewOutcome::Success)
+            })
+            .await;
+        assert!(
+            rejected.unwrap_err().to_string().contains("AAAA-MM-DD"),
+            "período fora do formato deve ser rejeitado: {invalid:?}"
+        );
+        let rejected = repo
+            .create_draft(NewPerformanceReview {
+                period_end: invalid,
+                ..draft(&org, &employee.id, ReviewOutcome::Success)
+            })
+            .await;
+        assert!(rejected.is_err(), "fim fora do formato: {invalid:?}");
+    }
+
+    // Período invertido continua rejeitado; data real de bissexto entra.
+    let rejected = repo
+        .create_draft(NewPerformanceReview {
+            period_start: "2026-11-30",
+            period_end: "2026-11-01",
+            ..draft(&org, &employee.id, ReviewOutcome::Success)
+        })
+        .await;
+    assert!(rejected
+        .unwrap_err()
+        .to_string()
+        .contains("termina antes de começar"));
+    repo.create_draft(NewPerformanceReview {
+        period_start: "2024-02-29",
+        period_end: "2024-02-29",
+        ..draft(&org, &employee.id, ReviewOutcome::Success)
+    })
+    .await
+    .expect("Failed to create leap-day draft");
+
+    cleanup_test_db(&path);
+}

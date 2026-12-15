@@ -17,6 +17,7 @@ pub mod operational_state;
 pub mod owner_auth;
 pub mod performance;
 pub mod position;
+pub mod prontuario;
 mod scheduler;
 mod tina;
 

@@ -2228,6 +2228,250 @@ impl TinaApp {
         Ok(counts)
     }
 
+    /// Exige sessão desbloqueada para escrita no prontuário,
+    /// registrando a tentativa negada na trilha de auditoria (padrão
+    /// de `require_owner_memory_write`).
+    async fn require_owner_prontuario_write(&self, employee_id: &str, action: &str) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "professional_record",
+                employee_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Exige sessão desbloqueada para consultar o prontuário,
+    /// registrando a tentativa negada na trilha de auditoria. O
+    /// prontuário é dado profissional sensível: consulta negada e
+    /// consulta realizada deixam registro (decisão F2).
+    async fn require_owner_prontuario_read(&self, employee_id: &str, action: &str) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "professional_record",
+                employee_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        self.require_owner(Operation::Read)
+    }
+
+    /// Registra uma consulta ao prontuário na trilha organizacional,
+    /// com autoria do proprietário autenticado e sem copiar o
+    /// conteúdo dos registros para os metadados. Se o registro da
+    /// consulta falhar, a consulta falha junto: prontuário não é
+    /// entregue sem auditoria.
+    async fn audit_prontuario_consultation(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+        action: &str,
+        scope: &str,
+        records_returned: usize,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO organizational_audit_events \
+             (id, installation_id, company_id, entity_type, entity_id, action, outcome, \
+              actor_type, actor_id, metadata_json) \
+             VALUES (?, ?, ?, 'professional_record', ?, ?, 'success', 'owner', ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&self.config.installation_id)
+        .bind(company_id)
+        .bind(employee_id)
+        .bind(action)
+        .bind(&self.config.owner_uuid)
+        .bind(
+            serde_json::json!({
+                "employee_id": employee_id,
+                "scope": scope,
+                "records_returned": records_returned,
+            })
+            .to_string(),
+        )
+        .execute(self.database.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Lista o histórico completo do prontuário de um funcionário
+    /// (todas as versões e empresas, com a origem de cada registro).
+    /// A consulta é auditada.
+    pub async fn owner_employee_record_history(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<infra::ProfessionalRecord>> {
+        self.require_owner_prontuario_read(employee_id, "history_consulted")
+            .await?;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+        let records = infra::ProfessionalRecordRepository::new(self.database.pool())
+            .list_full_history(&self.config.installation_id, employee_id)
+            .await?;
+        self.require_owner_prontuario_read(employee_id, "history_consulted")
+            .await?;
+        self.audit_prontuario_consultation(
+            employee_id,
+            &company_id,
+            "history_consulted",
+            "full_history",
+            records.len(),
+        )
+        .await?;
+        Ok(records)
+    }
+
+    /// Lista o perfil vigente do prontuário de um funcionário
+    /// (versões atuais, com a origem de cada registro). A consulta é
+    /// auditada.
+    pub async fn owner_employee_current_records(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<infra::ProfessionalRecord>> {
+        self.require_owner_prontuario_read(employee_id, "current_records_consulted")
+            .await?;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+        let records = infra::ProfessionalRecordRepository::new(self.database.pool())
+            .list_current_full_history(&self.config.installation_id, employee_id)
+            .await?;
+        self.require_owner_prontuario_read(employee_id, "current_records_consulted")
+            .await?;
+        self.audit_prontuario_consultation(
+            employee_id,
+            &company_id,
+            "current_records_consulted",
+            "full_history",
+            records.len(),
+        )
+        .await?;
+        Ok(records)
+    }
+
+    /// Acrescenta um registro ao prontuário de um funcionário
+    /// (issue #57). A empresa de origem gravada é a empresa atual do
+    /// funcionário resolvida pelo backend; correções apontam para a
+    /// versão anterior do mesmo funcionário e nunca editam o
+    /// histórico.
+    pub async fn owner_append_employee_record(
+        &self,
+        employee_id: &str,
+        draft: crate::core::prontuario::ValidatedRecordDraft,
+    ) -> Result<infra::ProfessionalRecord> {
+        self.require_owner_prontuario_write(employee_id, "record_append")
+            .await?;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+        let repo = infra::ProfessionalRecordRepository::new(self.database.pool());
+        let record_id = repo
+            .append_record_as_owner(
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                &company_id,
+                employee_id,
+                infra::NewProfessionalRecord {
+                    category: draft.category.as_str(),
+                    description: &draft.description,
+                    evidence_ref: draft.evidence_ref.as_deref(),
+                    evidence_status: draft.evidence_status.as_str(),
+                    supersedes_id: draft.supersedes_id.as_deref(),
+                },
+            )
+            .await?;
+        repo.get_record(&self.config.installation_id, employee_id, &record_id)
+            .await?
+            .ok_or_else(|| TinaError::Other("registro não localizado após a gravação".to_string()))
+    }
+
+    /// Transfere um funcionário para um cargo de outra empresa da
+    /// mesma instalação, preservando o prontuário e as origens dos
+    /// registros (decisão F2). O motivo é obrigatório e fica
+    /// registrado na transferência e no prontuário.
+    pub async fn owner_transfer_employee_company(
+        &self,
+        employee_id: &str,
+        to_position_id: &str,
+        reason: &str,
+    ) -> Result<infra::CompanyTransfer> {
+        self.require_owner_prontuario_write(employee_id, "company_transfer")
+            .await?;
+        let reason = crate::core::prontuario::validate_transfer_reason(reason)
+            .map_err(TinaError::Validation)?;
+        self.owner_employee_company_id(employee_id).await?;
+        infra::ProfessionalRecordRepository::new(self.database.pool())
+            .transfer_employee_as_owner(
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                employee_id,
+                to_position_id,
+                &reason,
+            )
+            .await
+    }
+
+    /// Lista as transferências entre empresas de um funcionário. A
+    /// consulta é auditada.
+    pub async fn owner_list_employee_transfers(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<infra::CompanyTransfer>> {
+        self.require_owner_prontuario_read(employee_id, "transfers_consulted")
+            .await?;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+        let transfers = infra::ProfessionalRecordRepository::new(self.database.pool())
+            .list_transfers(&self.config.installation_id, employee_id)
+            .await?;
+        self.require_owner_prontuario_read(employee_id, "transfers_consulted")
+            .await?;
+        self.audit_prontuario_consultation(
+            employee_id,
+            &company_id,
+            "transfers_consulted",
+            "full_history",
+            transfers.len(),
+        )
+        .await?;
+        Ok(transfers)
+    }
+
+    /// Lista os cargos de outras empresas que podem receber o
+    /// funcionário em uma transferência entre empresas. Segue o
+    /// padrão das demais leituras do prontuário: sessão bloqueada
+    /// nega com evento auditado e a consulta realizada registra
+    /// auditoria (só contagens e escopo nos metadados), fail-closed.
+    pub async fn owner_list_transfer_targets(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<infra::TransferTarget>> {
+        self.require_owner_prontuario_read(employee_id, "transfer_targets_consulted")
+            .await?;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+        let targets = infra::ProfessionalRecordRepository::new(self.database.pool())
+            .list_transfer_targets(&self.config.installation_id, employee_id)
+            .await?;
+        self.require_owner_prontuario_read(employee_id, "transfer_targets_consulted")
+            .await?;
+        self.audit_prontuario_consultation(
+            employee_id,
+            &company_id,
+            "transfer_targets_consulted",
+            "transfer_targets",
+            targets.len(),
+        )
+        .await?;
+        Ok(targets)
+    }
+
     /// Resolve a empresa de um funcionário dentro da instalação.
     async fn owner_employee_company_id(&self, employee_id: &str) -> Result<String> {
         let company_id: Option<String> = sqlx::query_scalar(

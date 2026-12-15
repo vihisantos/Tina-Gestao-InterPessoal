@@ -68,6 +68,11 @@
     <p class="memory-link"><a href="/admin/performance">Abrir as avaliações profissionais →</a></p>
 </Card>
 
+<Card title="Prontuário profissional">
+    <p class="meta">Currículo e histórico de cada funcionário, com a empresa de origem de cada registro, declarações e evidências, e transferência entre empresas sem perder o histórico.</p>
+    <p class="memory-link"><a href="/admin/prontuario">Abrir o prontuário profissional →</a></p>
+</Card>
+
 <style>
     .memory-link { margin: 4px 0 0; }
     .memory-link a { color: var(--tina-pink-deep); font-weight: 600; text-decoration: none; }

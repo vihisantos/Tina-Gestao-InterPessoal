@@ -18,6 +18,7 @@ mod owner_auth;
 mod performance;
 mod performance_owner;
 mod professional_records;
+mod prontuario_owner;
 mod skill_library;
 
 mod migration_repair;

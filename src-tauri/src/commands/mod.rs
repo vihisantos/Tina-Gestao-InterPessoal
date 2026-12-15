@@ -9,6 +9,7 @@ pub mod memory;
 pub mod performance;
 pub mod position;
 pub mod prontuario;
+pub mod skills;
 
 pub use agent_audit::*;
 pub use auth::*;
@@ -19,3 +20,4 @@ pub use memory::*;
 pub use performance::*;
 pub use position::*;
 pub use prontuario::*;
+pub use skills::*;

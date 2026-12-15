@@ -6,7 +6,8 @@
     departmentId,
     positionId
   }: { employeeId: string; companyId: string; departmentId: string; positionId: string } = $props();
-  type Result = { answer: string; model: string; tool: string | null; inference_ms: number };
+  type Result = { answer: string; model: string; tool: string | null; inference_ms: number; skills?: { skill_id: string; version: number }[]; skills_truncated?: boolean; skills_total?: number };
+  type Assignment = { skill_id: string; name: string; version: number };
   type Profile = { nvidia_model_id: string; revision: number };
   let task = $state('');
   let result = $state<Result | null>(null);
@@ -18,6 +19,19 @@
   let approval = $state<Profile | null>(null);
   let approving = $state(false);
   let approvalError = $state('');
+  // Nomes das habilidades aplicadas, resolvidos pela biblioteca do
+  // funcionário (o resultado da execução só carrega id + versão).
+  let skillNames = $state<Record<string, string>>({});
+  function skillLabel(skill: { skill_id: string; version: number }) {
+    const name = skillNames[skill.skill_id];
+    return name ? `${name} (versão ${skill.version})` : `versão ${skill.version}`;
+  }
+  async function loadSkillNames(id: string) {
+    try {
+      const assignments = await invoke<Assignment[]>('list_employee_skills', { employeeId: id });
+      skillNames = Object.fromEntries(assignments.map((item) => [item.skill_id, item.name]));
+    } catch { skillNames = {}; }
+  }
   $effect(() => {
     const id = employeeId;
     if (id) {
@@ -37,7 +51,10 @@
     busy = true; error = ''; result = null;
     try {
       const response = await invoke<Result>('run_employee', { employeeId: id, task });
-      if (current === generation) result = response;
+      if (current === generation) {
+        result = response;
+        if (response.skills?.length) await loadSkillNames(id);
+      }
     } catch (cause) { if (current === generation) error = String(cause); }
     finally { if (current === generation) busy = false; }
   }
@@ -86,6 +103,8 @@
   {#if result}
     <p>Modelo: {result.model} — latência de inferência: {result.inference_ms} ms.</p>
     <p>Ferramenta executada: {result.tool ?? 'Nenhuma'}</p>
+    <p>Habilidades aplicadas: {result.skills?.length ? result.skills.map(skillLabel).join(', ') : 'Nenhuma'}</p>
+    {#if result.skills_truncated}<p role="status">Orientação truncada pelo limite de exibição: o modelo viu {result.skills?.length ?? 0} de {result.skills_total ?? 0} habilidades vigentes. As ferramentas requeridas de todas continuam sendo cobradas.</p>{/if}
     <p class="answer">{result.answer}</p>
   {/if}
 </section>

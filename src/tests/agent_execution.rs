@@ -610,7 +610,9 @@ async fn redacao_remove_segredo_do_payload_e_do_motivo() {
     );
     let expected = minimized_digest(
         Some(&json!({"task": task})),
-        Some(&json!({"answer": "Resumo pronto.", "tool": null, "inference_ms": 12})),
+        Some(
+            &json!({"answer": "Resumo pronto.", "tool": null, "inference_ms": 12, "skills": [], "skills_truncated": false, "skills_total": 0}),
+        ),
     );
     assert_eq!(
         events[0].payload_digest,

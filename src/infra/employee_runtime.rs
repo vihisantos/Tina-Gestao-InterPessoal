@@ -95,6 +95,85 @@ pub struct EmployeeRun {
     pub tool: Option<String>,
     /// Tempo total da inferência, em milissegundos.
     pub inference_ms: u64,
+    /// Habilidades cuja orientação foi efetivamente exibida ao
+    /// modelo nesta execução (id + versão; o conteúdo do
+    /// procedimento não é exposto nem persistido na auditoria).
+    pub skills: Vec<super::skills::SkillRef>,
+    /// `true` quando o teto de exibição cortou parte da orientação
+    /// vigente (a cobrança de ferramentas e a revalidação cobrem o
+    /// conjunto completo mesmo assim).
+    pub skills_truncated: bool,
+    /// Total de habilidades vigentes do funcionário na execução
+    /// (exibidas + cortadas pelo teto de orientação).
+    pub skills_total: usize,
+}
+
+/// Confere as ferramentas requeridas pelas habilidades vigentes.
+///
+/// Habilidade é orientação, não autorização (#39): se o procedimento
+/// depende de uma ferramenta sem concessão vigente — revogada ou
+/// nunca concedida — a execução é recusada antes de qualquer
+/// inferência, e o gateway registra a recusa. A concessão continua
+/// sendo a única fonte de acesso; a habilidade nunca a substitui.
+async fn ensure_skill_tools(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    scope: &Scope,
+    skills: &[super::skills::ActiveSkill],
+) -> Result<()> {
+    for skill in skills {
+        for tool in &skill.required_tools {
+            match super::tool_access::check_employee_tool(
+                pool,
+                actor,
+                &scope.company_id,
+                &scope.department_id,
+                tool,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(TinaError::PermissionDenied(_)) => {
+                    return Err(TinaError::PermissionDenied(format!(
+                        "habilidade '{}' (versão {}) requer a ferramenta '{}', sem concessão vigente para o funcionário; execução recusada",
+                        skill.name, skill.version, tool
+                    )));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Revalida as habilidades vigentes, no padrão de `ensure_profile`:
+/// retirada de versão, remoção de vínculo, nova atribuição ou
+/// mudança de nome, objetivo ou manifesto durante a execução
+/// abortam a entrega, e as ferramentas requeridas do conjunto
+/// completo são conferidas de novo (revogação durante a execução
+/// também bloqueia). Manifesto que se torne ilegível no meio da
+/// execução recusa a entrega pela mesma leitura fail-closed.
+async fn ensure_skills_current(
+    pool: &SqlitePool,
+    installation: &str,
+    employee: &str,
+    actor: &ActorContext,
+    scope: &Scope,
+    expected: &[super::skills::ActiveSkill],
+) -> Result<()> {
+    let current = super::skills::active_skills_for_employee(pool, installation, employee).await?;
+    let unchanged = current.len() == expected.len()
+        && current.iter().zip(expected.iter()).all(|(now, before)| {
+            now.skill_id == before.skill_id
+                && now.version == before.version
+                && now.content_digest == before.content_digest
+        });
+    if !unchanged {
+        return Err(TinaError::Unauthorized(
+            "habilidades do funcionário alteradas durante a execução".into(),
+        ));
+    }
+    ensure_skill_tools(pool, actor, scope, &current).await
 }
 
 /// Trabalho da execução experimental: inferência NIM e a ferramenta
@@ -139,6 +218,21 @@ where
 
     let initial = scope(pool, installation, employee).await?;
     let actor = context(installation, employee, &initial);
+    // Habilidades vigentes (#39): somente versões publicadas
+    // vinculadas ao funcionário no escopo instalação + empresa, no
+    // conjunto completo (sem teto de exibição). Ferramenta
+    // requerida sem concessão — ou manifesto vigente ilegível —
+    // recusa a execução aqui, antes de qualquer inferência: o
+    // gateway registra o `denied`.
+    let skills = super::skills::active_skills_for_employee(pool, installation, employee).await?;
+    ensure_skill_tools(pool, &actor, &initial, &skills).await?;
+    let skills_total = skills.len();
+    // O teto de exibição vale só para o texto de orientação: a
+    // auditoria e o resultado registram as habilidades exibidas ao
+    // modelo, com o truncamento sinalizado.
+    let guidance = super::skills::build_guidance(&skills);
+    let skill_refs: Vec<super::skills::SkillRef> = guidance.displayed.clone();
+    let skills_truncated = guidance.truncated;
     let can_read = match super::tool_access::check_employee_tool(
         pool,
         &actor,
@@ -152,8 +246,17 @@ where
         Err(TinaError::PermissionDenied(_)) => false,
         Err(error) => return Err(error),
     };
+    // As habilidades entram como orientação de procedimento no
+    // contexto — nunca como autorização (o próprio bloco declara
+    // isso ao modelo; as concessões seguem sendo conferidas no
+    // backend em cada ferramenta).
+    let mut system_prompt = String::from("Você é um funcionário IA da Tina executando uma tarefa pontual do proprietário. Responda no seu papel e não invente ferramentas ou resultados. Não possui autoridade administrativa. Não execute ações externas. Se não houver dados, informe.");
+    if let Some(block) = &guidance.block {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(block);
+    }
     let mut messages = vec![
-        json!({"role":"system","content":"Você é um funcionário IA da Tina executando uma tarefa pontual do proprietário. Responda no seu papel e não invente ferramentas ou resultados. Não possui autoridade administrativa. Não execute ações externas. Se não houver dados, informe."}),
+        json!({"role":"system","content":system_prompt}),
         json!({"role":"user","content":format!("Nome cadastrado: {}. Cargo: {}. Tarefa do proprietário: {}",initial.name,initial.position,task)}),
     ];
     let mut payload =
@@ -171,6 +274,7 @@ where
         ));
     }
     ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
+    ensure_skills_current(pool, installation, employee, &actor, &initial, &skills).await?;
     let mut used = None;
     if output
         .pointer("/choices/0/finish_reason")
@@ -217,6 +321,7 @@ where
         .await?;
         check_session()?;
         ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
+        ensure_skills_current(pool, installation, employee, &actor, &initial, &skills).await?;
         let (final_output, elapsed) = complete(
             json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false}),
         )
@@ -232,6 +337,11 @@ where
         ));
     }
     ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
+    // Revalidação final antes da entrega: retirada de versão,
+    // remoção de vínculo ou revogação de ferramenta requerida
+    // durante a execução descartam o resultado (gateway registra
+    // a recusa), como o perfil e o escopo.
+    ensure_skills_current(pool, installation, employee, &actor, &initial, &skills).await?;
     if used.is_some() {
         super::tool_access::check_employee_tool(
             pool,
@@ -260,7 +370,7 @@ where
     sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'employee',?,'experimental_run','success','owner',?,?)")
         .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
         .bind(employee).bind(&app.config.owner_uuid)
-        .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms}).to_string())
+        .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms,"skills":skill_refs,"skills_truncated":skills_truncated,"skills_total":skills_total}).to_string())
         .execute(pool).await?;
     Ok(super::agent_execution::WorkOutput {
         value: EmployeeRun {
@@ -268,11 +378,21 @@ where
             model: model.clone(),
             tool: used.clone(),
             inference_ms,
+            skills: skill_refs.clone(),
+            skills_truncated,
+            skills_total,
         },
+        // O payload posterior entra no digest minimizado do evento
+        // assinado: ids + versões das habilidades exibidas, a flag
+        // de truncamento e a contagem de vigentes — sem o conteúdo
+        // do procedimento.
         payload_after: Some(json!({
             "answer": answer,
             "tool": used,
             "inference_ms": inference_ms,
+            "skills": skill_refs,
+            "skills_truncated": skills_truncated,
+            "skills_total": skills_total,
         })),
     })
 }

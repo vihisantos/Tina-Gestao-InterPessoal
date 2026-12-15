@@ -1,253 +1,398 @@
-<p align="center">
-  <img src="src-frontend/static/tina.png" alt="Tina, a mascote rosa do aplicativo" width="180" />
-</p>
-
-<h1 align="center">Tina — Agência de Gestão</h1>
+# Tina — Agência de Gestão
 
 <p align="center">
-  <em>Inteligência pessoal e operacional — fundo branco, alma rosa.</em>
+  <img src="src-frontend/static/tina.png" alt="Mascote Tina" width="160" />
 </p>
 
 <p align="center">
-  <img src="src-tauri/icons/icon.png" alt="Ícone do aplicativo Tina" width="88" />
+  <strong>Uma agência de inteligência pessoal e operacional, local-first e sob autoridade do proprietário.</strong>
 </p>
 
-**Status:** Fase 1 — Desktop Inicial (bootstrap em andamento)
+<p align="center">
+  <img src="src-tauri/icons/icon.png" alt="Ícone da Tina" width="72" />
+</p>
+
+> **Estado do projeto:** aplicativo desktop em desenvolvimento. O repositório contém o bootstrap funcional em Tauri 2, o frontend SvelteKit e a fundação Rust/SQLite. A agência completa — com organograma operacional, funcionários de IA, planejamento, execução e Comando Central — é a visão de produto em implementação por etapas, não uma funcionalidade que deva ser presumida como pronta.
 
 ---
 
-## O que é a Tina
+## Sumário
 
-A Tina é uma plataforma de inteligência pessoal e operacional: uma equipe de agentes de IA com papel, responsabilidade, hierarquia e memória própria, trabalhando sob a autoridade máxima do proprietário.
-
-Ela foi concebida para pequenas e médias empresas que querem operação séria, com disciplina, sem abrir mão da soberania sobre os próprios dados.
-
-### A Tina tem rosto
-
-A Tina não é um nome genérico: é uma personagem. Uma criatura rosa, de corpo
-arredondado e macio, sem boca, dois olhos ovais pretos e bracinhos erguidos — sempre
-flutuando, como quem acabou de chegar para resolver o dia. Essa personagem **é** a
-identidade do produto: aparece no logo do app, dentro das telas como mascote, no
-ícone da área de trabalho e no favicon da janela.
-
-Toda a interface nasce dela: fundo branco, rosa em cada detalhe, nada de tema escuro.
-Quem alterar UI, ícones ou assets deve seguir o [AGENTS.md](AGENTS.md), que registra a
-personagem, os arquivos oficiais e os tokens de cor.
-
----
-
-## Identidade visual
-
-| | |
-|---|---|
-| <img src="src-frontend/static/tina.png" alt="Tina" width="120" /> | **Personagem:** mascote rosa, corpo arredondado, olhos ovais pretos, sem boca, flutuando. Arte em `src-frontend/static/tina.png`. |
-| <img src="src-tauri/icons/icon.png" alt="Ícone" width="120" /> | **Ícone:** a mesma personagem em tile de cantos arredondados, fundo `#fff7fa` → `#ffe2ed`, borda `#ffc7db`. Gerado em `src-tauri/icons/`. |
-
-| Cor | Hex | Onde |
-|---|---|---|
-| Rosa Tina | `#ee6495` | Cor principal, botões, destaques |
-| Rosa forte | `#d94f80` | Hover, gradiente do botão |
-| Rosa profundo | `#c9266b` | Texto de ênfase |
-| Rosa suave | `#f7a8c4` | Detalhes e bordas de destaque |
-| Branco | `#ffffff` | Fundo de todas as telas |
-| Rosa de fundo | `#fff7fa` | Chips, cards, realces |
-
-Os tokens ficam em [`src-frontend/src/theme.css`](src-frontend/src/theme.css) e são
-consumidos como `var(--tina-*)`. A UI reutiliza
-[`Logo`](src-frontend/src/lib/components/Logo.svelte),
-[`Card`](src-frontend/src/lib/components/Card.svelte),
-[`Badge`](src-frontend/src/lib/components/Badge.svelte) e
-[`Button`](src-frontend/src/lib/components/Button.svelte).
+- [Visão do produto](#visão-do-produto)
+- [Princípios fundamentais](#princípios-fundamentais)
+- [Organização e autoridade](#organização-e-autoridade)
+- [Estado real da implementação](#estado-real-da-implementação)
+- [Arquitetura](#arquitetura)
+- [Stack tecnológica](#stack-tecnológica)
+- [Requisitos](#requisitos)
+- [Instalação e desenvolvimento](#instalação-e-desenvolvimento)
+- [Dados locais e segurança](#dados-locais-e-segurança)
+- [Estrutura do repositório](#estrutura-do-repositório)
+- [Testes e verificações](#testes-e-verificações)
+- [Documentação do projeto](#documentação-do-projeto)
+- [Governança e contribuição](#governança-e-contribuição)
+- [Licença](#licença)
 
 ---
 
-## 🚀 Como Iniciar o Desenvolvimento
+## Visão do produto
 
-**Pré-requisitos no Windows:** Rust (via `rustup`, toolchain `stable`), Node.js
-18+, WebView2 Runtime (presente no Windows 11) e as *Ferramentas de Build do
-Visual Studio* com o componente C++ para compilar Rust.
+A **Tina** é uma agência de gestão interpessoal: uma plataforma desktop que organiza assistentes de IA como uma estrutura de trabalho, com responsabilidades, cargos, chefias, departamentos, empresas, memória e rastreabilidade.
 
-```bash
-# Na raiz do repositório, uma única vez:
-npm install
+Em vez de tratar cada agente como um chatbot isolado, a proposta é permitir que o proprietário construa uma organização que acompanhe suas necessidades. A estrutura pode crescer com a criação de novas empresas, departamentos, equipes e níveis de liderança.
 
-# Abrir a Tina em janela desktop com hot reload:
-npx tauri dev
+A Tina Central atua como inteligência coordenadora. Ela recebe objetivos, ajuda a transformá-los em planos e coordena os agentes responsáveis pela execução. Os agentes têm funções delimitadas e devem operar de acordo com suas permissões.
+
+A Tina é concebida para funcionar prioritariamente na máquina do proprietário, mantendo os dados e o controle operacional sob sua responsabilidade. Recursos que dependam de provedores externos — como inferência de modelos via NVIDIA NIM — devem ser identificados como dependências externas, sem confundir isso com a persistência local dos dados.
+
+### O que a Tina pretende oferecer
+
+- **Gestão de múltiplas organizações:** empresas e contextos de trabalho separados, sem misturar automaticamente dados ou operações.
+- **Departamentos e equipes:** estruturas criadas conforme a necessidade de cada organização.
+- **Hierarquia flexível:** funcionários, líderes, chefes e níveis de chefia adicionais.
+- **Tina Central:** coordenação geral da operação e dos agentes.
+- **Memória contextual:** informações pessoais, profissionais e organizacionais com escopos distintos.
+- **Prontuário de funcionários:** histórico profissional e operacional rastreável, com contexto de origem.
+- **Execução controlada:** ferramentas e ações limitadas por permissões.
+- **Auditoria:** registro de ordens, delegações, atividades e resultados.
+- **Comando Central:** visão administrativa para acompanhar a estrutura e acessar diretamente os agentes.
+
+Esses itens descrevem a direção do produto. Consulte [Estado real da implementação](#estado-real-da-implementação) e o [ROADMAP](ROADMAP.md) para distinguir planejamento de código já disponível.
+
+---
+
+## Princípios fundamentais
+
+### Autoridade do proprietário
+
+O proprietário é a autoridade máxima da instalação. A hierarquia organiza o trabalho dos agentes, mas não pode bloquear o acesso administrativo do proprietário.
+
+A visão de produto prevê que o proprietário possa consultar a estrutura, conversar diretamente com qualquer funcionário de IA, acompanhar tarefas e intervenções, e exercer controle administrativo sem depender da autorização de um chefe intermediário.
+
+### Separação entre empresas
+
+Cada organização deve manter seus próprios departamentos, responsáveis, permissões e contexto. A existência de um mesmo proprietário ou de um mesmo funcionário em mais de uma empresa não autoriza a mistura automática dos dados.
+
+Compartilhamentos e acessos entre contextos precisam ser explícitos, autorizados e auditáveis.
+
+### Local-first
+
+A aplicação desktop mantém sua configuração e seus dados operacionais localmente. Serviços externos podem ser usados quando uma funcionalidade exigir — por exemplo, inferência de IA —, mas não devem ser apresentados como se fossem o armazenamento principal da instalação.
+
+### Segurança e rastreabilidade
+
+Ações relevantes precisam respeitar permissões e deixar evidências verificáveis. A interface não deve afirmar que um agente está executando uma tarefa sem que existam eventos reais que sustentem essa informação.
+
+### Implementação incremental
+
+A arquitetura e o roadmap descrevem o destino do produto. O README deve refletir o estado verificável do código e não transformar decisões futuras em funcionalidades supostamente disponíveis.
+
+---
+
+## Organização e autoridade
+
+A estrutura conceitual da Tina é organizada em níveis. A quantidade de níveis intermediários pode variar conforme a empresa e a operação.
+
+```text
+Proprietário
+└── Tina Central
+    └── Organização / Empresa
+        └── Diretoria
+            └── Departamentos
+                └── Chefias e lideranças
+                    └── Funcionários de IA
 ```
 
-#### Como funciona:
+- **Proprietário:** autoridade máxima da instalação e responsável pelas decisões administrativas.
+- **Tina Central:** coordena a operação global e auxilia na distribuição de objetivos.
+- **Diretoria:** responde pela organização ou empresa correspondente.
+- **Chefias:** coordenam departamentos, equipes e agentes subordinados.
+- **Funcionários de IA:** executam responsabilidades delimitadas por cargo, contexto e permissões.
 
-1. **Tauri 2** é o entry point do backend (`src-tauri/src/main.rs`).
-2. **Tauri inicia o SvelteKit** (`npm run dev`, porta 5173) automaticamente.
-3. **Frontend ↔ Rust** usam comandos (`invoke`) e eventos (`emit`) do Tauri —
-   não há servidor HTTP nem WebSocket.
-4. **Alterações no frontend** → hot reload na janela desktop.
-5. **Alterações no Rust** → Tauri recompila e reinicia automaticamente.
-6. **SQLite e configuração** → `%APPDATA%\tina\tina.db` e `tina.toml`.
-
-> `npx tauri dev` **não gera instalador**. O empacotamento está desativado no
-> `tauri.conf.json` (`bundle.active: false`).
+A hierarquia é organizacional, não uma barreira de acesso para o proprietário. O modelo de permissões deve continuar protegendo dados entre empresas e instalações.
 
 ---
 
-## O que a Tina vai fazer
+## Estado real da implementação
 
-O objetivo final é uma **agência de gestão interpessoal** rodando na máquina do
-proprietário, sem depender de servidor. Nas fases seguintes do
-[ROADMAP.md](ROADMAP.md):
+O projeto está em desenvolvimento incremental. A documentação de arquitetura e o roadmap registram a visão e as etapas previstas; a presença de um módulo ou diretório não significa, por si só, que a funcionalidade esteja pronta ou integrada.
 
-1. **Entender o pedido, não só o comando.** A Tina Central recebe um objetivo e o
-decompõe em tarefas com plano, contexto e critério de conclusão (Fase 2).
-2. **Montar a organização.** Cria empresas, departamentos, cargos e hierarquia, e
-   contrata funcionários de IA com papel, chefe e responsabilidade definidos (Fases 2–3).
-3. **Conversar com modelos NVIDIA.** Roteia cada tarefa para o modelo adequado via
-   NVIDIA NIM, com streaming e tratamento de falha de credencial (Fase 3).
-4. **Lembrar.** Mantém memória pessoal, profissional e organizacional, com busca
-   vetorial local no SQLite — o contexto certo no momento certo (Fase 3).
-5. **Executar com limites.** Ferramentas de arquivo e processo em sandbox, com
-   permissões granulares e avaliação do resultado antes de valer (Fase 4).
-6. **Prestar contas.** Cada evento fica registrado e visível no Comando Central:
-   quem pediu, quem executou, o que mudou (Fase 5).
+### Base disponível no bootstrap
 
-O princípio que atravessa tudo: **a autoridade é do proprietário**. A Tina propõe,
-executa o que foi autorizado e deixa rastro — nunca age fora do escopo concedido.
+A base inicial do aplicativo inclui:
 
----
+- Aplicação desktop com **Tauri 2**.
+- Frontend em **SvelteKit**.
+- Núcleo Rust carregado pelo runtime Tauri.
+- Inicialização e configuração local.
+- Persistência SQLite e infraestrutura inicial de migrations.
+- Comandos Tauri de bootstrap e comunicação inicial entre frontend e backend.
+- Tela inicial do aplicativo e fluxo de desenvolvimento com hot reload.
 
-## Principais Recursos
+### Ainda não considerar disponível sem verificar a implementação
 
-- **Inteligência central** - Tina Central coordena todos os agentes
-- **Hierarquia flexível** - Cargos, chefes, líderes configuráveis
-- **Memória persistente** - Pessoal, profissional e organizacional
-- **Modelos NVIDIA** - Acesso exclusivo aos modelos Nemotron via NIM API
-- **Execução segura** - Sandbox para ferramentas e ações
-- **Auditoria completa** - Todos os eventos são registrados
+A visão completa inclui Tina Central operacional, organograma dinâmico, contratação e execução de funcionários IA, planejamento de tarefas, memória organizacional completa, Comando Central e auditoria ponta a ponta. Esses recursos devem ser considerados concluídos somente quando estiverem implementados, integrados e cobertos por verificações adequadas.
+
+Consulte o [ROADMAP.md](ROADMAP.md) para o planejamento por fases e o histórico técnico do repositório para confirmar o que foi efetivamente entregue.
 
 ---
 
 ## Arquitetura
 
-A plataforma é modular, com os seguintes componentes principais:
+A Tina utiliza uma aplicação desktop com frontend separado do núcleo Rust. A comunicação entre as duas partes ocorre pela ponte de IPC do Tauri.
 
-| Módulo | Responsabilidade |
-|--------|------------------|
-| `core/` | Coordenação central, scheduler |
-| `planner/` | Planejamento e decomposição de objetivos |
-| `context/` | Seleção e distribuição de contexto |
-| `agent/` | Gerenciamento de funcionários IA |
-| `route/` | Router de modelos NVIDIA |
-| `memory/` | Sistema de memória persistente |
-| `auth/` | Autenticação e permissões |
-| `exec/` | Engine de execução de ferramentas |
-| `eval/` | Validação de resultados |
-| `activity/` | Sistema de eventos e tracking |
-| `infra/` | Infraestrutura (DB, telemetry) |
-| `adapter/` | Adaptadores (NVIDIA NIM, MCP) |
-| `mcp/` | Integração Model Context Protocol |
-
----
-
-## Stack Tecnológica
-
-| Camada | Tecnologia | Justificativa |
-|--------|------------|---------------|
-| Linguagem | Rust 2021 | Segurança, performance, local-first |
-| Runtime | Tokio 1.x | Async, I/O-bound workloads |
-| Desktop | Tauri 2 | Binário pequeno, hot reload |
-| Frontend | SvelteKit 2 | Reatividade, hot module replacement |
-| Banco de Dados | SQLite | Local-first, sem dependência externa |
-| Vector Search | Custom Rust | Integrado ao SQLite |
-| Auth | Keyring (Windows) + Argon2id | Credenciais seguras |
-| Modelos | NVIDIA NIM API | Único provedor autorizado |
-
----
-
-## Requisitos Principais
-
-- Windows 10 ou superior
-- Rust 1.70+ (para compilação)
-- Node.js 18+ (para frontend)
-- Chave API NVIDIA configurada
-
----
-
-## Estrutura de Diretórios
-
+```text
+┌──────────────────────────────────────────────┐
+│                 Aplicação Tina               │
+├──────────────────────────────────────────────┤
+│  Frontend — SvelteKit                        │
+│  ├── Telas e componentes                     │
+│  └── Estado e interação da interface         │
+├──────────────────────────────────────────────┤
+│  Tauri 2 — ponte desktop / IPC               │
+│  ├── invoke: chamadas ao backend             │
+│  └── events: notificações e eventos          │
+├──────────────────────────────────────────────┤
+│  Núcleo — Rust                               │
+│  ├── Inicialização e configuração            │
+│  ├── Regras de domínio                       │
+│  ├── Persistência e migrations               │
+│  └── Integrações autorizadas                 │
+├──────────────────────────────────────────────┤
+│  Dados locais                                │
+│  ├── SQLite                                  │
+│  ├── Configuração TOML                       │
+│  └── Cofre de credenciais do sistema         │
+└──────────────────────────────────────────────┘
 ```
+
+### Comunicação
+
+- O frontend chama operações Rust por meio de `invoke`.
+- O backend pode emitir eventos Tauri para comunicar atualizações.
+- O fluxo desktop não depende de um servidor HTTP ou WebSocket próprio para a comunicação normal entre as camadas.
+- A lógica sensível e o acesso aos dados devem permanecer no backend, não em código de interface.
+
+### Persistência
+
+O bootstrap utiliza SQLite por meio de SQLx. O banco e a configuração são armazenados no diretório de dados da aplicação do usuário no Windows. A localização efetiva deve ser resolvida pelo código de configuração da instalação; em instalações Windows documentadas, o diretório usado é `%APPDATA%\tina\`.
+
+### Integração com modelos
+
+A direção tecnológica documentada prevê NVIDIA NIM como provedor autorizado de modelos. A integração efetivamente disponível deve ser conferida no código e na configuração da versão em uso. Uma chave de API não deve ser incluída no repositório.
+
+---
+
+## Stack tecnológica
+
+| Camada | Tecnologia | Papel |
+|---|---|---|
+| Linguagem do núcleo | Rust 2021 | Regras de domínio e backend local |
+| Runtime desktop | Tauri 2 | Aplicação desktop e ponte IPC |
+| Interface | SvelteKit | Telas e componentes |
+| Bundler / dev server | Vite | Desenvolvimento e build do frontend |
+| Banco local | SQLite | Persistência embarcada |
+| Acesso ao banco | SQLx | Consultas e migrations |
+| Configuração | TOML | Configuração local |
+| Serialização | Serde / JSON | Dados e comunicação |
+| Assíncrono | Tokio | Execução assíncrona no Rust |
+| Modelos de IA | NVIDIA NIM, conforme integração habilitada | Inferência externa autorizada |
+
+As versões exatas das dependências são controladas pelos manifests e arquivos de lock do projeto. Este quadro descreve a stack, não substitui esses arquivos.
+
+---
+
+## Requisitos
+
+### Ambiente de desenvolvimento
+
+- **Windows 10 ou superior**.
+- **Node.js** compatível com as dependências do workspace (Node.js 18 ou superior é a referência documentada).
+- **npm**.
+- **Rust** instalado pelo rustup, com toolchain estável.
+- **Visual Studio Build Tools** com as ferramentas de C++ necessárias para compilar dependências Rust no Windows.
+- **WebView2 Runtime**, normalmente já presente em versões atuais do Windows.
+
+Para funcionalidades de inferência via NVIDIA NIM, também será necessária a credencial correspondente, configurada localmente e nunca versionada.
+
+---
+
+## Instalação e desenvolvimento
+
+Clone o repositório:
+
+```bash
+git clone https://github.com/vihisantos/Tina-Gestao-InterPessoal.git
+cd Tina-Gestao-InterPessoal
+```
+
+Instale as dependências do workspace:
+
+```bash
+npm install
+```
+
+Inicie o aplicativo desktop em modo de desenvolvimento:
+
+```bash
+npm run dev
+```
+
+O comando inicia o fluxo de desenvolvimento do Tauri e do frontend. O frontend utiliza o servidor de desenvolvimento do Vite, com hot reload.
+
+### Comandos disponíveis
+
+| Comando | Finalidade |
+|---|---|
+| `npm run dev` | Inicia a aplicação Tauri em desenvolvimento |
+| `npm run tauri:dev` | Alias para o desenvolvimento Tauri |
+| `npm run tauri:info` | Exibe informações do ambiente Tauri |
+| `npm run frontend:dev` | Inicia somente o frontend |
+| `npm run frontend:check` | Executa a verificação estática do frontend |
+| `npm run frontend:build` | Gera o build do frontend |
+| `npm run frontend:test` | Executa os testes do frontend |
+
+> **Desenvolvimento não é distribuição:** iniciar com `npm run dev` não gera, por si só, um instalador de produção. A configuração de empacotamento deve ser consultada antes de qualquer instrução de distribuição.
+
+---
+
+## Dados locais e segurança
+
+A Tina lida com informações pessoais, profissionais e organizacionais. Por isso, segurança e privacidade são requisitos de arquitetura, não detalhes opcionais.
+
+Diretrizes do projeto:
+
+- Não versionar bancos de dados locais, arquivos de configuração com segredos, tokens ou chaves de API.
+- Armazenar credenciais em mecanismo seguro do sistema operacional, conforme a implementação de credenciais do projeto.
+- Aplicar permissões no backend, e não confiar somente em controles visuais do frontend.
+- Manter os dados de empresas e departamentos isolados por contexto e autorização.
+- Registrar ações administrativas e operacionais relevantes.
+- Não inventar estado de execução: atividade exibida deve vir de eventos e registros reais.
+- Preservar dados em falhas de inicialização ou incompatibilidades de schema.
+
+### Migrations e preservação de dados
+
+Migrations publicadas são imutáveis. Alterações de schema devem ser feitas por migrations incrementais novas, preferencialmente aditivas e forward-only.
+
+Antes de distribuir uma versão que altere o banco:
+
+1. Teste a atualização a partir de bancos de versões anteriores.
+2. Preserve os dados existentes e mantenha estratégia de backup adequada.
+3. Não apague ou recrie automaticamente um banco incompatível.
+4. Em caso de incompatibilidade, interrompa com segurança e exija diagnóstico e decisão explícita.
+5. Não altere checksums ou histórico de migrations silenciosamente.
+
+Há uma dívida técnica de compatibilidade histórica registrada no [AGENTS.md](AGENTS.md), relacionada à migration inicial e a bancos legados. Ela precisa ser tratada antes de distribuir versões a instalações que possam conter esses bancos. Não interprete a presença deste aviso como autorização para executar reparos automáticos.
+
+---
+
+## Identidade visual
+
+A Tina possui uma identidade visual própria: mascote rosa, corpo arredondado, dois olhos ovais pretos e ausência de boca. A interface segue uma direção clara, com fundo branco e detalhes em rosa.
+
+| Token | Cor | Uso |
+|---|---|---|
+| Rosa Tina | `#ee6495` | Cor principal |
+| Rosa forte | `#d94f80` | Ênfase e estados de interação |
+| Rosa profundo | `#c9266b` | Texto de destaque |
+| Rosa suave | `#f7a8c4` | Detalhes e bordas |
+| Branco | `#ffffff` | Fundo |
+| Rosa de fundo | `#fff7fa` | Superfícies suaves |
+
+Os tokens de interface ficam em `src-frontend/src/theme.css`. Consulte [AGENTS.md](AGENTS.md) e o [guia de marca](docs/design/BRAND-GUIDE.md) antes de alterar componentes, cores, ícones ou assets.
+
+---
+
+## Estrutura do repositório
+
+A estrutura abaixo é uma orientação dos principais diretórios. Consulte a árvore do código para os arquivos e módulos presentes na revisão atual.
+
+```text
 Tina-Gestao-InterPessoal/
-├─ src/                  # Núcleo Rust (biblioteca `tina`, sem entry point)
-│  ├─ lib.rs            # Estado TinaApp + inicialização
-│  ├─ config.rs         # Configuração TOML em %APPDATA%\tina
-│  ├─ error.rs          # Tipos de erro
-│  ├─ infra/db.rs       # SQLite + migrations (embed em compile time)
-│  └─ core/, planner/, context/, agent/, route/, memory/,
-│     auth/, eval/, exec/, activity/, adapter/, mcp/   # preservados,
-│     declarados nas fases seguintes
-├─ src-frontend/         # SvelteKit + adapter-static
-│  ├─ src/routes/       # Páginas (+page.svelte, +layout.ts)
-│  ├─ svelte.config.js  # Config SvelteKit
-│  ├─ vite.config.ts    # Config Vite
-│  └─ package.json      # Dependências do frontend
-├─ src-tauri/            # Runtime desktop (Tauri 2)
-│  ├─ Cargo.toml        # Dependências Tauri
-│  ├─ build.rs          # tauri-build
-│  ├─ src/main.rs       # Entry point definitivo + comandos/eventos
-│  ├─ tauri.conf.json   # Config Tauri 2 (sem instalador)
-│  └─ icons/            # Ícones da aplicação
-├─ migration/
-│  └─ 001_initial.sql   # Schema SQLite idempotente
-├─ package.json          # Workspace npm + CLI Tauri
-├─ docs/                 # Documentação e governança
-└─ Cargo.toml            # Workspace Rust + dependências do núcleo
+├── src/                       # Núcleo Rust
+├── src-frontend/              # Aplicação SvelteKit
+│   └── src/
+│       ├── lib/               # Componentes e código compartilhado
+│       └── routes/            # Rotas e telas
+├── src-tauri/                 # Runtime desktop Tauri
+│   ├── src/
+│   └── icons/
+├── migration/                 # Migrations do banco local
+├── tests/                     # Testes
+├── docs/                      # Documentação complementar
+├── AGENTS.md                  # Regras para agentes e desenvolvimento
+├── ARCHITECTURE.md            # Arquitetura
+├── ROADMAP.md                 # Plano por fases
+├── TECHNOLOGY_DECISIONS.md    # Decisões tecnológicas
+├── CONTRIBUTING.md            # Regras de contribuição
+├── SECURITY.md                # Política de segurança
+├── Cargo.toml                 # Workspace e dependências Rust
+├── package.json               # Workspace e scripts npm
+└── README.md
 ```
 
 ---
 
-## Documentação
+## Testes e verificações
 
-- **[AGENTS.md](AGENTS.md)** - Identidade da personagem e regras de UI para agentes de IA
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** - Arquitetura detalhada da plataforma
-- **[TECHNOLOGY_DECISIONS.md](TECHNOLOGY_DECISIONS.md)** - Decisões tecnológicas fundamentadas
-- **[ROADMAP.md](ROADMAP.md)** - Plano de implementação por fases
+Antes de concluir alterações no frontend, execute:
+
+```bash
+npm run frontend:check
+npm run frontend:build
+```
+
+Para o núcleo Rust, execute os testes aplicáveis:
+
+```bash
+cargo test --workspace
+```
+
+Execute os testes no ambiente compatível com a plataforma e as dependências necessárias. Registre no Pull Request quais comandos foram executados e seus resultados. Não declare uma verificação como aprovada se ela não foi executada.
 
 ---
 
-## Status da Implementação
+## Documentação do projeto
 
-| Fase | Status |
-|------|--------|
-| Fase 0 - Bootstrap | ✅ Concluída |
-| Fase 1 - Desktop Inicial | 🔄 Em andamento |
-| Fase 2 - Core & Planner | ⬜ Pendente |
-| Fase 3 - Agentes | ⬜ Pendente |
-| Fase 4 - Execução | ⬜ Pendente |
-| Fase 5 - UI | ⬜ Pendente |
-| Fase 6 - Testes | ⬜ Pendente |
+| Documento | Conteúdo |
+|---|---|
+| [AGENTS.md](AGENTS.md) | Regras operacionais para agentes, identidade visual e restrições de desenvolvimento |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Arquitetura e responsabilidades dos componentes |
+| [ROADMAP.md](ROADMAP.md) | Fases, entregas e critérios de evolução |
+| [TECHNOLOGY_DECISIONS.md](TECHNOLOGY_DECISIONS.md) | Decisões e justificativas tecnológicas |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Fluxo de contribuição, revisão e proveniência |
+| [SECURITY.md](SECURITY.md) | Canal e orientações para reportar vulnerabilidades |
+| [docs/design/BRAND-GUIDE.md](docs/design/BRAND-GUIDE.md) | Guia visual da marca |
+| [docs/provenance/REGISTER.md](docs/provenance/REGISTER.md) | Registro de proveniência de componentes e ativos |
 
-### Bootstrap da Fase 1
+---
 
-Já existe nesta árvore:
+## Governança e contribuição
 
-- entry point único em `src-tauri/src/main.rs` (Tauri 2);
-- comandos `bootstrap` e `ping` e evento `tina://ready`;
-- criação e migração automática de `%APPDATA%\tina\tina.db`;
-- primeira tela funcional em SvelteKit, com hot reload;
-- schema SQLite idempotente em `migration/001_initial.sql`.
+A Tina segue um processo de desenvolvimento **clean-room**: a origem de código, documentação, dependências e ativos deve ser verificável e registrada.
 
-Os módulos de domínio (`agent`, `memory`, `planner`, etc.) estão preservados,
-mas ainda não são compilados: não há login, Comando Central, funcionários ou
-organograma nesta versão.
+Regras essenciais:
+
+1. Não introduza material de origem não aprovada.
+2. Registre requisitos e decisões antes de transformar decisões de produto em implementação.
+3. Crie uma branch específica para cada mudança; não faça commits diretamente em `main`.
+4. Abra um Pull Request com escopo claro, justificativa e instruções de verificação.
+5. Registre a proveniência de novos componentes, dependências e ativos conforme o processo do projeto.
+6. Declare o uso de assistência de IA no PR e revise integralmente o resultado.
+7. Aguarde a aprovação explícita do proprietário antes do merge.
+
+Consulte [CONTRIBUTING.md](CONTRIBUTING.md) para o fluxo completo.
 
 ---
 
 ## Licença
 
-Software proprietário — todos os direitos reservados. Repositório público não significa código aberto. Consulte [LICENSE](LICENSE) e [LICENSING.md](LICENSING.md).
+**Software proprietário — todos os direitos reservados.**
+
+A visibilidade pública do repositório não significa que o código esteja licenciado como software de código aberto. Consulte [LICENSE](LICENSE) e [LICENSING.md](LICENSING.md) para os termos aplicáveis.
 
 ---
 
-## Contribuindo
-
-Leia [CONTRIBUTING.md](CONTRIBUTING.md) para diretrizes de contribuição.
-
-**Nota:** Esta é uma implementação clean-room baseada em requisitos aprovados pelo proprietário. Não copiamos código ou documentação de implementações existentes.
+<p align="center">
+  <em>Tina — organização inteligente, autonomia operacional e controle nas mãos do proprietário.</em>
+</p>

@@ -30,6 +30,8 @@ mod performance;
 mod position;
 mod professional_records;
 mod redis;
+/// Biblioteca de habilidades reutilizáveis e sua ligação com a execução (#39).
+pub mod skills;
 mod telemetry;
 /// Catálogo de aplicativos e controle de ferramentas por funcionário.
 pub mod tool_access;

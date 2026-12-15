@@ -68,6 +68,16 @@ pub fn catalog() -> Vec<ToolEntry> {
     .collect()
 }
 
+/// Indica se a chave é uma ferramenta real e delegável do catálogo.
+/// Usado pela validação de manifestos de habilidades (#39): uma
+/// habilidade só pode declarar ferramentas que o proprietário pode
+/// conceder a funcionários.
+pub(crate) fn is_assignable_tool(key: &str) -> bool {
+    catalog()
+        .iter()
+        .any(|entry| entry.assignable && entry.key == key)
+}
+
 pub(super) fn is_management(action: &str) -> bool {
     matches!(
         action,

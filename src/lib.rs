@@ -1977,6 +1977,179 @@ impl TinaApp {
         Ok(entries)
     }
 
+    /// Exige sessão desbloqueada para escrita de habilidades,
+    /// registrando a tentativa negada na trilha de auditoria
+    /// (padrão de `require_owner_memory_write`).
+    async fn require_owner_skill_write(&self, entity_id: &str, action: &str) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "skill",
+                entity_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        self.require_owner(Operation::Write)
+    }
+
+    /// Marcador da sessão atual para escritas de habilidades: a
+    /// transação só confirma se a sessão não tiver mudado.
+    fn skill_session_marker(&self) -> Result<std::time::Instant> {
+        self.owner_access
+            .session_marker()?
+            .ok_or_else(|| TinaError::Unauthorized("sessão bloqueada".into()))
+    }
+
+    /// Lista a biblioteca de habilidades da instalação: habilidades
+    /// e versões com estado, escopo (empresa) e ferramentas
+    /// requeridas. Somente leitura.
+    pub async fn owner_list_skill_library(&self) -> Result<Vec<infra::skills::SkillLibraryEntry>> {
+        self.require_owner(Operation::Read)?;
+        let entries =
+            infra::skills::list_skill_library(self.database.pool(), &self.config.installation_id)
+                .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(entries)
+    }
+
+    /// Lista as habilidades vinculadas a um funcionário, com versão,
+    /// estado e se o vínculo está vigente para execução.
+    pub async fn owner_list_employee_skills(
+        &self,
+        employee_id: &str,
+    ) -> Result<Vec<infra::skills::EmployeeSkillAssignment>> {
+        self.require_owner(Operation::Read)?;
+        let entries = infra::skills::list_employee_skills(
+            self.database.pool(),
+            &self.config.installation_id,
+            employee_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(entries)
+    }
+
+    /// Cria uma habilidade na biblioteca da empresa indicada. A
+    /// habilidade nasce sem versões; o procedimento entra como
+    /// versão em rascunho e só orienta execuções após publicação.
+    pub async fn owner_create_skill(
+        &self,
+        company_id: &str,
+        name: &str,
+        objective: &str,
+    ) -> Result<String> {
+        self.require_owner_skill_write(company_id, "skill_create")
+            .await?;
+        let marker = self.skill_session_marker()?;
+        infra::skills::create_skill(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            company_id,
+            name,
+            objective,
+            &|| self.assert_plan_session(marker),
+        )
+        .await
+    }
+
+    /// Cria a próxima versão de uma habilidade, em rascunho. O
+    /// manifesto é validado no backend (JSON, ferramentas
+    /// requeridas do catálogo delegável); versão em rascunho nunca
+    /// entra na execução.
+    pub async fn owner_create_skill_version(&self, skill_id: &str, manifest: &str) -> Result<i64> {
+        self.require_owner_skill_write(skill_id, "skill_version_create")
+            .await?;
+        let marker = self.skill_session_marker()?;
+        infra::skills::create_skill_version(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            skill_id,
+            manifest,
+            &|| self.assert_plan_session(marker),
+        )
+        .await
+    }
+
+    /// Avança o ciclo de vida de uma versão de habilidade
+    /// (`validated`, `published` ou `retired`). Publicar torna a
+    /// versão vinculável; descontinuar a retira das execuções,
+    /// inclusive das revalidações em andamento.
+    pub async fn owner_transition_skill_version(
+        &self,
+        skill_id: &str,
+        version: i64,
+        target_status: &str,
+    ) -> Result<()> {
+        self.require_owner_skill_write(skill_id, "skill_version_transition")
+            .await?;
+        let marker = self.skill_session_marker()?;
+        infra::skills::transition_skill_version(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            skill_id,
+            version,
+            target_status,
+            &|| self.assert_plan_session(marker),
+        )
+        .await
+    }
+
+    /// Vincula uma versão publicada de habilidade a um funcionário
+    /// (treinamento). O vínculo orienta execuções futuras; não
+    /// concede ferramentas nem permissões.
+    pub async fn owner_assign_employee_skill(
+        &self,
+        employee_id: &str,
+        skill_id: &str,
+        version: i64,
+        justification: &str,
+    ) -> Result<()> {
+        self.require_owner_skill_write(employee_id, "skill_assign")
+            .await?;
+        let marker = self.skill_session_marker()?;
+        infra::skills::assign_employee_skill(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            employee_id,
+            skill_id,
+            version,
+            justification,
+            &|| self.assert_plan_session(marker),
+        )
+        .await
+    }
+
+    /// Remove o vínculo de uma habilidade do funcionário. A próxima
+    /// execução já não aplica a habilidade, e uma execução em
+    /// andamento é recusada na revalidação.
+    pub async fn owner_unassign_employee_skill(
+        &self,
+        employee_id: &str,
+        skill_id: &str,
+    ) -> Result<()> {
+        self.require_owner_skill_write(employee_id, "skill_unassign")
+            .await?;
+        let marker = self.skill_session_marker()?;
+        infra::skills::unassign_employee_skill(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            employee_id,
+            skill_id,
+            &|| self.assert_plan_session(marker),
+        )
+        .await
+    }
+
     /// Exige sessão desbloqueada para escrita de avaliações
     /// profissionais, registrando a tentativa negada na trilha de
     /// auditoria (padrão de `require_owner_memory_write`).

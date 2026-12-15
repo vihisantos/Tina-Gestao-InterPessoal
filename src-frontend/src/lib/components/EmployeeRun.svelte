@@ -6,7 +6,7 @@
     departmentId,
     positionId
   }: { employeeId: string; companyId: string; departmentId: string; positionId: string } = $props();
-  type Result = { answer: string; model: string; tool: string | null; inference_ms: number };
+  type Result = { answer: string; model: string; tool: string | null; inference_ms: number; skills?: { skill_id: string; version: number }[] };
   type Profile = { nvidia_model_id: string; revision: number };
   let task = $state('');
   let result = $state<Result | null>(null);
@@ -86,6 +86,7 @@
   {#if result}
     <p>Modelo: {result.model} — latência de inferência: {result.inference_ms} ms.</p>
     <p>Ferramenta executada: {result.tool ?? 'Nenhuma'}</p>
+    <p>Habilidades aplicadas: {result.skills?.length ? result.skills.map(skill => `versão ${skill.version}`).join(', ') : 'Nenhuma'}</p>
     <p class="answer">{result.answer}</p>
   {/if}
 </section>

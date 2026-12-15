@@ -63,6 +63,11 @@
     <p class="memory-link"><a href="/admin/memory">Abrir a memória profissional →</a></p>
 </Card>
 
+<Card title="Habilidades">
+    <p class="meta">Procedimentos reutilizáveis por funcionário: publique versões, vincule quem deve seguir cada procedimento e acompanhe o que está vigente.</p>
+    <p class="memory-link"><a href="/admin/skills">Abrir as habilidades →</a></p>
+</Card>
+
 <Card title="Avaliações profissionais">
     <p class="meta">Avaliações por período com evidências e critérios: rascunhe, conclua com a sua revisão e corrija com nova versão.</p>
     <p class="memory-link"><a href="/admin/performance">Abrir as avaliações profissionais →</a></p>

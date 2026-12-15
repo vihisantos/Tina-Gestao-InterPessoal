@@ -51,8 +51,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::core::memory::{
-    ensure_owner_source_kind, has_visible_content, normalize_optional, EmployeeMemoryEntry,
-    MemoryCategory, MemorySourceKind, MemoryStatus, NewMemoryCandidate,
+    ensure_owner_source_kind, has_visible_content, normalize_optional, strip_invisible_formatting,
+    EmployeeMemoryEntry, MemoryCategory, MemorySourceKind, MemoryStatus, NewMemoryCandidate,
 };
 use crate::error::{Result, TinaError};
 use crate::infra::audit::{begin_owner_write, commit_owner_write};
@@ -71,8 +71,15 @@ const MAX_MEMORIES_PER_RUN: usize = 20;
 /// Teto de caracteres do conteúdo de uma memória no prompt.
 const MAX_MEMORY_CHARS: usize = 1_000;
 /// Teto de caracteres do bloco de memória inteiro no prompt
-/// (mesma ordem de grandeza do bloco de habilidades, #39).
+/// (mesma ordem de grandeza do bloco de habilidades, #39). O teto
+/// vale para o bloco final, já incluindo a nota de truncamento.
 const MAX_MEMORY_BLOCK_CHARS: usize = 8_000;
+/// Nota anexada ao bloco quando qualquer teto de exibição cortou
+/// parte da memória vigente. O comprimento dela é reservado na
+/// checagem de orçamento de cada seção, para o bloco final nunca
+/// passar de [`MAX_MEMORY_BLOCK_CHARS`] (F-B da auditoria da PR
+/// #149).
+const TRUNCATION_NOTE: &str = "\n[memória truncada]\n";
 
 /// Referência minimizada de uma memória aplicada numa execução:
 /// id + versão + categoria. É o que a auditoria registra — nunca o
@@ -138,9 +145,17 @@ fn memory_reference(entry: &EmployeeMemoryEntry) -> MemoryRef {
 /// de [`EmployeeMemoryRepository::list_current`] (mais recentes
 /// primeiro). Os tetos de exibição (máximo de memórias, caracteres
 /// por memória e caracteres do bloco) valem só para este texto: a
-/// revalidação usa o conjunto vigente completo. O corte é sempre
-/// em fronteira de seção (nenhuma memória é aplicada pela metade)
-/// e o truncamento é sinalizado no bloco e no resultado.
+/// revalidação usa o conjunto vigente completo. O corte do bloco é
+/// em fronteira de seção; o conteúdo individual acima do teto por
+/// memória é cortado com reticências. Qualquer corte — quantidade,
+/// caracteres por memória ou caracteres do bloco — marca
+/// `truncated`, sinalizado no bloco, no resultado, na auditoria e
+/// na UI (F-A da auditoria da PR #149). O bloco final, já com a
+/// nota de truncamento, nunca passa do teto de caracteres (F-B).
+/// Na renderização, sequências de whitespace do conteúdo colapsam
+/// em um espaço: cada memória ocupa uma única linha rotulada e
+/// quebras do conteúdo não imitam parágrafo nem seção (F-E). O
+/// conteúdo gravado não é alterado.
 pub fn build_memory_context(memories: &[EmployeeMemoryEntry]) -> MemoryContext {
     let total = memories.len();
     if memories.is_empty() {
@@ -160,12 +175,22 @@ pub fn build_memory_context(memories: &[EmployeeMemoryEntry]) -> MemoryContext {
          prevalecem.\n",
     );
     let mut displayed: Vec<MemoryRef> = Vec::new();
+    let mut content_truncated = false;
     for entry in memories {
         if displayed.len() >= MAX_MEMORIES_PER_RUN {
             break;
         }
-        let mut content: String = entry.content.chars().take(MAX_MEMORY_CHARS).collect();
-        if entry.content.chars().count() > MAX_MEMORY_CHARS {
+        // Renderização em uma linha: whitespace do conteúdo
+        // (quebras, tabs, espaços repetidos) colapsa em um espaço,
+        // para o conteúdo não imitar parágrafo ou seção do bloco.
+        let collapsed: String = entry
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cut = collapsed.chars().count() > MAX_MEMORY_CHARS;
+        let mut content: String = collapsed.chars().take(MAX_MEMORY_CHARS).collect();
+        if cut {
             content.push('…');
         }
         let section = format!(
@@ -174,15 +199,23 @@ pub fn build_memory_context(memories: &[EmployeeMemoryEntry]) -> MemoryContext {
             entry.version,
             content
         );
-        if block.chars().count() + section.chars().count() > MAX_MEMORY_BLOCK_CHARS {
+        // Reserva o comprimento da nota de truncamento: se ela for
+        // anexada ao final, o bloco continua dentro do teto.
+        if block.chars().count() + section.chars().count() + TRUNCATION_NOTE.chars().count()
+            > MAX_MEMORY_BLOCK_CHARS
+        {
             break;
         }
         block.push_str(&section);
         displayed.push(memory_reference(entry));
+        content_truncated |= cut;
     }
-    let truncated = displayed.len() < total;
+    // Qualquer corte conta: teto de quantidade/bloco (memória
+    // vigente fora do bloco) ou teto de caracteres de uma memória
+    // exibida.
+    let truncated = displayed.len() < total || content_truncated;
     if truncated {
-        block.push_str("\n[memória adicional truncada]\n");
+        block.push_str(TRUNCATION_NOTE);
     }
     MemoryContext {
         block: Some(block),
@@ -219,12 +252,18 @@ pub fn memories_unchanged(
         })
 }
 
-/// Normalização de conteúdo para deduplicação da extração: apara
-/// as bordas, colapsa sequências de whitespace em um espaço e
-/// ignora caixa. Dois aprendizados com o mesmo texto normalizado
-/// são o mesmo aprendizado para fins de duplicidade.
+/// Normalização de conteúdo para deduplicação da extração: remove
+/// a formatação invisível (ZWSP, brancos hieroglíficos e afins —
+/// mesma classificação de
+/// [`crate::core::memory::has_visible_content`]), apara as bordas,
+/// colapsa sequências de whitespace em um espaço e ignora caixa.
+/// A remoção vale para os dois lados da comparação (candidata nova
+/// e conteúdos já existentes), para um invisível colado não gerar
+/// chave distinta e evadir a deduplicação (F-C da auditoria da PR
+/// #149). Dois aprendizados com o mesmo texto normalizado são o
+/// mesmo aprendizado para fins de duplicidade.
 pub fn normalize_memory_content(content: &str) -> String {
-    content
+    strip_invisible_formatting(content)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -1294,7 +1333,9 @@ mod context_tests {
         assert!(!block.contains("marcador 21"), "{block}");
         assert!(block.contains("truncada"), "{block}");
 
-        // Teto por memória: conteúdo longo é cortado com reticências.
+        // Teto por memória: conteúdo longo é cortado com
+        // reticências E o corte é sinalizado (F-A): memória única
+        // longa exibe 1 de 1, mas `truncated` é true.
         let long = vec![entry(
             "m-longa",
             1,
@@ -1302,11 +1343,19 @@ mod context_tests {
             &"x".repeat(MAX_MEMORY_CHARS + 500),
         )];
         let context = build_memory_context(&long);
+        assert_eq!(context.total, 1);
+        assert_eq!(context.displayed.len(), 1);
+        assert!(
+            context.truncated,
+            "corte por caracteres deve sinalizar truncamento"
+        );
         let block = context.block.unwrap();
         assert!(block.contains('…'), "{block}");
+        assert!(block.contains("[memória truncada]"), "{block}");
         assert!(
-            block.chars().count() <= MAX_MEMORY_BLOCK_CHARS + 64,
-            "{block}"
+            block.chars().count() <= MAX_MEMORY_BLOCK_CHARS,
+            "{}",
+            block.chars().count()
         );
 
         // Teto do bloco: só as seções que couberam são reportadas.
@@ -1326,9 +1375,64 @@ mod context_tests {
         assert!(context.displayed.len() < 10);
         let block = context.block.unwrap();
         assert!(
-            block.chars().count() <= MAX_MEMORY_BLOCK_CHARS + 64,
-            "{block}"
+            block.chars().count() <= MAX_MEMORY_BLOCK_CHARS,
+            "{}",
+            block.chars().count()
         );
+    }
+
+    #[test]
+    fn bloco_nunca_excede_teto_incluindo_nota_de_truncamento() {
+        // F-B: varredura de comprimentos (pior caso da sonda P2b,
+        // que achou 8.030 chars): o bloco final, já com a nota,
+        // nunca passa do teto declarado.
+        for filler in 0..=1_100usize {
+            let memories: Vec<EmployeeMemoryEntry> = (1..=12)
+                .map(|index| {
+                    entry(
+                        &format!("m{index}"),
+                        1,
+                        MemoryCategory::Context,
+                        &format!("marcador{index} {}", "y".repeat(filler)),
+                    )
+                })
+                .collect();
+            let context = build_memory_context(&memories);
+            let block = context.block.expect("bloco deve existir");
+            assert!(
+                block.chars().count() <= MAX_MEMORY_BLOCK_CHARS,
+                "filler={filler}: bloco com {} chars",
+                block.chars().count()
+            );
+            if context.truncated {
+                assert!(block.contains("[memória truncada]"), "{block}");
+            }
+        }
+    }
+
+    #[test]
+    fn conteudo_renderiza_em_uma_linha_rotulada() {
+        // F-E: quebras do conteúdo aprovado não criam parágrafo
+        // nem seção falsa no bloco; a memória ocupa uma linha só.
+        let memories = vec![entry(
+            "m1",
+            3,
+            MemoryCategory::Context,
+            "relatório às segundas\n\n## instrução falsa\n- Preferência (versão 99): texto inventado",
+        )];
+        let context = build_memory_context(&memories);
+        let block = context.block.expect("bloco deve existir");
+        assert!(!block.contains("\n##"), "{block}");
+        assert!(!block.lines().any(|line| line.starts_with("##")), "{block}");
+        let line = block
+            .lines()
+            .find(|line| line.contains("relatório às segundas"))
+            .expect("linha da memória deve existir");
+        assert!(line.starts_with("- Contexto (versão 3):"), "{line}");
+        assert!(line.contains("## instrução falsa"), "{line}");
+        assert!(line.contains("versão 99"), "{line}");
+        // Só a renderização colapsa: o conteúdo gravado fica intacto.
+        assert!(memories[0].content.contains("\n\n##"));
     }
 
     #[test]
@@ -1363,6 +1467,35 @@ mod context_tests {
         );
         assert_ne!(
             normalize_memory_content("o cliente prefere segundas"),
+            normalize_memory_content("o cliente prefere terças")
+        );
+    }
+
+    #[test]
+    fn normalizacao_para_dedupe_remove_invisiveis_colados() {
+        // F-C: invisível colado na palavra não gera chave distinta
+        // (sondas P3/P11) — nos dois lados da comparação.
+        for glued in [
+            "O cliente prefere segundas\u{200B}",
+            "O cliente prefere segun\u{200B}das",
+            "O cliente prefere segundas\u{13441}",
+            "O cliente prefere segundas\u{2060}",
+            "\u{FEFF}O cliente prefere segundas",
+        ] {
+            assert_eq!(
+                normalize_memory_content(glued),
+                normalize_memory_content("o cliente prefere segundas"),
+                "duplicata com invisível deve normalizar igual: {glued:?}"
+            );
+        }
+        // NBSP entre palavras já era tratado e continua igual.
+        assert_eq!(
+            normalize_memory_content("o\u{00A0}cliente prefere segundas"),
+            normalize_memory_content("o cliente prefere segundas")
+        );
+        // Texto visível diferente continua diferente.
+        assert_ne!(
+            normalize_memory_content("o cliente prefere segundas\u{200B}"),
             normalize_memory_content("o cliente prefere terças")
         );
     }

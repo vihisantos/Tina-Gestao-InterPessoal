@@ -28,7 +28,12 @@
 //!   [`super::employee_memory::EmployeeMemoryRepository::propose_chat_candidates_as_owner`]).
 //! - **Dedupe:** aprendizado cujo conteúdo normalizado já exista
 //!   como candidata ou memória vigente do funcionário é ignorado e
-//!   contado no resumo.
+//!   contado no resumo. A normalização remove a formatação
+//!   invisível dos dois lados, para um ZWSP colado não evadir a
+//!   comparação.
+//! - **Conteúdo limpo:** caracteres de formatação invisíveis são
+//!   removidos do conteúdo extraído antes de validar e gravar;
+//!   item que só tinha invisíveis é inválido e recusa o lote.
 //! - **Auditoria minimizada:** o evento organizacional da extração
 //!   registra contagens e a sessão, sem conteúdo das memórias nem
 //!   da conversa.
@@ -41,7 +46,7 @@ use serde_json::{json, Value};
 use super::chat::ChatMessage;
 use super::employee_memory::ExtractedMemoryCandidate;
 use crate::core::authorization::Operation;
-use crate::core::memory::{has_visible_content, MemoryCategory};
+use crate::core::memory::{has_visible_content, strip_invisible_formatting, MemoryCategory};
 use crate::error::{Result, TinaError};
 
 /// Máximo de aprendizados por extração.
@@ -106,6 +111,15 @@ fn strip_code_fence(content: &str) -> &str {
 /// campo desconhecido, categoria fora da lista, mensagem de apoio
 /// inexistente — é erro: a extração inteira é recusada e nenhuma
 /// candidata é gravada.
+///
+/// Antes de validar, os caracteres de formatação invisíveis são
+/// removidos do conteúdo extraído (F-D da auditoria da PR #149):
+/// saída de modelo não tem uso legítimo para eles, e sequências
+/// de invisíveis poderiam carregar codificação não visível na
+/// tela de revisão. Se após a limpeza não restar conteúdo
+/// visível, o item é inválido e o lote inteiro é recusado. A
+/// limpeza é só desta fronteira: o registro manual do
+/// proprietário continua gravando o texto como digitado.
 pub fn parse_extraction_response(
     content: &str,
     valid_message_ids: &HashSet<String>,
@@ -149,7 +163,11 @@ pub fn parse_extraction_response(
             .get("content")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid_response("conteúdo ausente"))?;
-        let content = content_raw.trim();
+        // Limpeza da fronteira de extração: remove a formatação
+        // invisível antes de validar e gravar; o que resta é o
+        // conteúdo que a revisão supervisionada enxerga.
+        let cleaned = strip_invisible_formatting(content_raw);
+        let content = cleaned.trim();
         if !has_visible_content(content) {
             return Err(invalid_response("conteúdo sem texto visível"));
         }
@@ -544,6 +562,54 @@ mod tests {
                 .expect("cinco aprendizados cabem no teto")
                 .len(),
             5
+        );
+    }
+
+    #[test]
+    fn conteudo_quase_todo_invisivel_e_limpo_antes_de_validar() {
+        // F-D, caso da sonda P13: 1 caractere visível + 1.999
+        // ZWSP. Após a limpeza resta só o conteúdo visível, e é
+        // ele que seria gravado — nenhuma sequência invisível
+        // chega à fila de revisão.
+        let content = format!("x{}", "\u{200B}".repeat(1_999));
+        let response = serde_json::json!({
+            "learnings": [{"category": "context", "content": content}]
+        })
+        .to_string();
+        let parsed = parse_extraction_response(&response, &valid_ids())
+            .expect("conteúdo visível após a limpeza é válido");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].content, "x");
+
+        // Invisíveis no meio do texto visível também saem, sem
+        // alterar o texto que a revisão enxerga.
+        let response = serde_json::json!({
+            "learnings": [{
+                "category": "preference",
+                "content": "O cliente\u{200B} prefere segundas\u{13441}"
+            }]
+        })
+        .to_string();
+        let parsed = parse_extraction_response(&response, &valid_ids())
+            .expect("texto visível com invisíveis colados é válido");
+        assert_eq!(parsed[0].content, "O cliente prefere segundas");
+    }
+
+    #[test]
+    fn item_so_invisivel_apos_limpeza_invalida_o_lote() {
+        // Se a limpeza não deixa conteúdo visível, o item é
+        // inválido e o lote inteiro é recusado (transacional:
+        // nada é gravado, nem o item válido anterior).
+        let response = serde_json::json!({
+            "learnings": [
+                {"category": "context", "content": "aprendizado válido"},
+                {"category": "context", "content": "\u{200B}\u{FEFF}\u{13441}"}
+            ]
+        })
+        .to_string();
+        assert!(
+            parse_extraction_response(&response, &valid_ids()).is_err(),
+            "item só com invisíveis deve invalidar o lote"
         );
     }
 }

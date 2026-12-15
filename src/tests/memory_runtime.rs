@@ -781,6 +781,150 @@ async fn truncamento_sinalizado_com_total_correto() {
     fixture.cleanup().await;
 }
 
+/// F-A (auditoria da PR #149): memória vigente única acima do
+/// teto de caracteres por memória entra cortada no prompt e o
+/// truncamento é sinalizado no resultado e na auditoria, mesmo
+/// com total 1 e a única memória exibida.
+#[tokio::test]
+async fn truncamento_por_caracteres_sinalizado() {
+    let fixture = Fixture::new("truncamento-caracteres").await;
+    let memory_id = fixture
+        .approved_memory(
+            &fixture.employee,
+            MemoryCategory::Procedure,
+            &format!("aprendizado extenso {}", "x".repeat(1_500)),
+        )
+        .await;
+
+    let fake = FakeComplete::new(vec![stop_response("Feito.")]);
+    let run = fixture
+        .app
+        .run_employee_with(
+            &fixture.employee,
+            "Execute.",
+            &fixture.recorder,
+            complete_closure(fake.clone()),
+        )
+        .await
+        .expect("execução com memória longa deve concluir");
+    assert_eq!(run.memories_total, 1);
+    assert_eq!(run.memories.len(), 1);
+    assert_eq!(run.memories[0].memory_id, memory_id);
+    assert!(
+        run.memories_truncated,
+        "corte por caracteres deve ser sinalizado"
+    );
+    let system = fake.system_prompt();
+    assert!(system.contains('…'), "{system}");
+    assert!(system.contains("[memória truncada]"), "{system}");
+
+    let metadata: String = sqlx::query_scalar(
+        "SELECT metadata_json FROM organizational_audit_events \
+         WHERE entity_type = 'employee' AND action = 'experimental_run' AND outcome = 'success'",
+    )
+    .fetch_one(fixture.app.database().pool())
+    .await
+    .unwrap();
+    assert!(
+        metadata.contains("\"memories_truncated\":true"),
+        "{metadata}"
+    );
+    assert!(metadata.contains("\"memories_total\":1"), "{metadata}");
+    fixture.cleanup().await;
+}
+
+/// F-C (auditoria da PR #149): duplicata com ZWSP colado na
+/// candidata extraída é ignorada contra a vigente limpa, e o
+/// conteúdo gravado de um aprendizado novo sai sem invisíveis
+/// (F-D).
+#[tokio::test]
+async fn extracao_duplicada_com_invisivel_colado_e_ignorada() {
+    let fixture = Fixture::new("extracao-invisivel").await;
+    fixture
+        .approved_memory(
+            &fixture.employee,
+            MemoryCategory::Preference,
+            "O cliente prefere segundas",
+        )
+        .await;
+    let (session_id, _) = fixture.chat_with_messages().await;
+    let response = json!({
+        "learnings": [
+            {"category": "preference", "content": "O cliente prefere segundas\u{200B}"},
+            {"category": "context", "content": format!("Trabalha{} no turno da manhã", "\u{200B}".repeat(100))},
+        ]
+    })
+    .to_string();
+    let fake = FakeComplete::new(vec![stop_response(&response)]);
+    let summary = fixture
+        .app
+        .extract_employee_memory_from_chat_with(
+            &fixture.employee,
+            &session_id,
+            complete_closure(fake.clone()),
+        )
+        .await
+        .expect("extração com invisíveis deve concluir");
+    assert_eq!(summary.created, 1);
+    assert_eq!(
+        summary.skipped_duplicates, 1,
+        "duplicata com ZWSP colado deve ser ignorada"
+    );
+    let pending = fixture
+        .app
+        .owner_list_pending_employee_memories(&fixture.employee)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].content, "Trabalha no turno da manhã",
+        "conteúdo gravado não pode carregar invisíveis"
+    );
+    fixture.cleanup().await;
+}
+
+/// F-C, lado existente: vigente registrada com invisível colado
+/// (caminho manual do proprietário, sem limpeza) continua
+/// deduplicando a candidata limpa da extração, porque a
+/// normalização remove invisíveis dos dois lados.
+#[tokio::test]
+async fn extracao_duplicada_contra_vigente_com_invisivel() {
+    let fixture = Fixture::new("extracao-vigente-invisivel").await;
+    fixture
+        .approved_memory(
+            &fixture.employee,
+            MemoryCategory::Preference,
+            "O cliente prefere segun\u{200B}das",
+        )
+        .await;
+    let (session_id, _) = fixture.chat_with_messages().await;
+    let response = json!({
+        "learnings": [
+            {"category": "preference", "content": "O cliente prefere segundas"},
+        ]
+    })
+    .to_string();
+    let fake = FakeComplete::new(vec![stop_response(&response)]);
+    let summary = fixture
+        .app
+        .extract_employee_memory_from_chat_with(
+            &fixture.employee,
+            &session_id,
+            complete_closure(fake.clone()),
+        )
+        .await
+        .expect("extração deve concluir");
+    assert_eq!(summary.created, 0);
+    assert_eq!(summary.skipped_duplicates, 1);
+    assert!(fixture
+        .app
+        .owner_list_pending_employee_memories(&fixture.employee)
+        .await
+        .unwrap()
+        .is_empty());
+    fixture.cleanup().await;
+}
+
 /// Sem memória vigente, nenhum bloco é injetado e o comportamento
 /// atual não muda.
 #[tokio::test]

@@ -298,15 +298,17 @@ impl<'a> NewMemoryCandidate<'a> {
 ///
 /// Exceções explícitas dentro de L/S: caracteres classificados
 /// como letra ou símbolo mas desenhados como branco — os hangul
-/// fillers (U+115F, U+1160, U+3164, U+FFA0) e o braille em branco
-/// (U+2800). Sem a exceção, um texto só com eles passaria como
-/// "visível" sem mostrar nada.
+/// fillers (U+115F, U+1160, U+3164, U+FFA0), o braille em branco
+/// (U+2800) e os brancos hieroglíficos egípcios (U+13441,
+/// U+13442: controles de formatação de quadrantes desenhados como
+/// espaço em branco, F2d da auditoria da PR #141). Sem a exceção,
+/// um texto só com eles passaria como "visível" sem mostrar nada.
 fn is_visible_base_char(c: char) -> bool {
     use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
     if matches!(
         c,
-        '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+        '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}' | '\u{13441}' | '\u{13442}'
     ) {
         return false;
     }
@@ -617,7 +619,10 @@ mod input_tests {
             "\u{1160}",  // Lo: hangul filler medial
             "\u{3164}",  // Lo: hangul filler
             "\u{FFA0}",  // Lo: hangul filler halfwidth
-            "\u{00A0}",  // Zs: NBSP
+            "\u{13441}", // branco hieroglífico egípcio (F2d)
+            "\u{13442}", // branco hieroglífico egípcio (F2d)
+            "\u{13441}\u{13442}",
+            "\u{00A0}", // Zs: NBSP
             // Mistura só de invisíveis de classes diferentes.
             "\u{061C}\u{FE0F}\u{2800}\u{0301}\u{200B}",
         ] {
@@ -661,6 +666,7 @@ mod input_tests {
             "...",
             "Relatório às segundas, com acentuação",
             "会議の記録",
+            "\u{13000}",             // hieróglifo egípcio visível (contraste do F2d)
             "مرحبا\u{200F} بالعالم", // árabe com RLM no meio
             "שלום\u{200F} עולם",     // hebraico com RLM no meio
         ] {

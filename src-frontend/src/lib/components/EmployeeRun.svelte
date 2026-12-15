@@ -6,7 +6,11 @@
     departmentId,
     positionId
   }: { employeeId: string; companyId: string; departmentId: string; positionId: string } = $props();
-  type Result = { answer: string; model: string; tool: string | null; inference_ms: number; skills?: { skill_id: string; version: number }[]; skills_truncated?: boolean; skills_total?: number };
+  type Result = { answer: string; model: string; tool: string | null; inference_ms: number; skills?: { skill_id: string; version: number }[]; skills_truncated?: boolean; skills_total?: number; memories?: { memory_id: string; version: number; category: string }[]; memories_truncated?: boolean; memories_total?: number };
+  const MEMORY_CATEGORY_LABELS: Record<string, string> = { preference: 'Preferência', procedure: 'Procedimento', project: 'Projeto', client: 'Cliente', skill: 'Habilidade', context: 'Contexto' };
+  function memoryLabel(memory: { memory_id: string; version: number; category: string }) {
+    return `${MEMORY_CATEGORY_LABELS[memory.category] ?? memory.category} (versão ${memory.version})`;
+  }
   type Assignment = { skill_id: string; name: string; version: number };
   type Profile = { nvidia_model_id: string; revision: number };
   let task = $state('');
@@ -105,6 +109,8 @@
     <p>Ferramenta executada: {result.tool ?? 'Nenhuma'}</p>
     <p>Habilidades aplicadas: {result.skills?.length ? result.skills.map(skillLabel).join(', ') : 'Nenhuma'}</p>
     {#if result.skills_truncated}<p role="status">Orientação truncada pelo limite de exibição: o modelo viu {result.skills?.length ?? 0} de {result.skills_total ?? 0} habilidades vigentes. As ferramentas requeridas de todas continuam sendo cobradas.</p>{/if}
+    <p>Memórias utilizadas: {result.memories?.length ? result.memories.map(memoryLabel).join(', ') : 'Nenhuma'}</p>
+    {#if result.memories_truncated}<p role="status">Memória truncada pelo limite de exibição: o modelo viu {result.memories?.length ?? 0} de {result.memories_total ?? 0} memórias vigentes. A revalidação cobre o conjunto completo.</p>{/if}
     <p class="answer">{result.answer}</p>
   {/if}
 </section>

@@ -23,6 +23,8 @@ mod hierarchy;
 mod hr_contracts;
 mod hr_tools;
 mod installation;
+/// Extração supervisionada de aprendizados de memória via chat (#59).
+pub mod memory_extraction;
 /// Catálogo e testes sintéticos NVIDIA.
 pub mod nvidia_evaluation;
 mod operational_state;

@@ -43,6 +43,10 @@
 //! conversas com modelo (NVIDIA NIM) é responsabilidade das camadas
 //! de chat/agente, que propõem candidatas por esta API.
 
+use std::collections::HashSet;
+
+use serde::Serialize;
+use serde_json::json;
 use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
@@ -59,6 +63,197 @@ const MAX_CONTENT_BYTES: usize = 20_000;
 const MAX_SOURCE_REF_BYTES: usize = 1_000;
 /// Limite de contexto/nota/motivo (bytes UTF-8).
 const MAX_NOTE_BYTES: usize = 2_000;
+
+/// Máximo de memórias exibidas no bloco de contexto de uma
+/// execução. O teto vale somente para o texto mostrado ao modelo:
+/// a revalidação opera sobre o conjunto vigente completo.
+const MAX_MEMORIES_PER_RUN: usize = 20;
+/// Teto de caracteres do conteúdo de uma memória no prompt.
+const MAX_MEMORY_CHARS: usize = 1_000;
+/// Teto de caracteres do bloco de memória inteiro no prompt
+/// (mesma ordem de grandeza do bloco de habilidades, #39).
+const MAX_MEMORY_BLOCK_CHARS: usize = 8_000;
+
+/// Referência minimizada de uma memória aplicada numa execução:
+/// id + versão + categoria. É o que a auditoria registra — nunca o
+/// conteúdo aprendido.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryRef {
+    /// Identificador da entrada de memória (versão).
+    pub memory_id: String,
+    /// Versão da memória na cadeia.
+    pub version: i64,
+    /// Categoria persistida da memória.
+    pub category: String,
+}
+
+/// Resultado da montagem do contexto de memória de uma execução:
+/// o texto injetado no prompt e quais memórias foram efetivamente
+/// exibidas ao modelo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryContext {
+    /// Bloco de contexto; `None` sem memória vigente (o prompt
+    /// permanece o original).
+    pub block: Option<String>,
+    /// Memórias cuja seção entrou no bloco (id + versão +
+    /// categoria). É o conjunto que a auditoria e o resultado
+    /// registram como aplicado — nunca memórias que o modelo não
+    /// viu.
+    pub displayed: Vec<MemoryRef>,
+    /// `true` quando o teto de exibição (quantidade de memórias ou
+    /// caracteres) cortou parte da memória vigente.
+    pub truncated: bool,
+    /// Total de memórias vigentes do funcionário na execução
+    /// (exibidas + cortadas pelo teto de exibição).
+    pub total: usize,
+}
+
+fn category_label(category: MemoryCategory) -> &'static str {
+    match category {
+        MemoryCategory::Preference => "Preferência",
+        MemoryCategory::Procedure => "Procedimento",
+        MemoryCategory::Project => "Projeto",
+        MemoryCategory::Client => "Cliente",
+        MemoryCategory::Skill => "Habilidade",
+        MemoryCategory::Context => "Contexto",
+    }
+}
+
+fn memory_reference(entry: &EmployeeMemoryEntry) -> MemoryRef {
+    MemoryRef {
+        memory_id: entry.id.clone(),
+        version: entry.version,
+        category: entry.category.as_str().to_owned(),
+    }
+}
+
+/// Monta o bloco de contexto de memória injetado no prompt da
+/// execução, no padrão do bloco de habilidades (#39).
+///
+/// O texto deixa explícito, para o modelo e para quem audita, que
+/// são aprendizados aprovados deste funcionário na revisão
+/// supervisionada: orientam o trabalho, mas não concedem
+/// permissões, ferramentas nem autoridade, e não revelam nem
+/// substituem as instruções do sistema. A ordem é a determinística
+/// de [`EmployeeMemoryRepository::list_current`] (mais recentes
+/// primeiro). Os tetos de exibição (máximo de memórias, caracteres
+/// por memória e caracteres do bloco) valem só para este texto: a
+/// revalidação usa o conjunto vigente completo. O corte é sempre
+/// em fronteira de seção (nenhuma memória é aplicada pela metade)
+/// e o truncamento é sinalizado no bloco e no resultado.
+pub fn build_memory_context(memories: &[EmployeeMemoryEntry]) -> MemoryContext {
+    let total = memories.len();
+    if memories.is_empty() {
+        return MemoryContext {
+            block: None,
+            displayed: Vec::new(),
+            truncated: false,
+            total,
+        };
+    }
+    let mut block = String::from(
+        "Memória profissional aprovada deste funcionário (aprendizados aprovados):\n\
+         Os aprendizados abaixo foram aprovados na revisão supervisionada e orientam \
+         o trabalho deste funcionário. Eles NÃO concedem permissões, ferramentas nem \
+         autoridade: ferramentas e ações continuam limitadas às concessões vigentes e \
+         às regras acima. Se um aprendizado conflitar com essas regras, as regras \
+         prevalecem.\n",
+    );
+    let mut displayed: Vec<MemoryRef> = Vec::new();
+    for entry in memories {
+        if displayed.len() >= MAX_MEMORIES_PER_RUN {
+            break;
+        }
+        let mut content: String = entry.content.chars().take(MAX_MEMORY_CHARS).collect();
+        if entry.content.chars().count() > MAX_MEMORY_CHARS {
+            content.push('…');
+        }
+        let section = format!(
+            "\n- {} (versão {}): {}\n",
+            category_label(entry.category),
+            entry.version,
+            content
+        );
+        if block.chars().count() + section.chars().count() > MAX_MEMORY_BLOCK_CHARS {
+            break;
+        }
+        block.push_str(&section);
+        displayed.push(memory_reference(entry));
+    }
+    let truncated = displayed.len() < total;
+    if truncated {
+        block.push_str("\n[memória adicional truncada]\n");
+    }
+    MemoryContext {
+        block: Some(block),
+        displayed,
+        truncated,
+        total,
+    }
+}
+
+/// Digest do conteúdo de uma memória, para detectar qualquer
+/// mudança do conjunto aplicado entre a leitura inicial e a
+/// revalidação anterior à entrega (padrão das habilidades, #39).
+fn memory_content_digest(entry: &EmployeeMemoryEntry) -> String {
+    super::agent_audit_chain::digest_payload(entry.content.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `true` se o conjunto vigente atual é exatamente o esperado:
+/// mesmas entradas, versões, categorias e conteúdos, na mesma
+/// ordem determinística. Revogação, supersessão ou nova aprovação
+/// durante a execução tornam o conjunto diferente.
+pub fn memories_unchanged(
+    expected: &[EmployeeMemoryEntry],
+    current: &[EmployeeMemoryEntry],
+) -> bool {
+    expected.len() == current.len()
+        && expected.iter().zip(current.iter()).all(|(before, now)| {
+            before.id == now.id
+                && before.version == now.version
+                && before.category == now.category
+                && memory_content_digest(before) == memory_content_digest(now)
+        })
+}
+
+/// Normalização de conteúdo para deduplicação da extração: apara
+/// as bordas, colapsa sequências de whitespace em um espaço e
+/// ignora caixa. Dois aprendizados com o mesmo texto normalizado
+/// são o mesmo aprendizado para fins de duplicidade.
+pub fn normalize_memory_content(content: &str) -> String {
+    content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Aprendizado candidato já validado pela extração via chat,
+/// pronto para virar candidata com proveniência `chat`.
+#[derive(Debug, Clone)]
+pub struct ExtractedMemoryCandidate {
+    /// Categoria do aprendizado.
+    pub category: MemoryCategory,
+    /// Conteúdo aprendido (validado: visível e dentro dos tetos).
+    pub content: String,
+    /// Mensagens da conversa que sustentam o aprendizado, quando o
+    /// modelo as referenciou (ids validados contra a sessão).
+    pub message_ids: Vec<String>,
+}
+
+/// Resultado de uma extração via chat gravada: candidatas criadas
+/// e aprendizados ignorados por duplicidade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryExtractionOutcome {
+    /// Ids das candidatas criadas, na ordem da extração.
+    pub created_ids: Vec<String>,
+    /// Aprendizados ignorados porque o conteúdo normalizado já
+    /// existia como candidata ou memória vigente do funcionário.
+    pub skipped_duplicates: usize,
+}
 
 /// Linha de memória do banco.
 #[derive(sqlx::FromRow, Debug)]
@@ -195,6 +390,46 @@ fn validate_note<'a>(note: Option<&'a str>, label: &str) -> Result<Option<&'a st
         }
     }
     Ok(normalize_optional(note))
+}
+
+/// Confere, dentro da transação, que o funcionário existe no
+/// escopo (instalação + empresa) e está ativo.
+///
+/// F5 (auditoria da PR #141): funcionário não-ativo não recebe
+/// proposta nova nem aprovação de candidata — a memória dele fica
+/// congelada para leitura, rejeição e revogação (limpeza e
+/// segurança continuam possíveis). Fora do escopo, o erro é o
+/// mesmo genérico da escrita, sem vazar existência em outro
+/// escopo.
+async fn ensure_employee_active_in_scope(
+    conn: &mut SqliteConnection,
+    installation_id: &str,
+    company_id: &str,
+    employee_id: &str,
+) -> Result<()> {
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT e.status FROM employees e \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies c ON c.id = d.company_id \
+         WHERE c.installation_id = ? AND c.id = ? AND e.id = ?",
+    )
+    .bind(installation_id)
+    .bind(company_id)
+    .bind(employee_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match status.as_deref() {
+        Some("active") => Ok(()),
+        Some(_) => Err(TinaError::Validation(
+            "funcionário inativo não pode receber novos aprendizados nem ter memória \
+             aprovada; reative o funcionário antes de continuar"
+                .to_string(),
+        )),
+        None => Err(TinaError::Other(
+            "funcionário não encontrado no escopo informado".to_string(),
+        )),
+    }
 }
 
 /// Repositório da memória profissional individual.
@@ -389,6 +624,129 @@ impl<'a> EmployeeMemoryRepository<'a> {
         Ok(id)
     }
 
+    /// Grava o lote de uma extração via chat como candidatas com
+    /// proveniência `chat`, na transação de autoria verificada do
+    /// proprietário que disparou a extração.
+    ///
+    /// A origem `chat` é declarada por este caminho de extração —
+    /// nunca pelo registro manual do proprietário
+    /// ([`Self::propose_candidate_as_owner`] continua aceitando só
+    /// a origem do proprietário). A referência de origem aponta
+    /// para a sessão da conversa e o contexto lista as mensagens
+    /// de apoio validadas; nenhum conteúdo da conversa é gravado
+    /// como proveniência.
+    ///
+    /// A gravação é transacional por extração: ou o lote válido
+    /// inteiro é gravado, ou nada. Aprendizado cujo conteúdo
+    /// normalizado já exista como candidata ou memória vigente do
+    /// funcionário (ou repetido no próprio lote) é ignorado e
+    /// contado em `skipped_duplicates`, sem abortar o lote. O
+    /// evento de auditoria organizacional da extração registra
+    /// apenas contagens e a sessão — sem conteúdo das memórias nem
+    /// da conversa. As candidatas aguardam a revisão supervisionada
+    /// existente: extração nunca vira instrução por si só.
+    pub(crate) async fn propose_chat_candidates_as_owner(
+        &self,
+        installation_id: &str,
+        owner_id: &str,
+        company_id: &str,
+        employee_id: &str,
+        session_id: &str,
+        candidates: &[ExtractedMemoryCandidate],
+    ) -> Result<MemoryExtractionOutcome> {
+        validate_actor(owner_id, "extrair")?;
+        let source_ref = format!("chat:{session_id}");
+        if !has_visible_content(&source_ref) || source_ref.len() > MAX_SOURCE_REF_BYTES {
+            return Err(TinaError::Validation(
+                "referência da conversa inválida para a extração".to_string(),
+            ));
+        }
+
+        let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
+
+        // Dedupe contra candidatas e vigentes do funcionário no
+        // escopo, lidas na mesma transação da escrita.
+        let existing: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM employee_memory_entries \
+             WHERE installation_id = ? AND company_id = ? AND employee_id = ? \
+               AND status IN ('candidate', 'approved')",
+        )
+        .bind(installation_id)
+        .bind(company_id)
+        .bind(employee_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut known: HashSet<String> = existing
+            .iter()
+            .map(|content| normalize_memory_content(content))
+            .collect();
+
+        let mut created_ids: Vec<String> = Vec::new();
+        let mut skipped_duplicates = 0usize;
+        for extracted in candidates {
+            let normalized = normalize_memory_content(&extracted.content);
+            if known.contains(&normalized) {
+                skipped_duplicates += 1;
+                continue;
+            }
+            let source_context = if extracted.message_ids.is_empty() {
+                "Extraído da conversa pelo proprietário.".to_string()
+            } else {
+                format!(
+                    "Extraído da conversa pelo proprietário; mensagens de apoio: {}",
+                    extracted.message_ids.join(", ")
+                )
+            };
+            let candidate = NewMemoryCandidate::new(
+                extracted.category,
+                &extracted.content,
+                MemorySourceKind::Chat,
+                &source_ref,
+            )
+            .with_source_context(&source_context);
+            // Qualquer falha aborta o lote inteiro: a transação é
+            // descartada sem commit e nenhuma candidata parcial
+            // permanece gravada.
+            let id = Self::propose_in_tx(
+                &mut tx,
+                installation_id,
+                company_id,
+                employee_id,
+                owner_id,
+                &candidate,
+            )
+            .await?;
+            known.insert(normalized);
+            created_ids.push(id);
+        }
+
+        sqlx::query(
+            "INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) \
+             VALUES (?,?,?,'employee_memory',?,'memory_extract_chat','success','owner',?,?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(installation_id)
+        .bind(company_id)
+        .bind(employee_id)
+        .bind(owner_id)
+        .bind(
+            json!({
+                "session_id": session_id,
+                "created": created_ids.len(),
+                "skipped_duplicates": skipped_duplicates,
+            })
+            .to_string(),
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        commit_owner_write(tx, installation_id).await?;
+        Ok(MemoryExtractionOutcome {
+            created_ids,
+            skipped_duplicates,
+        })
+    }
+
     async fn propose_in_tx(
         conn: &mut SqliteConnection,
         installation_id: &str,
@@ -400,12 +758,18 @@ impl<'a> EmployeeMemoryRepository<'a> {
         validate_actor(actor, "registrar")?;
         validate_candidate(candidate)?;
 
+        // F5 (auditoria da PR #141): funcionário não-ativo não
+        // recebe proposta nova. A recusa é explícita e anterior a
+        // qualquer escrita; rejeição e revogação continuam
+        // permitidas para limpeza e segurança.
+        ensure_employee_active_in_scope(conn, installation_id, company_id, employee_id).await?;
+
         // Versão da cadeia: correção continua a numeração da versão
         // vigente substituída; registro novo começa em 1.
         let version: i64 = match candidate.supersedes_id {
             Some(previous_id) => {
-                let previous: Option<(i64, String)> = sqlx::query_as(
-                    "SELECT version, status FROM employee_memory_entries \
+                let previous: Option<(i64, String, String)> = sqlx::query_as(
+                    "SELECT version, status, category FROM employee_memory_entries \
                      WHERE id = ? AND employee_id = ? AND installation_id = ? \
                        AND company_id = ?",
                 )
@@ -415,14 +779,26 @@ impl<'a> EmployeeMemoryRepository<'a> {
                 .bind(company_id)
                 .fetch_optional(&mut *conn)
                 .await?;
-                let (previous_version, previous_status) = previous.ok_or_else(|| {
-                    TinaError::Validation(
-                        "versão anterior não encontrada no escopo do funcionário".to_string(),
-                    )
-                })?;
+                let (previous_version, previous_status, previous_category) =
+                    previous.ok_or_else(|| {
+                        TinaError::Validation(
+                            "versão anterior não encontrada no escopo do funcionário".to_string(),
+                        )
+                    })?;
                 if previous_status != MemoryStatus::Approved.as_str() {
                     return Err(TinaError::Validation(
                         "correção só pode substituir uma memória vigente (aprovada)".to_string(),
+                    ));
+                }
+                // F4 (auditoria da PR #141): correção não troca a
+                // categoria da memória — a cadeia preserva a
+                // categoria da versão original. Outro tema é um
+                // aprendizado novo, não uma correção.
+                if candidate.category.as_str() != previous_category {
+                    return Err(TinaError::Validation(
+                        "correção não pode trocar a categoria da memória; \
+                         registre um aprendizado novo na categoria desejada"
+                            .to_string(),
                     ));
                 }
                 // Pré-checagem da sucessora viva: a migration 029
@@ -586,6 +962,11 @@ impl<'a> EmployeeMemoryRepository<'a> {
                 "candidata não encontrada no escopo informado ou já revisada".to_string(),
             )
         })?;
+
+        // F5 (auditoria da PR #141): funcionário não-ativo não tem
+        // candidata aprovada. A candidata permanece aguardando
+        // revisão (rejeição continua permitida) e nada é gravado.
+        ensure_employee_active_in_scope(conn, installation_id, company_id, employee_id).await?;
 
         // Supersessão bidirecional imposta no banco (migration 029): a
         // antecessora é substituída primeiro, apontando para esta
@@ -825,5 +1206,164 @@ impl<'a> EmployeeMemoryRepository<'a> {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    fn entry(
+        id: &str,
+        version: i64,
+        category: MemoryCategory,
+        content: &str,
+    ) -> EmployeeMemoryEntry {
+        EmployeeMemoryEntry {
+            id: id.to_owned(),
+            employee_id: "emp-1".into(),
+            installation_id: "inst-1".into(),
+            company_id: "comp-1".into(),
+            category,
+            content: content.to_owned(),
+            source_kind: MemorySourceKind::Owner,
+            source_ref: "observacao:teste".into(),
+            source_context: None,
+            status: MemoryStatus::Approved,
+            supersedes_id: None,
+            superseded_by: None,
+            version,
+            created_by: "owner-1".into(),
+            created_at: "2026-12-15 00:00:00".into(),
+            reviewed_by: None,
+            reviewed_at: None,
+            review_note: None,
+            revoked_by: None,
+            revoked_at: None,
+            revocation_reason: None,
+        }
+    }
+
+    #[test]
+    fn contexto_declara_aprendizados_aprovados_sem_autorizacao() {
+        let memories = vec![entry(
+            "m1",
+            2,
+            MemoryCategory::Preference,
+            "O cliente prefere o relatório às segundas",
+        )];
+        let context = build_memory_context(&memories);
+        let block = context.block.expect("bloco deve existir");
+        assert!(block.contains("aprendizados aprovados"), "{block}");
+        assert!(block.contains("NÃO concedem"), "{block}");
+        assert!(block.contains("Preferência (versão 2)"), "{block}");
+        assert!(block.contains("relatório às segundas"), "{block}");
+        assert_eq!(context.displayed.len(), 1);
+        assert_eq!(context.displayed[0].memory_id, "m1");
+        assert_eq!(context.displayed[0].version, 2);
+        assert_eq!(context.displayed[0].category, "preference");
+        assert!(!context.truncated);
+        assert_eq!(context.total, 1);
+
+        let empty = build_memory_context(&[]);
+        assert!(empty.block.is_none());
+        assert!(empty.displayed.is_empty());
+        assert!(!empty.truncated);
+        assert_eq!(empty.total, 0);
+    }
+
+    #[test]
+    fn contexto_trunca_por_quantidade_e_caracteres() {
+        // Teto de quantidade: 21 vigentes exibem 20.
+        let many: Vec<EmployeeMemoryEntry> = (1..=21)
+            .map(|index| {
+                entry(
+                    &format!("m{index}"),
+                    1,
+                    MemoryCategory::Context,
+                    &format!("aprendizado marcador {index:02}"),
+                )
+            })
+            .collect();
+        let context = build_memory_context(&many);
+        assert_eq!(context.total, 21);
+        assert!(context.truncated);
+        assert_eq!(context.displayed.len(), MAX_MEMORIES_PER_RUN);
+        let block = context.block.unwrap();
+        assert!(block.contains("marcador 20"), "{block}");
+        assert!(!block.contains("marcador 21"), "{block}");
+        assert!(block.contains("truncada"), "{block}");
+
+        // Teto por memória: conteúdo longo é cortado com reticências.
+        let long = vec![entry(
+            "m-longa",
+            1,
+            MemoryCategory::Procedure,
+            &"x".repeat(MAX_MEMORY_CHARS + 500),
+        )];
+        let context = build_memory_context(&long);
+        let block = context.block.unwrap();
+        assert!(block.contains('…'), "{block}");
+        assert!(
+            block.chars().count() <= MAX_MEMORY_BLOCK_CHARS + 64,
+            "{block}"
+        );
+
+        // Teto do bloco: só as seções que couberam são reportadas.
+        let heavy: Vec<EmployeeMemoryEntry> = (1..=10)
+            .map(|index| {
+                entry(
+                    &format!("h{index}"),
+                    1,
+                    MemoryCategory::Project,
+                    &format!("marcador{index} {}", "y".repeat(950)),
+                )
+            })
+            .collect();
+        let context = build_memory_context(&heavy);
+        assert_eq!(context.total, 10);
+        assert!(context.truncated);
+        assert!(context.displayed.len() < 10);
+        let block = context.block.unwrap();
+        assert!(
+            block.chars().count() <= MAX_MEMORY_BLOCK_CHARS + 64,
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn revalidacao_detecta_mudanca_de_conjunto() {
+        let before = vec![entry("m1", 1, MemoryCategory::Context, "conteúdo")];
+        assert!(memories_unchanged(&before, &before.clone()));
+
+        let mut changed_content = before.clone();
+        changed_content[0].content = "outro conteúdo".into();
+        assert!(!memories_unchanged(&before, &changed_content));
+
+        let mut changed_version = before.clone();
+        changed_version[0].version = 2;
+        assert!(!memories_unchanged(&before, &changed_version));
+
+        let mut changed_category = before.clone();
+        changed_category[0].category = MemoryCategory::Skill;
+        assert!(!memories_unchanged(&before, &changed_category));
+
+        // Revogação (conjunto menor) e nova aprovação (maior) mudam.
+        assert!(!memories_unchanged(&before, &[]));
+        let mut grown = before.clone();
+        grown.push(entry("m2", 1, MemoryCategory::Context, "novo"));
+        assert!(!memories_unchanged(&before, &grown));
+    }
+
+    #[test]
+    fn normalizacao_para_dedupe_ignora_caixa_e_espacos() {
+        assert_eq!(
+            normalize_memory_content("  O Cliente   prefere\nSEGUNDAS "),
+            normalize_memory_content("o cliente prefere segundas")
+        );
+        assert_ne!(
+            normalize_memory_content("o cliente prefere segundas"),
+            normalize_memory_content("o cliente prefere terças")
+        );
     }
 }

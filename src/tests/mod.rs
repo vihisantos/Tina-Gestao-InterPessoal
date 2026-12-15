@@ -12,6 +12,7 @@ mod employee_memory;
 mod employee_runtime_profile;
 mod hierarchy;
 mod legacy_upgrade;
+mod memory_runtime;
 mod operational_state;
 mod organizational;
 mod owner_auth;

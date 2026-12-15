@@ -11,14 +11,18 @@
     STATUS_LABELS,
     approveEmployeeMemory,
     employeeMemoryHistory,
+    extractEmployeeMemoryFromChat,
+    listChatSessions,
     listEmployeeMemories,
     listEmployees,
     listPendingEmployeeMemories,
     proposeEmployeeMemory,
     rejectEmployeeMemory,
     revokeEmployeeMemory,
+    type ChatSessionOption,
     type EmployeeMemoryEntry,
-    type MemoryCategory
+    type MemoryCategory,
+    type MemoryExtractionSummary
   } from '$lib/memory';
 
   let employees = $state<EmployeeDirectoryEntry[]>([]);
@@ -43,9 +47,20 @@
   let formSourceContext = $state('');
   let correctionTarget = $state<EmployeeMemoryEntry | null>(null);
 
+  let chats = $state<ChatSessionOption[]>([]);
+  let loadingChats = $state(true);
+  let extractSessionId = $state('');
+  let extracting = $state(false);
+  let extractionResult = $state<MemoryExtractionSummary | null>(null);
+
   let epoch = 0;
   const chosen = $derived(employees.find((employee) => employee.id === employeeId));
-  const formValid = $derived(formContent.trim().length > 0 && formSourceRef.trim().length > 0);
+  // Funcionário inativo não recebe proposta nova, aprovação nem
+  // extração (F5); rejeição e revogação continuam disponíveis.
+  const employeeActive = $derived(chosen?.active ?? false);
+  const formValid = $derived(
+    employeeActive && formContent.trim().length > 0 && formSourceRef.trim().length > 0
+  );
 
   function formatDate(value: string | null): string {
     if (!value) return '';
@@ -66,6 +81,43 @@
       error = friendlyError(cause);
     } finally {
       loadingEmployees = false;
+    }
+  }
+
+  async function loadChats() {
+    loadingChats = true;
+    try {
+      chats = await listChatSessions();
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      loadingChats = false;
+    }
+  }
+
+  async function extractFromChat() {
+    if (extracting || busyId || !employeeId || !extractSessionId || !employeeActive) return;
+    const currentEpoch = epoch;
+    extracting = true;
+    error = '';
+    notice = '';
+    extractionResult = null;
+    try {
+      const summary = await extractEmployeeMemoryFromChat(employeeId, extractSessionId);
+      if (currentEpoch !== epoch) return;
+      extractionResult = summary;
+      notice =
+        summary.created > 0
+          ? 'Extração concluída. As candidatas criadas aguardam a sua revisão abaixo.'
+          : 'Extração concluída. Nenhuma candidata nova foi criada.';
+      await loadMemories();
+    } catch (cause) {
+      if (currentEpoch === epoch) error = friendlyError(cause);
+    } finally {
+      // loadMemories avança o epoch ao recarregar as filas; a
+      // extração terminou de qualquer forma, então o estado de
+      // ocupado sempre é liberado.
+      extracting = false;
     }
   }
 
@@ -178,6 +230,7 @@
 
   onMount(() => {
     void loadEmployees();
+    void loadChats();
     return () => {
       epoch++;
     };
@@ -227,11 +280,18 @@
 
 <div class="stack">
 <Card title="Funcionário">
+  {#snippet badge()}
+    {#if chosen && !employeeActive}<Badge>Funcionário inativo</Badge>{/if}
+  {/snippet}
   <label for="memory-employee">Quem é o funcionário?</label>
   <select
     id="memory-employee"
     bind:value={employeeId}
-    onchange={() => void loadMemories()}
+    onchange={() => {
+      extractionResult = null;
+      extractSessionId = '';
+      void loadMemories();
+    }}
     disabled={loadingEmployees}
   >
     <option value="">Selecione um funcionário</option>
@@ -248,12 +308,58 @@
   {:else if employees.length === 0}
     <p class="meta">Nenhum funcionário cadastrado ainda.</p>
   {/if}
+  {#if chosen && !employeeActive}
+    <p class="meta" role="status">
+      {chosen.name} está inativo: novos aprendizados, aprovações e extrações ficam
+      bloqueados até a reativação. Rejeitar candidatas e revogar memórias continuam
+      disponíveis.
+    </p>
+  {/if}
 </Card>
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 {#if notice}<p class="notice" role="status">{notice}</p>{/if}
 
 {#if chosen}
+  <Card title="Extrair aprendizados de uma conversa">
+    <p class="meta">
+      A Tina lê a conversa escolhida e propõe aprendizados sobre {chosen.name} como
+      candidatas, com a origem registrada. Nada vira memória sem a sua aprovação na
+      fila de revisão. A conversa é enviada ao modelo NVIDIA para a extração.
+    </p>
+    <label for="memory-extract-session">Conversa de origem</label>
+    <select
+      id="memory-extract-session"
+      bind:value={extractSessionId}
+      disabled={loadingChats || extracting || !employeeActive}
+    >
+      <option value="">Selecione uma conversa</option>
+      {#each chats as chat (chat.id)}
+        <option value={chat.id}>{chat.title} · {formatDate(chat.created_at)}</option>
+      {/each}
+    </select>
+    {#if loadingChats}
+      <p class="meta">Carregando conversas…</p>
+    {:else if chats.length === 0}
+      <p class="meta">Nenhuma conversa registrada ainda.</p>
+    {/if}
+    <div class="actions">
+      <Button
+        onclick={() => void extractFromChat()}
+        disabled={!employeeActive || extracting || busyId !== '' || !extractSessionId}
+      >
+        {extracting ? 'Extraindo…' : 'Extrair aprendizados'}
+      </Button>
+    </div>
+    {#if extractionResult}
+      <p class="meta" role="status">
+        {extractionResult.created} candidata(s) criada(s) aguardando revisão ·
+        {extractionResult.skippedDuplicates} ignorada(s) por já existir(em) como
+        candidata ou memória vigente.
+      </p>
+    {/if}
+  </Card>
+
   <Card title="Aguardando revisão">
     {#snippet badge()}
       <Badge tone={pending.length > 0 ? 'ok' : 'default'}>{pending.length}</Badge>
@@ -283,7 +389,10 @@
             disabled={busyId === entry.id}
           />
           <div class="actions">
-            <Button onclick={() => decide(entry, true)} disabled={busyId !== ''}>
+            <Button
+              onclick={() => decide(entry, true)}
+              disabled={busyId !== '' || !employeeActive}
+            >
               {busyId === entry.id ? 'Aprovando…' : 'Aprovar'}
             </Button>
             <Button
@@ -350,7 +459,7 @@
               <Button
                 variant="secondary"
                 onclick={() => startCorrection(entry)}
-                disabled={busyId !== ''}
+                disabled={busyId !== '' || !employeeActive}
               >
                 Corrigir
               </Button>
@@ -384,7 +493,7 @@
         </p>
       {/if}
       <label for="memory-category">Categoria</label>
-      <select id="memory-category" bind:value={formCategory} disabled={busyId === 'form'}>
+      <select id="memory-category" bind:value={formCategory} disabled={busyId === 'form' || !employeeActive}>
         {#each Object.entries(CATEGORY_LABELS) as [value, label] (value)}
           <option {value}>{label}</option>
         {/each}
@@ -395,7 +504,7 @@
         bind:value={formContent}
         rows="3"
         placeholder="Ex.: o cliente prefere receber o relatório às segundas"
-        disabled={busyId === 'form'}
+        disabled={busyId === 'form' || !employeeActive}
       ></textarea>
       <label for="memory-source-ref">Referência da origem</label>
       <input
@@ -403,7 +512,7 @@
         type="text"
         bind:value={formSourceRef}
         placeholder="Ex.: reunião semanal de 12/12, documento de onboarding"
-        disabled={busyId === 'form'}
+        disabled={busyId === 'form' || !employeeActive}
       />
       <label for="memory-source-context">Contexto da origem (opcional)</label>
       <input
@@ -411,7 +520,7 @@
         type="text"
         bind:value={formSourceContext}
         placeholder="Ex.: combinado com o cliente em conversa"
-        disabled={busyId === 'form'}
+        disabled={busyId === 'form' || !employeeActive}
       />
       <div class="actions">
         <Button onclick={submitLearning} disabled={!formValid || busyId !== ''}>

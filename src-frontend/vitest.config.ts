@@ -4,7 +4,12 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   plugins: [svelte({ preprocess: vitePreprocess() })],
   resolve: {
-    conditions: ['browser']
+    conditions: ['browser'],
+    // Páginas de rota importam via $lib (alias do SvelteKit);
+    // o ambiente de teste resolve o mesmo alias para src/lib.
+    alias: {
+      $lib: new URL('./src/lib', import.meta.url).pathname
+    }
   },
   test: {
     environment: 'jsdom',

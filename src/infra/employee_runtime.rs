@@ -106,6 +106,18 @@ pub struct EmployeeRun {
     /// Total de habilidades vigentes do funcionário na execução
     /// (exibidas + cortadas pelo teto de orientação).
     pub skills_total: usize,
+    /// Memórias profissionais cuja seção foi efetivamente exibida
+    /// ao modelo nesta execução (id + versão + categoria; o
+    /// conteúdo aprendido não é exposto nem persistido na
+    /// auditoria).
+    pub memories: Vec<super::employee_memory::MemoryRef>,
+    /// `true` quando o teto de exibição cortou parte da memória
+    /// vigente (a revalidação cobre o conjunto completo mesmo
+    /// assim).
+    pub memories_truncated: bool,
+    /// Total de memórias vigentes do funcionário na execução
+    /// (exibidas + cortadas pelo teto de exibição).
+    pub memories_total: usize,
 }
 
 /// Confere as ferramentas requeridas pelas habilidades vigentes.
@@ -176,6 +188,57 @@ async fn ensure_skills_current(
     ensure_skill_tools(pool, actor, scope, &current).await
 }
 
+/// Carrega a memória vigente do funcionário para a execução, no
+/// escopo instalação + empresa do funcionário.
+///
+/// Somente entradas aprovadas entram ([`list_current`]): candidatas,
+/// rejeitadas, revogadas e substituídas nunca orientam a execução —
+/// aprendizado candidato não vira instrução até validação (#59).
+/// Memória persistida ilegível (categoria, origem ou estado
+/// desconhecido) recusa a execução antes de qualquer inferência,
+/// de forma fail-closed como o manifesto ilegível das habilidades:
+/// a memória nunca some em silêncio enquanto consta vigente.
+///
+/// [`list_current`]: super::employee_memory::EmployeeMemoryRepository::list_current
+async fn load_memories(
+    pool: &SqlitePool,
+    installation: &str,
+    company_id: &str,
+    employee: &str,
+) -> Result<Vec<crate::core::memory::EmployeeMemoryEntry>> {
+    match super::employee_memory::EmployeeMemoryRepository::new(pool)
+        .list_current(installation, company_id, employee)
+        .await
+    {
+        Ok(memories) => Ok(memories),
+        Err(TinaError::Other(message)) => Err(TinaError::PermissionDenied(format!(
+            "memória profissional ilegível; execução recusada ({message})"
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+/// Revalida a memória vigente, no padrão de `ensure_skills_current`:
+/// revogação, supersessão ou nova aprovação durante a execução
+/// abortam a entrega — o resultado produzido com um conjunto de
+/// aprendizados que já não é o vigente é descartado, e o gateway
+/// registra a recusa.
+async fn ensure_memories_current(
+    pool: &SqlitePool,
+    installation: &str,
+    company_id: &str,
+    employee: &str,
+    expected: &[crate::core::memory::EmployeeMemoryEntry],
+) -> Result<()> {
+    let current = load_memories(pool, installation, company_id, employee).await?;
+    if !super::employee_memory::memories_unchanged(expected, &current) {
+        return Err(TinaError::Unauthorized(
+            "memória profissional do funcionário alterada durante a execução".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Trabalho da execução experimental: inferência NIM e a ferramenta
 /// de leitura de cargos, com as revalidações de escopo, sessão e
 /// perfil do caminho original. Só roda dentro do gateway auditado:
@@ -233,6 +296,17 @@ where
     let guidance = super::skills::build_guidance(&skills);
     let skill_refs: Vec<super::skills::SkillRef> = guidance.displayed.clone();
     let skills_truncated = guidance.truncated;
+    // Memória profissional vigente (#59): somente aprendizados
+    // aprovados do funcionário no escopo instalação + empresa, no
+    // conjunto completo (sem teto de exibição). Memória ilegível
+    // recusa a execução aqui, antes de qualquer inferência: o
+    // gateway registra o `denied`. Sem memória vigente, nenhum
+    // bloco é injetado e o comportamento atual não muda.
+    let memories = load_memories(pool, installation, &initial.company_id, employee).await?;
+    let memory_context = super::employee_memory::build_memory_context(&memories);
+    let memory_refs: Vec<super::employee_memory::MemoryRef> = memory_context.displayed.clone();
+    let memories_truncated = memory_context.truncated;
+    let memories_total = memory_context.total;
     let can_read = match super::tool_access::check_employee_tool(
         pool,
         &actor,
@@ -252,6 +326,14 @@ where
     // backend em cada ferramenta).
     let mut system_prompt = String::from("Você é um funcionário IA da Tina executando uma tarefa pontual do proprietário. Responda no seu papel e não invente ferramentas ou resultados. Não possui autoridade administrativa. Não execute ações externas. Se não houver dados, informe.");
     if let Some(block) = &guidance.block {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(block);
+    }
+    // A memória aprovada entra como contexto de aprendizados do
+    // funcionário — orientação, nunca autorização (o próprio bloco
+    // declara isso ao modelo; as concessões seguem sendo
+    // conferidas no backend em cada ferramenta).
+    if let Some(block) = &memory_context.block {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(block);
     }
@@ -275,6 +357,7 @@ where
     }
     ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
     ensure_skills_current(pool, installation, employee, &actor, &initial, &skills).await?;
+    ensure_memories_current(pool, installation, &initial.company_id, employee, &memories).await?;
     let mut used = None;
     if output
         .pointer("/choices/0/finish_reason")
@@ -322,6 +405,8 @@ where
         check_session()?;
         ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
         ensure_skills_current(pool, installation, employee, &actor, &initial, &skills).await?;
+        ensure_memories_current(pool, installation, &initial.company_id, employee, &memories)
+            .await?;
         let (final_output, elapsed) = complete(
             json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false}),
         )
@@ -340,8 +425,11 @@ where
     // Revalidação final antes da entrega: retirada de versão,
     // remoção de vínculo ou revogação de ferramenta requerida
     // durante a execução descartam o resultado (gateway registra
-    // a recusa), como o perfil e o escopo.
+    // a recusa), como o perfil e o escopo. O mesmo vale para a
+    // memória: revogação, supersessão ou nova aprovação durante a
+    // execução descartam o resultado.
     ensure_skills_current(pool, installation, employee, &actor, &initial, &skills).await?;
+    ensure_memories_current(pool, installation, &initial.company_id, employee, &memories).await?;
     if used.is_some() {
         super::tool_access::check_employee_tool(
             pool,
@@ -370,7 +458,7 @@ where
     sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'employee',?,'experimental_run','success','owner',?,?)")
         .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
         .bind(employee).bind(&app.config.owner_uuid)
-        .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms,"skills":skill_refs,"skills_truncated":skills_truncated,"skills_total":skills_total}).to_string())
+        .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms,"skills":skill_refs,"skills_truncated":skills_truncated,"skills_total":skills_total,"memories":memory_refs,"memories_truncated":memories_truncated,"memories_total":memories_total}).to_string())
         .execute(pool).await?;
     Ok(super::agent_execution::WorkOutput {
         value: EmployeeRun {
@@ -381,11 +469,15 @@ where
             skills: skill_refs.clone(),
             skills_truncated,
             skills_total,
+            memories: memory_refs.clone(),
+            memories_truncated,
+            memories_total,
         },
         // O payload posterior entra no digest minimizado do evento
-        // assinado: ids + versões das habilidades exibidas, a flag
-        // de truncamento e a contagem de vigentes — sem o conteúdo
-        // do procedimento.
+        // assinado: ids + versões das habilidades exibidas, ids +
+        // versões + categorias das memórias exibidas, as flags de
+        // truncamento e as contagens de vigentes — sem o conteúdo
+        // do procedimento nem dos aprendizados.
         payload_after: Some(json!({
             "answer": answer,
             "tool": used,
@@ -393,6 +485,9 @@ where
             "skills": skill_refs,
             "skills_truncated": skills_truncated,
             "skills_total": skills_total,
+            "memories": memory_refs,
+            "memories_truncated": memories_truncated,
+            "memories_total": memories_total,
         })),
     })
 }

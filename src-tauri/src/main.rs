@@ -599,6 +599,7 @@ fn main() {
             commands::list_pending_employee_memories,
             commands::employee_memory_history,
             commands::propose_employee_memory,
+            commands::extract_employee_memory_from_chat,
             commands::approve_employee_memory,
             commands::reject_employee_memory,
             commands::revoke_employee_memory,

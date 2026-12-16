@@ -17,14 +17,24 @@
 //! Todas as consultas são escopadas por instalação (e empresa, na escrita),
 //! no padrão dos demais repositórios de `src/infra/`.
 
+use std::collections::HashSet;
+
+use serde_json::json;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use super::audit::{begin_owner_write_immediate, commit_owner_write_checked, SessionGuard};
 use crate::core::memory::has_visible_content;
 use crate::core::performance::{
     validate_criterion_key, validate_iso_date, validate_iso_date_or_datetime,
 };
 use crate::error::{Result, TinaError};
+
+/// Identidade estável da Tina Central como avaliadora de rascunhos
+/// gerados a partir das fontes vivas de evidência (issue #60). É a
+/// coordenadora da instalação, nunca acima do proprietário: o
+/// rascunho só vira registro com a revisão do proprietário.
+pub(crate) const TINA_CENTRAL_REVIEWER_ID: &str = "tina-central";
 
 /// Resultado profissional avaliado em um período.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,6 +507,166 @@ const REVIEW_COLUMNS: &str = "id, installation_id, company_id, employee_id, peri
     supersedes_id, supersession_reason, owner_reviewer_id, owner_reviewed_at, \
     created_at, completed_at";
 
+/// Campos de um rascunho já aparados e validados pelo repositório.
+struct ValidatedDraftFields {
+    summary: String,
+    reviewer_id: String,
+    period_start: String,
+    period_end: String,
+    supersession_reason: Option<String>,
+}
+
+/// Aparara e valida os campos textuais de um rascunho com mensagens
+/// de domínio — a exposição (IPC/UI) nunca vaza o erro cru dos
+/// CHECKs da migration 030. Identidades (avaliador) exigem conteúdo
+/// visível, não só não-vazio após o corte (M2 da auditoria da
+/// PR #142): um identificador só com caracteres invisíveis não é
+/// identidade.
+fn validate_draft_fields(
+    summary: &str,
+    reviewer_id: &str,
+    period_start: &str,
+    period_end: &str,
+    supersession_reason: Option<&str>,
+) -> Result<ValidatedDraftFields> {
+    let summary = summary.trim();
+    if !has_visible_content(summary) {
+        return Err(TinaError::Validation(
+            "avaliação exige síntese contextualizada".to_string(),
+        ));
+    }
+    let reviewer_id = reviewer_id.trim();
+    if !has_visible_content(reviewer_id) {
+        return Err(TinaError::Validation(
+            "avaliação exige avaliador identificado".to_string(),
+        ));
+    }
+    let period_start = validate_iso_date(period_start).map_err(TinaError::Validation)?;
+    let period_end = validate_iso_date(period_end).map_err(TinaError::Validation)?;
+    if period_end < period_start {
+        return Err(TinaError::Validation(
+            "período da avaliação termina antes de começar".to_string(),
+        ));
+    }
+    let supersession_reason = match supersession_reason {
+        Some(reason) => {
+            let reason = reason.trim();
+            if !has_visible_content(reason) {
+                return Err(TinaError::Validation(
+                    "supersessão exige justificativa".to_string(),
+                ));
+            }
+            Some(reason.to_string())
+        }
+        None => None,
+    };
+    Ok(ValidatedDraftFields {
+        summary: summary.to_string(),
+        reviewer_id: reviewer_id.to_string(),
+        period_start: period_start.to_string(),
+        period_end: period_end.to_string(),
+        supersession_reason,
+    })
+}
+
+/// Valida os campos textuais de uma evidência e devolve os valores
+/// aparados. Data do fato vazia ou só com caracteres invisíveis
+/// vira `None`; presente, precisa ser data ISO real.
+fn validate_evidence_fields(
+    evidence_ref: &str,
+    description: &str,
+    occurred_at: Option<&str>,
+) -> Result<(String, String, Option<String>)> {
+    let evidence_ref = evidence_ref.trim();
+    let description = description.trim();
+    if !has_visible_content(evidence_ref) || !has_visible_content(description) {
+        return Err(TinaError::Validation(
+            "evidência exige referência e descrição".to_string(),
+        ));
+    }
+    let occurred_at = match occurred_at
+        .map(str::trim)
+        .filter(|text| has_visible_content(text))
+    {
+        Some(value) => Some(
+            validate_iso_date_or_datetime(value)
+                .map_err(TinaError::Validation)?
+                .to_string(),
+        ),
+        None => None,
+    };
+    Ok((
+        evidence_ref.to_string(),
+        description.to_string(),
+        occurred_at,
+    ))
+}
+
+/// Valida os campos textuais de um critério e devolve os valores
+/// aparados: chave estável e justificativa com conteúdo visível.
+fn validate_criterion_fields(
+    criterion_key: &str,
+    justification: &str,
+) -> Result<(String, String)> {
+    let criterion_key = validate_criterion_key(criterion_key).map_err(TinaError::Validation)?;
+    let justification = justification.trim();
+    if !has_visible_content(justification) {
+        return Err(TinaError::Validation(
+            "critério exige chave e justificativa".to_string(),
+        ));
+    }
+    Ok((criterion_key.to_string(), justification.to_string()))
+}
+
+/// Erro específico de chave de critério repetida no mesmo rascunho
+/// (M1 da auditoria da PR #142): a UNIQUE da migration 030 continua
+/// sendo a última linha, mas quem usa a tela recebe a causa, não um
+/// erro genérico de banco.
+fn duplicate_criterion_error(criterion_key: &str) -> TinaError {
+    TinaError::Validation(format!(
+        "este rascunho já tem um critério com a chave '{criterion_key}'; \
+         use outra chave para o novo critério"
+    ))
+}
+
+/// Parâmetros para gravar, em uma única transação, um rascunho da
+/// Tina Central lastreado nas fontes vivas de evidência (issue #60).
+///
+/// O rascunho nasce `draft` com avaliadora Tina Central; critérios e
+/// evidências entram na mesma transação (ou nada entra) e a
+/// conclusão continua exigindo a revisão do proprietário pelo fluxo
+/// existente.
+#[derive(Debug, Clone)]
+pub struct TinaCentralDraft<'a> {
+    /// Instalação à qual a avaliação pertence.
+    pub installation_id: &'a str,
+    /// Proprietário autenticado que autorizou a geração (ator da
+    /// trilha de auditoria; a avaliadora gravada é a Tina Central).
+    pub owner_id: &'a str,
+    /// Empresa atual do funcionário.
+    pub company_id: &'a str,
+    /// Matrícula permanente do funcionário avaliado.
+    pub employee_id: &'a str,
+    /// Início do período avaliado (`AAAA-MM-DD`).
+    pub period_start: &'a str,
+    /// Fim do período avaliado (`AAAA-MM-DD`).
+    pub period_end: &'a str,
+    /// Resultado sugerido a partir dos fatos do período.
+    pub outcome: ReviewOutcome,
+    /// Síntese contextualizada do rascunho.
+    pub summary: &'a str,
+    /// Critérios estruturados do rascunho (ao menos um).
+    pub criteria: &'a [NewReviewCriterion<'a>],
+    /// Evidências referenciadas do rascunho (ao menos uma).
+    pub evidence: &'a [NewReviewEvidence<'a>],
+    /// Total de fatos verificáveis reunidos das fontes vivas no
+    /// período (antes do teto de exibição ao modelo). Vai só para a
+    /// auditoria minimizada, como contagem.
+    pub facts_considered: usize,
+    /// Modelo NIM que produziu o rascunho (auditoria minimizada).
+    pub model_id: &'a str,
+}
+
 /// Repositório de avaliações profissionais.
 pub struct PerformanceReviewRepository<'a> {
     pool: &'a SqlitePool,
@@ -525,41 +695,13 @@ impl<'a> PerformanceReviewRepository<'a> {
         supersession_reason: Option<&str>,
         version: i64,
     ) -> Result<PerformanceReview> {
-        // Valores textuais são aparados antes de gravar e textos sem
-        // conteúdo visível são rejeitados aqui, com mensagem de
-        // domínio — a exposição (IPC/UI) nunca vaza o erro cru dos
-        // CHECKs da migration 030.
-        let summary = new.summary.trim();
-        if !has_visible_content(summary) {
-            return Err(TinaError::Validation(
-                "avaliação exige síntese contextualizada".to_string(),
-            ));
-        }
-        let reviewer_id = new.reviewer_id.trim();
-        if reviewer_id.is_empty() {
-            return Err(TinaError::Validation(
-                "avaliação exige avaliador identificado".to_string(),
-            ));
-        }
-        let period_start = validate_iso_date(new.period_start).map_err(TinaError::Validation)?;
-        let period_end = validate_iso_date(new.period_end).map_err(TinaError::Validation)?;
-        if period_end < period_start {
-            return Err(TinaError::Validation(
-                "período da avaliação termina antes de começar".to_string(),
-            ));
-        }
-        let supersession_reason = match supersession_reason {
-            Some(reason) => {
-                let reason = reason.trim();
-                if !has_visible_content(reason) {
-                    return Err(TinaError::Validation(
-                        "supersessão exige justificativa".to_string(),
-                    ));
-                }
-                Some(reason)
-            }
-            None => None,
-        };
+        let fields = validate_draft_fields(
+            new.summary,
+            new.reviewer_id,
+            new.period_start,
+            new.period_end,
+            supersession_reason,
+        )?;
 
         let id = Uuid::new_v4().to_string();
         sqlx::query(
@@ -575,21 +717,210 @@ impl<'a> PerformanceReviewRepository<'a> {
         .bind(new.installation_id)
         .bind(new.company_id)
         .bind(new.employee_id)
-        .bind(period_start)
-        .bind(period_end)
+        .bind(&fields.period_start)
+        .bind(&fields.period_end)
         .bind(new.reviewer_type.as_str())
-        .bind(reviewer_id)
+        .bind(&fields.reviewer_id)
         .bind(new.outcome.as_str())
-        .bind(summary)
+        .bind(&fields.summary)
         .bind(version)
         .bind(supersedes_id)
-        .bind(supersession_reason)
+        .bind(&fields.supersession_reason)
         .execute(self.pool)
         .await?;
 
         self.get(&id, new.installation_id)
             .await?
             .ok_or_else(|| TinaError::Other("avaliação recém-criada não localizada".to_string()))
+    }
+
+    /// Grava um rascunho da Tina Central com critérios e evidências
+    /// em uma única transação de autoria do proprietário (issue #60).
+    ///
+    /// Tudo ou nada: escopo e atividade do funcionário são
+    /// reconferidos dentro da transação, cada critério/evidência é
+    /// validado como nos caminhos individuais e qualquer falha
+    /// descarta a transação inteira — nenhum rascunho parcial
+    /// permanece. O evento de auditoria da geração é minimizado
+    /// (contagens, período e modelo; sem síntese, justificativas ou
+    /// descrições) e a sessão do proprietário é revalidada
+    /// imediatamente antes do commit pela guarda informada. O
+    /// rascunho nasce editável e só vira registro pela conclusão
+    /// com revisão do proprietário ([`Self::complete`]).
+    pub async fn create_tina_central_draft_as_owner(
+        &self,
+        draft: TinaCentralDraft<'_>,
+        session_guard: SessionGuard<'_>,
+    ) -> Result<PerformanceReview> {
+        if draft.criteria.is_empty() {
+            return Err(TinaError::Validation(
+                "rascunho da Tina exige ao menos um critério estruturado".to_string(),
+            ));
+        }
+        if draft.evidence.is_empty() {
+            return Err(TinaError::Validation(
+                "rascunho da Tina exige ao menos uma evidência referenciada".to_string(),
+            ));
+        }
+        let fields = validate_draft_fields(
+            draft.summary,
+            TINA_CENTRAL_REVIEWER_ID,
+            draft.period_start,
+            draft.period_end,
+            None,
+        )?;
+        // Critérios e evidências validados antes de abrir a
+        // transação: chave repetida dentro do próprio lote é o
+        // mesmo erro específico do caminho individual (M1).
+        let mut criteria = Vec::with_capacity(draft.criteria.len());
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        for criterion in draft.criteria {
+            let (criterion_key, justification) =
+                validate_criterion_fields(criterion.criterion_key, criterion.justification)?;
+            if !seen_keys.insert(criterion_key.clone()) {
+                return Err(duplicate_criterion_error(&criterion_key));
+            }
+            criteria.push((criterion_key, criterion.verdict, justification));
+        }
+        let mut evidence = Vec::with_capacity(draft.evidence.len());
+        for item in draft.evidence {
+            let (evidence_ref, description, occurred_at) =
+                validate_evidence_fields(item.evidence_ref, item.description, item.occurred_at)?;
+            evidence.push((item.evidence_kind, evidence_ref, description, occurred_at));
+        }
+
+        let mut tx =
+            begin_owner_write_immediate(self.pool, draft.installation_id, draft.owner_id).await?;
+
+        // Escopo e atividade reconferidos na transação da escrita:
+        // funcionário fora da empresa/instalação é erro genérico e
+        // funcionário inativo não recebe avaliação nova (padrão F5
+        // da memória). O trigger de escopo da 030 reforça no INSERT.
+        let employee_status: Option<String> = sqlx::query_scalar(
+            "SELECT e.status FROM employees e \
+             JOIN positions p ON p.id = e.position_id \
+             JOIN departments d ON d.id = p.department_id \
+             JOIN companies c ON c.id = d.company_id \
+             WHERE e.id = ? AND c.id = ? AND c.installation_id = ?",
+        )
+        .bind(draft.employee_id)
+        .bind(draft.company_id)
+        .bind(draft.installation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match employee_status.as_deref() {
+            None => {
+                return Err(TinaError::Validation(
+                    "funcionário não encontrado nesta instalação".to_string(),
+                ));
+            }
+            Some("active") => {}
+            Some(_) => {
+                return Err(TinaError::Validation(
+                    "funcionário inativo não pode receber nova avaliação; \
+                     reative o funcionário antes de continuar"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let review_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO performance_reviews (
+                id, installation_id, company_id, employee_id, period_start,
+                period_end, reviewer_type, reviewer_id, outcome, summary,
+                status, version, supersedes_id, supersession_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, 'tina_central', ?, ?, ?, 'draft', 1, NULL, NULL)
+            "#,
+        )
+        .bind(&review_id)
+        .bind(draft.installation_id)
+        .bind(draft.company_id)
+        .bind(draft.employee_id)
+        .bind(&fields.period_start)
+        .bind(&fields.period_end)
+        .bind(&fields.reviewer_id)
+        .bind(draft.outcome.as_str())
+        .bind(&fields.summary)
+        .execute(&mut *tx)
+        .await?;
+
+        for (criterion_key, verdict, justification) in &criteria {
+            sqlx::query(
+                r#"
+                INSERT INTO performance_review_criteria
+                    (id, review_id, criterion_key, verdict, justification)
+                VALUES (?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&review_id)
+            .bind(criterion_key)
+            .bind(verdict.as_str())
+            .bind(justification)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| {
+                if error.to_string().contains("UNIQUE constraint failed") {
+                    duplicate_criterion_error(criterion_key)
+                } else {
+                    TinaError::from(error)
+                }
+            })?;
+        }
+        for (evidence_kind, evidence_ref, description, occurred_at) in &evidence {
+            sqlx::query(
+                r#"
+                INSERT INTO performance_review_evidence
+                    (id, review_id, evidence_kind, evidence_ref, description, occurred_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&review_id)
+            .bind(evidence_kind.as_str())
+            .bind(evidence_ref)
+            .bind(description)
+            .bind(occurred_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Auditoria minimizada da geração: contagens, período e
+        // modelo — nenhum conteúdo do rascunho ou dos fatos.
+        sqlx::query(
+            "INSERT INTO organizational_audit_events \
+             (id, installation_id, company_id, entity_type, entity_id, action, outcome, \
+              actor_type, actor_id, metadata_json) \
+             VALUES (?, ?, ?, 'performance_review', ?, 'draft_generated', 'success', \
+                     'owner', ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(draft.installation_id)
+        .bind(draft.company_id)
+        .bind(&review_id)
+        .bind(draft.owner_id)
+        .bind(
+            json!({
+                "reviewer_type": "tina_central",
+                "model_id": draft.model_id,
+                "period_start": fields.period_start,
+                "period_end": fields.period_end,
+                "facts_considered": draft.facts_considered,
+                "criteria": criteria.len(),
+                "evidence": evidence.len(),
+            })
+            .to_string(),
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        commit_owner_write_checked(tx, draft.installation_id, session_guard).await?;
+
+        self.get(&review_id, draft.installation_id)
+            .await?
+            .ok_or_else(|| TinaError::Other("rascunho gerado não localizado".to_string()))
     }
 
     /// Adiciona uma evidência referenciada a um rascunho de avaliação.
@@ -600,26 +931,11 @@ impl<'a> PerformanceReviewRepository<'a> {
         evidence: NewReviewEvidence<'_>,
     ) -> Result<ReviewEvidence> {
         self.require_draft(review_id, installation_id).await?;
-        let evidence_ref = evidence.evidence_ref.trim();
-        let description = evidence.description.trim();
-        if !has_visible_content(evidence_ref) || !has_visible_content(description) {
-            return Err(TinaError::Validation(
-                "evidência exige referência e descrição".to_string(),
-            ));
-        }
-        // Data do fato: aparada; vazia ou só com caracteres invisíveis
-        // vira `None`; presente, precisa ser data ISO real (datetime
-        // com `T` também é aceito).
-        let occurred_at = match evidence
-            .occurred_at
-            .map(str::trim)
-            .filter(|text| has_visible_content(text))
-        {
-            Some(value) => {
-                Some(validate_iso_date_or_datetime(value).map_err(TinaError::Validation)?)
-            }
-            None => None,
-        };
+        let (evidence_ref, description, occurred_at) = validate_evidence_fields(
+            evidence.evidence_ref,
+            evidence.description,
+            evidence.occurred_at,
+        )?;
 
         let id = Uuid::new_v4().to_string();
         sqlx::query(
@@ -632,9 +948,9 @@ impl<'a> PerformanceReviewRepository<'a> {
         .bind(&id)
         .bind(review_id)
         .bind(evidence.evidence_kind.as_str())
-        .bind(evidence_ref)
-        .bind(description)
-        .bind(occurred_at)
+        .bind(&evidence_ref)
+        .bind(&description)
+        .bind(&occurred_at)
         .execute(self.pool)
         .await?;
 
@@ -664,16 +980,21 @@ impl<'a> PerformanceReviewRepository<'a> {
         criterion: NewReviewCriterion<'_>,
     ) -> Result<ReviewCriterion> {
         self.require_draft(review_id, installation_id).await?;
-        // A chave é um identificador estável: aparada, com conteúdo
-        // visível e sem whitespace (nem caracteres invisíveis) no
-        // meio. A justificativa também exige conteúdo visível.
-        let criterion_key =
-            validate_criterion_key(criterion.criterion_key).map_err(TinaError::Validation)?;
-        let justification = criterion.justification.trim();
-        if !has_visible_content(justification) {
-            return Err(TinaError::Validation(
-                "critério exige chave e justificativa".to_string(),
-            ));
+        let (criterion_key, justification) =
+            validate_criterion_fields(criterion.criterion_key, criterion.justification)?;
+        // Chave repetida no mesmo rascunho é erro específico (M1),
+        // conferido antes da escrita; a UNIQUE da 030 segue como
+        // última linha contra escrita concorrente.
+        let duplicate: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM performance_review_criteria \
+             WHERE review_id = ? AND criterion_key = ?",
+        )
+        .bind(review_id)
+        .bind(&criterion_key)
+        .fetch_one(self.pool)
+        .await?;
+        if duplicate > 0 {
+            return Err(duplicate_criterion_error(&criterion_key));
         }
 
         let id = Uuid::new_v4().to_string();
@@ -686,11 +1007,18 @@ impl<'a> PerformanceReviewRepository<'a> {
         )
         .bind(&id)
         .bind(review_id)
-        .bind(criterion_key)
+        .bind(&criterion_key)
         .bind(criterion.verdict.as_str())
-        .bind(justification)
+        .bind(&justification)
         .execute(self.pool)
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.to_string().contains("UNIQUE constraint failed") {
+                duplicate_criterion_error(&criterion_key)
+            } else {
+                TinaError::from(error)
+            }
+        })?;
 
         let row = sqlx::query_as::<_, ReviewCriterionRow>(
             "SELECT id, review_id, criterion_key, verdict, justification, created_at \
@@ -722,8 +1050,10 @@ impl<'a> PerformanceReviewRepository<'a> {
         installation_id: &str,
         owner_reviewer_id: &str,
     ) -> Result<PerformanceReview> {
+        // M2: identidade do revisor exige conteúdo visível, não só
+        // não-vazio após o corte.
         let owner_reviewer_id = owner_reviewer_id.trim();
-        if owner_reviewer_id.is_empty() {
+        if !has_visible_content(owner_reviewer_id) {
             return Err(TinaError::Validation(
                 "conclusão exige revisão do proprietário identificado".to_string(),
             ));
@@ -850,8 +1180,10 @@ impl<'a> PerformanceReviewRepository<'a> {
         installation_id: &str,
         owner_reviewer_id: &str,
     ) -> Result<PerformanceReview> {
+        // M2: identidade do revisor exige conteúdo visível, não só
+        // não-vazio após o corte.
         let owner_reviewer_id = owner_reviewer_id.trim();
-        if owner_reviewer_id.is_empty() {
+        if !has_visible_content(owner_reviewer_id) {
             return Err(TinaError::Validation(
                 "conclusão exige revisão do proprietário identificado".to_string(),
             ));

@@ -280,7 +280,7 @@ impl TinaApp {
     pub fn require_owner(&self, operation: Operation) -> Result<()> {
         if !self.owner_access.is_unlocked()? {
             return Err(TinaError::Unauthorized(
-                "sessÃƒÂ£o do proprietÃƒÂ¡rio bloqueada".into(),
+                "sessão do proprietário bloqueada".into(),
             ));
         }
         let context = ActorContext::verified(self.config.installation_id.clone(), Actor::Owner);
@@ -2148,6 +2148,22 @@ impl TinaApp {
             &|| self.assert_plan_session(marker),
         )
         .await
+    }
+
+    /// Porta de sessão para os commands IPC de escrita de
+    /// avaliações: a sessão é conferida (com negação auditada)
+    /// antes da validação dos valores recebidos, para uma entrada
+    /// inválida com sessão bloqueada não vazar a ordem das
+    /// checagens nem pular o registro da tentativa (M4 da auditoria
+    /// da PR #142). Os métodos `owner_*` reconferem a sessão ao
+    /// executar.
+    pub async fn ensure_owner_performance_write(
+        &self,
+        employee_id: &str,
+        action: &str,
+    ) -> Result<()> {
+        self.require_owner_performance_write(employee_id, action)
+            .await
     }
 
     /// Exige sessão desbloqueada para escrita de avaliações

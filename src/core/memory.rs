@@ -298,15 +298,17 @@ impl<'a> NewMemoryCandidate<'a> {
 ///
 /// Exceções explícitas dentro de L/S: caracteres classificados
 /// como letra ou símbolo mas desenhados como branco — os hangul
-/// fillers (U+115F, U+1160, U+3164, U+FFA0) e o braille em branco
-/// (U+2800). Sem a exceção, um texto só com eles passaria como
-/// "visível" sem mostrar nada.
+/// fillers (U+115F, U+1160, U+3164, U+FFA0), o braille em branco
+/// (U+2800) e os brancos hieroglíficos egípcios (U+13441,
+/// U+13442: controles de formatação de quadrantes desenhados como
+/// espaço em branco, F2d da auditoria da PR #141). Sem a exceção,
+/// um texto só com eles passaria como "visível" sem mostrar nada.
 fn is_visible_base_char(c: char) -> bool {
     use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
     if matches!(
         c,
-        '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+        '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}' | '\u{13441}' | '\u{13442}'
     ) {
         return false;
     }
@@ -330,6 +332,50 @@ fn is_visible_base_char(c: char) -> bool {
 /// nenhum caractere que renderize um glifo.
 pub fn has_visible_content(text: &str) -> bool {
     text.chars().any(is_visible_base_char)
+}
+
+/// `true` se o caractere é formatação invisível: não renderiza
+/// glifo próprio e só pode afetar (ou esconder) o texto ao redor.
+///
+/// A classificação reusa a mesma regra por categoria Unicode de
+/// [`has_visible_content`]: é invisível o que não é caractere-base
+/// visível (L, N, P, S — incluindo as exceções desenhadas como
+/// branco, como U+13441/U+13442), não é whitespace e não é marca
+/// combinante. Isso cobre a formatação (Cf: ZWSP, ZWNJ/ZWJ,
+/// marcas direcionais, word-joiner, BOM, tags), controles (Cc),
+/// uso privado (Co) e não atribuídos (Cn). Whitespace fica fora
+/// porque quem chama trata separadores à parte (colapso/aparo), e
+/// marcas combinantes (M) ficam fora porque carregam acentos e
+/// sinais vocálicos legítimos sobre um caractere-base (ex.:
+/// "e" + U+0301) — exceto as marcas sem qualquer efeito visual
+/// conhecido (U+034F, U+17B4, U+17B5), que contam como
+/// formatação invisível.
+pub fn is_invisible_formatting_char(c: char) -> bool {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+    if matches!(c, '\u{034F}' | '\u{17B4}' | '\u{17B5}') {
+        return true;
+    }
+    !is_visible_base_char(c)
+        && !c.is_whitespace()
+        && c.general_category_group() != GeneralCategoryGroup::Mark
+}
+
+/// Remove os caracteres de formatação invisíveis do texto,
+/// preservando todo o conteúdo visível, os separadores e as
+/// marcas combinantes legítimas.
+///
+/// Usado nas fronteiras em que invisíveis não têm uso legítimo e
+/// só serviriam para esconder codificação ou evadir comparação:
+/// a chave de deduplicação da extração e o conteúdo extraído do
+/// modelo antes de validar/gravar (F-C/F-D da auditoria da PR
+/// #149). O registro manual do proprietário não passa por esta
+/// limpeza: texto visível com ZWJ ou marcas direcionais continua
+/// aceito e gravado como digitado.
+pub fn strip_invisible_formatting(text: &str) -> String {
+    text.chars()
+        .filter(|c| !is_invisible_formatting_char(*c))
+        .collect()
 }
 
 /// Converte os valores textuais recebidos da camada de uso (IPC/UI)
@@ -617,7 +663,10 @@ mod input_tests {
             "\u{1160}",  // Lo: hangul filler medial
             "\u{3164}",  // Lo: hangul filler
             "\u{FFA0}",  // Lo: hangul filler halfwidth
-            "\u{00A0}",  // Zs: NBSP
+            "\u{13441}", // branco hieroglífico egípcio (F2d)
+            "\u{13442}", // branco hieroglífico egípcio (F2d)
+            "\u{13441}\u{13442}",
+            "\u{00A0}", // Zs: NBSP
             // Mistura só de invisíveis de classes diferentes.
             "\u{061C}\u{FE0F}\u{2800}\u{0301}\u{200B}",
         ] {
@@ -661,6 +710,7 @@ mod input_tests {
             "...",
             "Relatório às segundas, com acentuação",
             "会議の記録",
+            "\u{13000}",             // hieróglifo egípcio visível (contraste do F2d)
             "مرحبا\u{200F} بالعالم", // árabe com RLM no meio
             "שלום\u{200F} עולם",     // hebraico com RLM no meio
         ] {
@@ -678,6 +728,54 @@ mod input_tests {
                 "motivo visível deve ser aceito: {visible:?}"
             );
         }
+    }
+
+    #[test]
+    fn strip_invisible_formatting_removes_only_invisible_formatting() {
+        // F-C/F-D (auditoria da PR #149): a limpeza remove a
+        // formatação invisível colada no texto — ZWSP, branco
+        // hieroglífico, word-joiner, BOM, marca direcional — sem
+        // tocar no conteúdo visível, nos separadores nem nos
+        // acentos combinantes legítimos.
+        for invisible in [
+            '\u{200B}',  // ZWSP
+            '\u{13441}', // branco hieroglífico (F2d)
+            '\u{13442}',
+            '\u{2060}', // word-joiner
+            '\u{FEFF}', // BOM
+            '\u{200E}', // marca direcional
+            '\u{034F}', // combining grapheme joiner (sem efeito visual)
+            '\u{2800}', // braille em branco
+        ] {
+            assert!(
+                is_invisible_formatting_char(invisible),
+                "deve ser formatação invisível: {invisible:?}"
+            );
+        }
+        assert_eq!(
+            strip_invisible_formatting("O cliente prefere segundas\u{200B}"),
+            "O cliente prefere segundas"
+        );
+        assert_eq!(strip_invisible_formatting("segun\u{13441}das"), "segundas");
+        assert_eq!(strip_invisible_formatting("relato\u{2060}rio"), "relatorio");
+        // Texto visível, separadores e combinantes com base ficam.
+        assert_eq!(
+            strip_invisible_formatting("Relatório às segundas"),
+            "Relatório às segundas"
+        );
+        assert_eq!(strip_invisible_formatting("e\u{0301}"), "e\u{0301}");
+        assert_eq!(
+            strip_invisible_formatting("a\u{00A0}b"),
+            "a\u{00A0}b",
+            "NBSP é separador, não formatação: quem chama colapsa"
+        );
+        // Só invisíveis: nada resta (a fronteira rejeita depois).
+        let only_invisible = strip_invisible_formatting("\u{200B}\u{FEFF}\u{13441}");
+        assert!(only_invisible.is_empty());
+        assert!(!has_visible_content(&only_invisible));
+        // Caso da sonda P13: 1 visível + 1.999 ZWSP vira só o visível.
+        let p13 = format!("x{}", "\u{200B}".repeat(1_999));
+        assert_eq!(strip_invisible_formatting(&p13), "x");
     }
 
     #[test]

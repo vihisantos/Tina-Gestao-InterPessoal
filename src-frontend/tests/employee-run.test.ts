@@ -98,6 +98,28 @@ describe('EmployeeRun', () => {
     expect(view.queryByRole('status')).toBeNull();
   });
 
+  it('mostra as memórias utilizadas na execução com truncamento sinalizado', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'run_employee') {
+        return Promise.resolve({
+          ...runResult,
+          memories: [{ memory_id: 'mem-1', version: 2, category: 'preference' }],
+          memories_truncated: true,
+          memories_total: 21
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    const view = render(EmployeeRun, props());
+    await fireEvent.input(view.getByLabelText('Instrução'), { target: { value: 'Envie o relatório' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Executar tarefa' }));
+
+    await waitFor(() =>
+      expect(view.getByText(/Memórias utilizadas: Preferência \(versão 2\)/)).toBeTruthy()
+    );
+    expect(view.getByText(/o modelo viu 1 de 21 memórias vigentes/)).toBeTruthy();
+  });
+
   it('não envia aprovação sem o contexto organizacional completo', async () => {
     const view = render(EmployeeRun, props({ positionId: '' }));
     await fireEvent.input(view.getByLabelText('Modelo NVIDIA'), { target: { value: 'nvidia/modelo' } });

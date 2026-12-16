@@ -93,9 +93,45 @@ export const STATUS_LABELS: Record<MemoryStatus, string> = {
   superseded: 'Substituída'
 };
 
+/** Resumo de uma extração de aprendizados via chat. */
+export type MemoryExtractionSummary = {
+  employeeId: string;
+  sessionId: string;
+  created: number;
+  skippedDuplicates: number;
+  createdIds: string[];
+};
+
+/** Conversa do proprietário disponível para extração. */
+export type ChatSessionOption = {
+  id: string;
+  title: string;
+  created_at: string;
+};
+
 /** Funcionários disponíveis para seleção, pelo diretório existente. */
 export function listEmployees(): Promise<EmployeeDirectoryEntry[]> {
   return invoke<EmployeeDirectoryEntry[]>('list_employee_directory');
+}
+
+/** Conversas do proprietário, para escolher a origem da extração. */
+export function listChatSessions(): Promise<ChatSessionOption[]> {
+  return invoke<ChatSessionOption[]>('chat_list');
+}
+
+/**
+ * Extrai aprendizados candidatos de uma conversa para a memória do
+ * funcionário. As candidatas aguardam a revisão supervisionada —
+ * extração nunca aprova memória.
+ */
+export function extractEmployeeMemoryFromChat(
+  employeeId: string,
+  sessionId: string
+): Promise<MemoryExtractionSummary> {
+  return invoke<MemoryExtractionSummary>('extract_employee_memory_from_chat', {
+    employeeId,
+    sessionId
+  });
 }
 
 /** Memória vigente (aprovada) do funcionário. */

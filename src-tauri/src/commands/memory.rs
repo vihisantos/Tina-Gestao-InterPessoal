@@ -15,6 +15,7 @@ use tina::core::memory::{
     normalize_optional, owner_candidate_from_persisted, validate_revocation_reason,
     EmployeeMemoryEntry,
 };
+use tina::infra::memory_extraction::MemoryExtractionSummary;
 use tina::{TinaApp, TinaError};
 
 /// Converte um erro do backend em mensagem segura para a UI.
@@ -149,6 +150,26 @@ pub async fn reject_employee_memory(
             &memory_id,
             normalize_optional(review_note.as_deref()),
         )
+        .await
+        .map_err(user_facing_error)
+}
+
+/// Extrai aprendizados candidatos de uma conversa do proprietário
+/// para a memória de um funcionário, usando o modelo NIM do chat.
+///
+/// As candidatas nascem com proveniência `chat` declarada pelo
+/// caminho de extração e aguardam a revisão supervisionada
+/// existente — extração nunca aprova memória. Devolve o resumo com
+/// criadas, ignoradas por duplicidade e ids. Resposta do modelo
+/// fora do formato é erro e nenhuma candidata é gravada.
+#[tauri::command]
+pub async fn extract_employee_memory_from_chat(
+    state: State<'_, TinaApp>,
+    employee_id: String,
+    session_id: String,
+) -> Result<MemoryExtractionSummary, String> {
+    state
+        .owner_extract_employee_memory_from_chat(&employee_id, &session_id)
         .await
         .map_err(user_facing_error)
 }

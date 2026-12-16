@@ -64,16 +64,23 @@ const TRANSCRIPT_BUDGET_BYTES: usize = 12_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryExtractionSummary {
-    /// Funcionário dono das candidatas criadas.
+    /// Funcionário dono das candidatas criadas. Uso interno e de
+    /// teste: a tela já sabe quem selecionou, então o id não vai
+    /// ao payload IPC (F6 da #150).
+    #[serde(skip_serializing)]
     pub employee_id: String,
-    /// Conversa de origem da extração.
+    /// Conversa de origem da extração. Só uso interno (F6).
+    #[serde(skip_serializing)]
     pub session_id: String,
     /// Quantidade de candidatas criadas.
     pub created: usize,
     /// Aprendizados ignorados porque já existiam como candidata ou
     /// memória vigente do funcionário.
     pub skipped_duplicates: usize,
-    /// Ids das candidatas criadas, na ordem da extração.
+    /// Ids das candidatas criadas, na ordem da extração. Uso
+    /// interno e de teste: a tela recarrega a fila de revisão e
+    /// não usa os ids (F6).
+    #[serde(skip_serializing)]
     pub created_ids: Vec<String>,
 }
 
@@ -596,6 +603,42 @@ mod tests {
     }
 
     #[test]
+    fn seletores_de_variacao_colados_sao_limpos_na_extracao() {
+        // R-1 (#150), sonda R6 no caminho da extração: seletores
+        // colados/duplicados saem do conteúdo antes de validar e
+        // gravar; o VS16 legítimo após emoji fica.
+        let response = serde_json::json!({
+            "learnings": [
+                {
+                    "category": "preference",
+                    "content": "O cliente prefere segundas\u{FE0F}\u{FE0F}\u{E0100}"
+                },
+                {
+                    "category": "context",
+                    "content": "Reunião \u{2764}\u{FE0F} às segundas"
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_extraction_response(&response, &valid_ids())
+            .expect("conteúdo visível após a limpeza é válido");
+        assert_eq!(parsed[0].content, "O cliente prefere segundas");
+        assert_eq!(parsed[1].content, "Reunião \u{2764}\u{FE0F} às segundas");
+
+        // Item só com seletores de variação não é aprendizado:
+        // após a limpeza não resta conteúdo visível e o lote é
+        // recusado.
+        let response = serde_json::json!({
+            "learnings": [{"category": "context", "content": "\u{FE0F}\u{E0100}\u{FE00}"}]
+        })
+        .to_string();
+        assert!(
+            parse_extraction_response(&response, &valid_ids()).is_err(),
+            "item só com seletores de variação deve invalidar o lote"
+        );
+    }
+
+    #[test]
     fn item_so_invisivel_apos_limpeza_invalida_o_lote() {
         // Se a limpeza não deixa conteúdo visível, o item é
         // inválido e o lote inteiro é recusado (transacional:
@@ -611,5 +654,30 @@ mod tests {
             parse_extraction_response(&response, &valid_ids()).is_err(),
             "item só com invisíveis deve invalidar o lote"
         );
+    }
+
+    #[test]
+    fn payload_do_resumo_nao_expoe_ids_internos() {
+        // F6 (#150): o resumo que vai ao IPC carrega só as
+        // contagens que a tela exibe; funcionário, conversa e
+        // ids das candidatas ficam no uso interno.
+        let summary = MemoryExtractionSummary {
+            employee_id: "emp-1".to_string(),
+            session_id: "chat-1".to_string(),
+            created: 2,
+            skipped_duplicates: 1,
+            created_ids: vec!["mem-1".to_string(), "mem-2".to_string()],
+        };
+        let payload = serde_json::to_value(&summary).expect("serialização do resumo");
+        let object = payload.as_object().expect("payload é objeto");
+        for internal in ["employeeId", "sessionId", "createdIds"] {
+            assert!(
+                !object.contains_key(internal),
+                "id interno não pode ir ao IPC: {internal}"
+            );
+        }
+        assert_eq!(object["created"], serde_json::json!(2));
+        assert_eq!(object["skippedDuplicates"], serde_json::json!(1));
+        assert_eq!(object.len(), 2, "só as contagens vão ao payload");
     }
 }

@@ -160,7 +160,8 @@ pub async fn reject_employee_memory(
 /// As candidatas nascem com proveniência `chat` declarada pelo
 /// caminho de extração e aguardam a revisão supervisionada
 /// existente — extração nunca aprova memória. Devolve o resumo com
-/// criadas, ignoradas por duplicidade e ids. Resposta do modelo
+/// as contagens de criadas e ignoradas por duplicidade (os ids são
+/// internos e não vão ao payload, F6 da #150). Resposta do modelo
 /// fora do formato é erro e nenhuma candidata é gravada.
 #[tauri::command]
 pub async fn extract_employee_memory_from_chat(

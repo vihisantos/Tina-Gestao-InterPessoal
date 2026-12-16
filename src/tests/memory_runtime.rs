@@ -925,6 +925,102 @@ async fn extracao_duplicada_contra_vigente_com_invisivel() {
     fixture.cleanup().await;
 }
 
+/// R-1 (#150), sonda R6 ponta a ponta: duplicata com seletores
+/// de variação colados (U+FE0F repetido, U+E0100) é ignorada
+/// contra a vigente limpa, o aprendizado novo é gravado sem os
+/// seletores colados e o VS16 legítimo após emoji sobrevive à
+/// limpeza da extração.
+#[tokio::test]
+async fn extracao_duplicada_com_seletor_de_variacao_e_ignorada() {
+    let fixture = Fixture::new("extracao-seletor-variacao").await;
+    fixture
+        .approved_memory(
+            &fixture.employee,
+            MemoryCategory::Preference,
+            "O cliente prefere segundas",
+        )
+        .await;
+    let (session_id, _) = fixture.chat_with_messages().await;
+    let response = json!({
+        "learnings": [
+            {"category": "preference", "content": "O cliente prefere segundas\u{FE0F}\u{FE0F}\u{E0100}"},
+            {"category": "context", "content": "Trabalha no turno da manhã\u{FE0F}"},
+            {"category": "context", "content": "Reunião \u{2764}\u{FE0F} às segundas"},
+        ]
+    })
+    .to_string();
+    let fake = FakeComplete::new(vec![stop_response(&response)]);
+    let summary = fixture
+        .app
+        .extract_employee_memory_from_chat_with(
+            &fixture.employee,
+            &session_id,
+            complete_closure(fake.clone()),
+        )
+        .await
+        .expect("extração com seletores deve concluir");
+    assert_eq!(summary.created, 2);
+    assert_eq!(
+        summary.skipped_duplicates, 1,
+        "duplicata com seletor colado deve ser ignorada"
+    );
+    let pending = fixture
+        .app
+        .owner_list_pending_employee_memories(&fixture.employee)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending
+            .iter()
+            .any(|entry| entry.content == "Trabalha no turno da manhã"),
+        "seletor colado não pode chegar à fila de revisão: {pending:?}"
+    );
+    assert!(
+        pending
+            .iter()
+            .any(|entry| entry.content == "Reunião \u{2764}\u{FE0F} às segundas"),
+        "VS16 legítimo após emoji deve sobreviver à limpeza: {pending:?}"
+    );
+    fixture.cleanup().await;
+}
+
+/// R-1 (#150), lado existente: vigente manual com VS16 legítimo
+/// (gravada como digitada, sem limpeza) deduplica a candidata
+/// extraída sem o seletor — na chave de dedupe, "❤️" e "❤" são
+/// o mesmo aprendizado.
+#[tokio::test]
+async fn extracao_duplicada_contra_vigente_com_vs16() {
+    let fixture = Fixture::new("extracao-vigente-vs16").await;
+    fixture
+        .approved_memory(
+            &fixture.employee,
+            MemoryCategory::Context,
+            "Reunião \u{2764}\u{FE0F} às segundas",
+        )
+        .await;
+    let (session_id, _) = fixture.chat_with_messages().await;
+    let response = json!({
+        "learnings": [
+            {"category": "context", "content": "Reunião \u{2764} às segundas"},
+        ]
+    })
+    .to_string();
+    let fake = FakeComplete::new(vec![stop_response(&response)]);
+    let summary = fixture
+        .app
+        .extract_employee_memory_from_chat_with(
+            &fixture.employee,
+            &session_id,
+            complete_closure(fake.clone()),
+        )
+        .await
+        .expect("extração deve concluir");
+    assert_eq!(summary.created, 0);
+    assert_eq!(summary.skipped_duplicates, 1);
+    fixture.cleanup().await;
+}
+
 /// Sem memória vigente, nenhum bloco é injetado e o comportamento
 /// atual não muda.
 #[tokio::test]

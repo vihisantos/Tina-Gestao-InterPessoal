@@ -23,24 +23,17 @@ const chat = { id: 'chat-1', title: 'Conversa de extração', created_at: '2026-
 function candidate(overrides: Partial<EmployeeMemoryEntry> = {}): EmployeeMemoryEntry {
   return {
     id: 'mem-1',
-    employeeId: 'emp-1',
-    installationId: 'inst-1',
-    companyId: 'co-1',
     category: 'preference',
     content: 'Prefere receber o relatório às segundas',
     sourceKind: 'chat',
     sourceRef: 'chat:chat-1',
     sourceContext: 'Extraído da conversa pelo proprietário.',
     status: 'candidate',
-    supersedesId: null,
-    supersededBy: null,
+    isCorrection: false,
     version: 1,
-    createdBy: 'owner-1',
     createdAt: '2026-12-15 10:05:00',
-    reviewedBy: null,
     reviewedAt: null,
     reviewNote: null,
-    revokedBy: null,
     revokedAt: null,
     revocationReason: null,
     ...overrides
@@ -63,11 +56,8 @@ beforeEach(() => {
     if (command === 'extract_employee_memory_from_chat') {
       pendingRows = [candidate()];
       return Promise.resolve({
-        employeeId: 'emp-1',
-        sessionId: 'chat-1',
         created: 1,
-        skippedDuplicates: 1,
-        createdIds: ['mem-1']
+        skippedDuplicates: 1
       });
     }
     return Promise.resolve(undefined);
@@ -107,7 +97,7 @@ describe('Memória profissional', () => {
   });
 
   it('funcionário inativo bloqueia aprovação, extração e registro, mas permite rejeitar', async () => {
-    pendingRows = [candidate({ employeeId: 'emp-2' })];
+    pendingRows = [candidate()];
     const view = render(MemoryPage);
     await waitFor(() => expect(view.getByText(/Funcionário Inativo/)).toBeTruthy());
 

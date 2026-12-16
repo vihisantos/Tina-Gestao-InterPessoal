@@ -32,27 +32,30 @@ export type MemoryStatus =
   | 'revoked'
   | 'superseded';
 
-/** Entrada de memória profissional, com proveniência e decisões. */
+/**
+ * Entrada de memória profissional, com proveniência e decisões.
+ *
+ * Só os campos que a tela de revisão usa: ids internos de
+ * escopo e de atores (funcionário, instalação, empresa, autor,
+ * revisor, revogador e ids da cadeia de versões) ficam no
+ * backend e não vão ao payload IPC (F6 da #150) — da cadeia só
+ * vai `isCorrection`, o fato de ser correção de uma versão
+ * anterior, que é o que a tela exibe. O `id` da própria entrada
+ * vai porque aprovar/rejeitar/corrigir/revogar agem sobre ela.
+ */
 export type EmployeeMemoryEntry = {
   id: string;
-  employeeId: string;
-  installationId: string;
-  companyId: string;
   category: MemoryCategory;
   content: string;
   sourceKind: MemorySourceKind;
   sourceRef: string;
   sourceContext: string | null;
   status: MemoryStatus;
-  supersedesId: string | null;
-  supersededBy: string | null;
+  isCorrection: boolean;
   version: number;
-  createdBy: string;
   createdAt: string;
-  reviewedBy: string | null;
   reviewedAt: string | null;
   reviewNote: string | null;
-  revokedBy: string | null;
   revokedAt: string | null;
   revocationReason: string | null;
 };
@@ -93,13 +96,14 @@ export const STATUS_LABELS: Record<MemoryStatus, string> = {
   superseded: 'Substituída'
 };
 
-/** Resumo de uma extração de aprendizados via chat. */
+/**
+ * Resumo de uma extração de aprendizados via chat. Só as
+ * contagens: os ids (funcionário, conversa e candidatas
+ * criadas) são internos e não vão ao payload (F6 da #150).
+ */
 export type MemoryExtractionSummary = {
-  employeeId: string;
-  sessionId: string;
   created: number;
   skippedDuplicates: number;
-  createdIds: string[];
 };
 
 /** Conversa do proprietário disponível para extração. */

@@ -244,7 +244,7 @@
   </p>
   <p class="meta">
     Versão {entry.version}
-    {#if entry.supersedesId}· correção de uma versão anterior{/if}
+    {#if entry.isCorrection}· correção de uma versão anterior{/if}
     · registrado em {formatDate(entry.createdAt)}
   </p>
 {/snippet}

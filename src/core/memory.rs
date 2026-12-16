@@ -157,10 +157,15 @@ pub struct EmployeeMemoryEntry {
     /// Identidade da entrada (versão).
     pub id: String,
     /// Matrícula permanente do funcionário dono da memória.
+    /// Uso interno (escopo e auditoria): não vai ao payload IPC,
+    /// que a tela de revisão não usa (F6 da #150).
+    #[serde(skip_serializing)]
     pub employee_id: String,
-    /// Instalação do escopo registrado.
+    /// Instalação do escopo registrado. Só uso interno (F6).
+    #[serde(skip_serializing)]
     pub installation_id: String,
-    /// Empresa do escopo registrado.
+    /// Empresa do escopo registrado. Só uso interno (F6).
+    #[serde(skip_serializing)]
     pub company_id: String,
     /// Categoria da memória.
     #[serde(serialize_with = "serialize_category")]
@@ -178,27 +183,48 @@ pub struct EmployeeMemoryEntry {
     #[serde(serialize_with = "serialize_status")]
     pub status: MemoryStatus,
     /// Versão anterior corrigida por esta entrada, se houver.
+    /// No payload IPC vai só o fato de ser correção
+    /// (`isCorrection`): a tela marca a correção sem precisar do
+    /// id da versão anterior (F6 da #150); o id em si fica no
+    /// uso interno (cadeia de versões e auditoria).
+    #[serde(rename = "isCorrection", serialize_with = "serialize_is_correction")]
     pub supersedes_id: Option<String>,
     /// Versão mais nova que substituiu esta entrada, se houver.
+    /// Só uso interno: a tela marca a correção pelo
+    /// `isCorrection`/`version`, sem precisar do id sucessor (F6).
+    #[serde(skip_serializing)]
     pub superseded_by: Option<String>,
     /// Número da versão na cadeia (1 = registro original).
     pub version: i64,
-    /// Ator que registrou a candidata.
+    /// Ator que registrou a candidata. Só uso interno/auditoria:
+    /// a tela mostra a origem (`source_kind`), não o id do ator (F6).
+    #[serde(skip_serializing)]
     pub created_by: String,
     /// Momento do registro.
     pub created_at: String,
-    /// Revisor da aprovação/rejeição, quando revisada.
+    /// Revisor da aprovação/rejeição, quando revisada. Só uso
+    /// interno/auditoria (F6).
+    #[serde(skip_serializing)]
     pub reviewed_by: Option<String>,
     /// Momento da revisão, quando revisada.
     pub reviewed_at: Option<String>,
     /// Observação da revisão, quando houver.
     pub review_note: Option<String>,
-    /// Autor da revogação, quando revogada.
+    /// Autor da revogação, quando revogada. Só uso
+    /// interno/auditoria (F6).
+    #[serde(skip_serializing)]
     pub revoked_by: Option<String>,
     /// Momento da revogação, quando revogada.
     pub revoked_at: Option<String>,
     /// Motivo da revogação, quando revogada.
     pub revocation_reason: Option<String>,
+}
+
+fn serialize_is_correction<S>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_bool(value.is_some())
 }
 
 fn serialize_category<S>(value: &MemoryCategory, serializer: S) -> Result<S::Ok, S::Error>
@@ -348,17 +374,73 @@ pub fn has_visible_content(text: &str) -> bool {
 /// marcas combinantes (M) ficam fora porque carregam acentos e
 /// sinais vocálicos legítimos sobre um caractere-base (ex.:
 /// "e" + U+0301) — exceto as marcas sem qualquer efeito visual
-/// conhecido (U+034F, U+17B4, U+17B5), que contam como
-/// formatação invisível.
+/// conhecido (U+034F, U+17B4, U+17B5) e os seletores de
+/// variação (U+FE00–U+FE0F, U+E0100–U+E01EF), que contam como
+/// formatação invisível: sem base que os utilize, não renderizam
+/// nada (ver [`is_variation_selector`]; a limpeza em
+/// [`strip_invisible_formatting`] preserva o seletor legítimo
+/// único após a base certa).
 pub fn is_invisible_formatting_char(c: char) -> bool {
     use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
-    if matches!(c, '\u{034F}' | '\u{17B4}' | '\u{17B5}') {
+    if matches!(c, '\u{034F}' | '\u{17B4}' | '\u{17B5}') || is_variation_selector(c) {
         return true;
     }
     !is_visible_base_char(c)
         && !c.is_whitespace()
         && c.general_category_group() != GeneralCategoryGroup::Mark
+}
+
+/// `true` se o caractere é um seletor de variação (variation
+/// selector): U+FE00–U+FE0F ou U+E0100–U+E01EF.
+///
+/// Seletores de variação são marcas combinantes (Mn) sem glifo
+/// próprio: sozinhos não contam como conteúdo visível
+/// ([`has_visible_content`] já os exclui por categoria) e colados
+/// a um texto qualquer só servem para esconder codificação ou
+/// evadir comparação (R-1 da issue #150). O uso legítimo é
+/// estreito: VS15/VS16 (U+FE0E/U+FE0F) escolhem apresentação
+/// texto/emoji após uma base com apresentação dupla, e os
+/// seletores ideográficos (U+E0100–U+E01EF) escolhem a forma de
+/// um ideógrafo CJK. [`strip_invisible_formatting`] preserva só
+/// esses usos; a chave de deduplicação remove todos, para
+/// "❤️" e "❤" valerem como o mesmo aprendizado.
+pub fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// `true` se `base` aceita legitimamente o seletor `selector`
+/// logo após si: VS15/VS16 após base com apresentação dupla
+/// (símbolos — ex.: ❤ U+2764, ⭐ U+2B50, © U+00A9 — mais as
+/// pontuações com forma emoji U+203C, U+2049, U+3030, U+303D, o
+/// ℹ U+2139, classificado como letra, e as bases de keycap
+/// `0`–`9`, `#` e `*`, cuja forma emoji é dígito + VS16 +
+/// U+20E3) e seletor ideográfico após ideógrafo CJK. Qualquer
+/// outro pareamento (VS após letra comum, VS1–VS13
+/// U+FE00–U+FE0C, seletor no início do texto) não tem uso
+/// legítimo neste produto e é tratado como formatação invisível
+/// colada.
+fn variation_selector_fits(base: char, selector: char) -> bool {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+    match selector {
+        '\u{FE0E}' | '\u{FE0F}' => {
+            base.general_category_group() == GeneralCategoryGroup::Symbol
+                || matches!(
+                    base,
+                    '\u{203C}' | '\u{2049}' | '\u{3030}' | '\u{303D}' | '\u{2139}' | '0'
+                        ..='9' | '#' | '*'
+                )
+        }
+        '\u{E0100}'..='\u{E01EF}' => matches!(
+            base,
+            '\u{3400}'..='\u{4DBF}'
+                | '\u{4E00}'..='\u{9FFF}'
+                | '\u{F900}'..='\u{FAFF}'
+                | '\u{20000}'..='\u{2FA1F}'
+        ),
+        _ => false,
+    }
 }
 
 /// Remove os caracteres de formatação invisíveis do texto,
@@ -372,10 +454,37 @@ pub fn is_invisible_formatting_char(c: char) -> bool {
 /// #149). O registro manual do proprietário não passa por esta
 /// limpeza: texto visível com ZWJ ou marcas direcionais continua
 /// aceito e gravado como digitado.
+///
+/// Seletores de variação recebem tratamento com contexto
+/// (R-1 da #150): um único seletor legítimo logo após a base que
+/// o utiliza é preservado (ex.: o VS16 de "❤️", o seletor
+/// ideográfico de um ideógrafo CJK); seletor colado a base que
+/// não o utiliza, seletor duplicado e seletor sem base são
+/// removidos. Assim a limpeza não mutila o emoji legítimo nem
+/// deixa o canal invisível aberto: no máximo um seletor por
+/// base, e só onde ele muda a apresentação visível.
 pub fn strip_invisible_formatting(text: &str) -> String {
-    text.chars()
-        .filter(|c| !is_invisible_formatting_char(*c))
-        .collect()
+    let mut cleaned = String::with_capacity(text.len());
+    let mut last_base: Option<char> = None;
+    let mut selector_kept_for_base = false;
+    for c in text.chars() {
+        if is_variation_selector(c) {
+            let keep = !selector_kept_for_base
+                && last_base.is_some_and(|base| variation_selector_fits(base, c));
+            if keep {
+                cleaned.push(c);
+                selector_kept_for_base = true;
+            }
+            continue;
+        }
+        if is_invisible_formatting_char(c) {
+            continue;
+        }
+        cleaned.push(c);
+        last_base = Some(c);
+        selector_kept_for_base = false;
+    }
+    cleaned
 }
 
 /// Converte os valores textuais recebidos da camada de uso (IPC/UI)
@@ -776,6 +885,192 @@ mod input_tests {
         // Caso da sonda P13: 1 visível + 1.999 ZWSP vira só o visível.
         let p13 = format!("x{}", "\u{200B}".repeat(1_999));
         assert_eq!(strip_invisible_formatting(&p13), "x");
+    }
+
+    #[test]
+    fn seletores_de_variacao_colados_sao_formatação_invisível() {
+        // R-1 (#150): as duas faixas de seletores de variação
+        // contam como formatação invisível na classificação
+        // compartilhada, como já ocorria com U+034F.
+        for selector in ['\u{FE00}', '\u{FE0E}', '\u{FE0F}', '\u{E0100}', '\u{E01EF}'] {
+            assert!(is_variation_selector(selector), "{selector:?}");
+            assert!(
+                is_invisible_formatting_char(selector),
+                "seletor de variação é formatação invisível: {selector:?}"
+            );
+        }
+        assert!(!is_variation_selector('\u{0301}'));
+        assert!(!is_variation_selector('\u{200D}'));
+        // Texto só com seletores não tem conteúdo visível e é
+        // rejeitado nos mesmos caminhos dos demais invisíveis.
+        let only_selectors = "\u{FE0F}\u{FE0F}\u{E0100}\u{FE00}";
+        assert!(!has_visible_content(only_selectors));
+        assert!(candidate_from_persisted(
+            "context",
+            only_selectors,
+            "owner",
+            "referência",
+            None,
+            None
+        )
+        .is_err());
+        assert!(strip_invisible_formatting(only_selectors).is_empty());
+    }
+
+    #[test]
+    fn limpeza_remove_seletores_colados_e_duplicados() {
+        // Sonda R6, lado da limpeza: seletor após letra comum,
+        // seletor repetido e seletor sem base saem.
+        assert_eq!(
+            strip_invisible_formatting("O cliente prefere segundas\u{FE0F}\u{FE0F}"),
+            "O cliente prefere segundas"
+        );
+        assert_eq!(
+            strip_invisible_formatting("segun\u{E0100}das\u{FE00}"),
+            "segundas"
+        );
+        assert_eq!(strip_invisible_formatting("\u{FE0F}segundas"), "segundas");
+        // VS1–VS13 não têm uso legítimo aqui, nem após símbolo.
+        assert_eq!(strip_invisible_formatting("\u{2764}\u{FE00}"), "\u{2764}");
+        // Seletor ideográfico após letra latina também sai.
+        assert_eq!(strip_invisible_formatting("a\u{E0100}"), "a");
+    }
+
+    #[test]
+    fn limpeza_preserva_seletor_legítimo_único_após_a_base() {
+        // O outro lado da regra: o VS16 que pede a forma emoji
+        // de uma base com apresentação dupla fica — removê-lo
+        // mudaria o glifo que o proprietário vê (❤ texto vs.
+        // ❤️ emoji), mutilação indevida.
+        assert_eq!(
+            strip_invisible_formatting("Cliente \u{2764}\u{FE0F} segundas"),
+            "Cliente \u{2764}\u{FE0F} segundas"
+        );
+        assert_eq!(
+            strip_invisible_formatting("\u{2B50}\u{FE0F}"),
+            "\u{2B50}\u{FE0F}"
+        );
+        assert_eq!(
+            strip_invisible_formatting("\u{00A9}\u{FE0F}"),
+            "\u{00A9}\u{FE0F}"
+        );
+        // VS15 (apresentação texto) também é legítimo.
+        assert_eq!(
+            strip_invisible_formatting("\u{2764}\u{FE0E}"),
+            "\u{2764}\u{FE0E}"
+        );
+        // Duplicado após a base certa: fica um só.
+        assert_eq!(
+            strip_invisible_formatting("\u{2764}\u{FE0F}\u{FE0F}\u{FE0F}"),
+            "\u{2764}\u{FE0F}"
+        );
+        // Seletor ideográfico após ideógrafo CJK fica (um só).
+        assert_eq!(
+            strip_invisible_formatting("\u{845B}\u{E0100}"),
+            "\u{845B}\u{E0100}"
+        );
+        assert_eq!(
+            strip_invisible_formatting("\u{845B}\u{E0100}\u{E0101}"),
+            "\u{845B}\u{E0100}"
+        );
+        // Mas VS16 após ideógrafo não é pareamento legítimo.
+        assert_eq!(strip_invisible_formatting("\u{845B}\u{FE0F}"), "\u{845B}");
+        // Keycap (dígito + VS16 + U+20E3) e ℹ️ (U+2139, letra
+        // com forma emoji) também são pareamentos legítimos.
+        assert_eq!(
+            strip_invisible_formatting("Passo 1\u{FE0F}\u{20E3} do roteiro"),
+            "Passo 1\u{FE0F}\u{20E3} do roteiro"
+        );
+        assert_eq!(
+            strip_invisible_formatting("\u{2139}\u{FE0F}"),
+            "\u{2139}\u{FE0F}"
+        );
+    }
+
+    #[test]
+    fn caminho_manual_preserva_emoji_com_vs16_integro() {
+        // O registro manual do proprietário não passa pela
+        // limpeza: o conteúdo com emoji + VS16 é aceito e
+        // preservado como digitado.
+        let content = "Cliente \u{2764}\u{FE0F} prefere segundas";
+        let candidate = candidate_from_persisted(
+            "preference",
+            content,
+            "owner",
+            "registro manual",
+            None,
+            None,
+        )
+        .expect("conteúdo visível com VS16 legítimo é aceito");
+        assert_eq!(candidate.content, content);
+    }
+
+    #[test]
+    fn payload_ipc_nao_expoe_ids_internos() {
+        // F6 (#150): a serialização da entrada (payload IPC da
+        // tela de revisão) não carrega ids internos que a tela
+        // não usa; os campos usados continuam presentes.
+        let entry = EmployeeMemoryEntry {
+            id: "mem-1".to_string(),
+            employee_id: "emp-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            company_id: "co-1".to_string(),
+            category: MemoryCategory::Preference,
+            content: "Prefere segundas".to_string(),
+            source_kind: MemorySourceKind::Owner,
+            source_ref: "registro manual".to_string(),
+            source_context: None,
+            status: MemoryStatus::Candidate,
+            supersedes_id: Some("mem-0".to_string()),
+            superseded_by: Some("mem-2".to_string()),
+            version: 1,
+            created_by: "owner-1".to_string(),
+            created_at: "2026-12-15 10:00:00".to_string(),
+            reviewed_by: Some("owner-1".to_string()),
+            reviewed_at: None,
+            review_note: None,
+            revoked_by: Some("owner-1".to_string()),
+            revoked_at: None,
+            revocation_reason: None,
+        };
+        let payload = serde_json::to_value(&entry).expect("serialização da entrada");
+        let object = payload.as_object().expect("payload é objeto");
+        for internal in [
+            "employeeId",
+            "installationId",
+            "companyId",
+            "supersedesId",
+            "supersededBy",
+            "createdBy",
+            "reviewedBy",
+            "revokedBy",
+        ] {
+            assert!(
+                !object.contains_key(internal),
+                "id interno não pode ir ao IPC: {internal}"
+            );
+        }
+        for used in [
+            "id",
+            "category",
+            "content",
+            "sourceKind",
+            "sourceRef",
+            "sourceContext",
+            "status",
+            "isCorrection",
+            "version",
+            "createdAt",
+            "reviewedAt",
+            "reviewNote",
+            "revokedAt",
+            "revocationReason",
+        ] {
+            assert!(object.contains_key(used), "campo usado sumiu: {used}");
+        }
+        // O id da versão anterior não vai ao payload, mas o fato
+        // de ser correção vai (a tela exibe o selo de correção).
+        assert_eq!(object["isCorrection"], serde_json::json!(true));
     }
 
     #[test]

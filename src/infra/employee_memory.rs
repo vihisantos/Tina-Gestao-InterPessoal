@@ -51,8 +51,9 @@ use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::core::memory::{
-    ensure_owner_source_kind, has_visible_content, normalize_optional, strip_invisible_formatting,
-    EmployeeMemoryEntry, MemoryCategory, MemorySourceKind, MemoryStatus, NewMemoryCandidate,
+    ensure_owner_source_kind, has_visible_content, is_variation_selector, normalize_optional,
+    strip_invisible_formatting, EmployeeMemoryEntry, MemoryCategory, MemorySourceKind,
+    MemoryStatus, NewMemoryCandidate,
 };
 use crate::error::{Result, TinaError};
 use crate::infra::audit::{begin_owner_write, commit_owner_write};
@@ -262,8 +263,17 @@ pub fn memories_unchanged(
 /// chave distinta e evadir a deduplicação (F-C da auditoria da PR
 /// #149). Dois aprendizados com o mesmo texto normalizado são o
 /// mesmo aprendizado para fins de duplicidade.
+///
+/// Seletores de variação saem todos da chave, inclusive o VS16
+/// legítimo que a limpeza de conteúdo preserva (R-1 da #150):
+/// na chave, "❤️" e "❤" são o mesmo aprendizado, e nenhum
+/// seletor colado (U+FE0F repetido, U+E0100…) gera chave
+/// distinta para evadir a deduplicação.
 pub fn normalize_memory_content(content: &str) -> String {
     strip_invisible_formatting(content)
+        .chars()
+        .filter(|c| !is_variation_selector(*c))
+        .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -1496,6 +1506,37 @@ mod context_tests {
         // Texto visível diferente continua diferente.
         assert_ne!(
             normalize_memory_content("o cliente prefere segundas\u{200B}"),
+            normalize_memory_content("o cliente prefere terças")
+        );
+    }
+
+    #[test]
+    fn normalizacao_para_dedupe_remove_seletores_de_variacao() {
+        // R-1 (#150), sonda R6: seletor de variação colado não
+        // gera chave distinta — nem repetido, nem da faixa
+        // ideográfica, nem no meio da palavra.
+        for glued in [
+            "O cliente prefere segundas\u{FE0F}",
+            "O cliente prefere segundas\u{FE0F}\u{FE0F}\u{FE0F}",
+            "O cliente prefere segun\u{E0100}das",
+            "O cliente prefere segundas\u{FE00}\u{E01EF}",
+            "\u{FE0F}O cliente prefere segundas",
+        ] {
+            assert_eq!(
+                normalize_memory_content(glued),
+                normalize_memory_content("o cliente prefere segundas"),
+                "duplicata com seletor deve normalizar igual: {glued:?}"
+            );
+        }
+        // Na chave, até o VS16 legítimo sai: "❤️" e "❤" são o
+        // mesmo aprendizado para fins de duplicidade.
+        assert_eq!(
+            normalize_memory_content("cliente \u{2764}\u{FE0F} segundas"),
+            normalize_memory_content("cliente \u{2764} segundas")
+        );
+        // Texto visível diferente continua diferente.
+        assert_ne!(
+            normalize_memory_content("o cliente prefere segundas\u{FE0F}"),
             normalize_memory_content("o cliente prefere terças")
         );
     }

@@ -10,12 +10,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
+use ed25519_dalek::SigningKey;
+
 use crate::core::employee::Employee;
+use crate::infra::agent_audit_chain::{record_event, AuditEventInput, MemoryAnchorStore};
+use crate::infra::agent_credentials::register_credential;
 use crate::infra::{
     AssignmentService, CompanyRepository, CriterionVerdict, DepartmentRepository,
     EmployeeRepository, EvidenceKind, InstallationRepository, NewPerformanceReview,
     NewReviewCriterion, NewReviewEvidence, PerformanceReview, PerformanceReviewRepository,
-    PositionRepository, ReviewOutcome, ReviewStatus, ReviewerType,
+    PositionRepository, ReviewOutcome, ReviewStatus, ReviewerType, TinaCentralDraft,
 };
 use crate::Database;
 
@@ -110,6 +114,135 @@ fn draft<'a>(
     }
 }
 
+/// Registra um desfecho de execução sem assinatura para o funcionário
+/// (fonte viva verificável) com a tarefa informada. As evidências dos
+/// testes referenciam fatos reais, como exige a validação de fontes
+/// vivas (issue #60).
+async fn seed_execution_task(db: &Database, org: &Org, employee_id: &str, task_id: &str) {
+    sqlx::query(
+        "INSERT INTO organizational_audit_events \
+         (id, installation_id, company_id, entity_type, entity_id, action, outcome, \
+          occurred_at, metadata_json) \
+         VALUES (?, ?, ?, 'agent_execution', ?, 'executar_tarefa', 'success', \
+                 '2026-11-15 10:00:00', ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&org.installation_id)
+    .bind(&org.company_id)
+    .bind(employee_id)
+    .bind(serde_json::json!({ "task_id": task_id, "signed_outcome": "executed" }).to_string())
+    .execute(db.pool())
+    .await
+    .expect("seed execution task event");
+}
+
+fn day_offset(days: i64) -> String {
+    (chrono::Utc::now().date_naive() + chrono::Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Registra um evento organizacional de execução com empresa e dia
+/// explícitos e devolve o id (janela de empresa da validação de
+/// fontes vivas).
+async fn seed_execution_event(
+    db: &Database,
+    installation_id: &str,
+    company_id: &str,
+    employee_id: &str,
+    task_id: &str,
+    occurred_at: &str,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO organizational_audit_events \
+         (id, installation_id, company_id, entity_type, entity_id, action, outcome, \
+          occurred_at, metadata_json) \
+         VALUES (?, ?, ?, 'agent_execution', ?, 'executar_tarefa', 'success', ?, ?)",
+    )
+    .bind(&id)
+    .bind(installation_id)
+    .bind(company_id)
+    .bind(employee_id)
+    .bind(occurred_at)
+    .bind(serde_json::json!({ "task_id": task_id, "signed_outcome": "executed" }).to_string())
+    .execute(db.pool())
+    .await
+    .expect("seed execution event");
+    id
+}
+
+/// Registra uma delegação com o dia de criação explícito.
+async fn seed_delegation_at(db: &Database, employee_id: &str, created_at: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO delegations (id, delegante_id, delegado_id, task_description, status, created_at) \
+         VALUES (?, ?, ?, 'Tarefa delegada do período', 'completed', ?)",
+    )
+    .bind(&id)
+    .bind(employee_id)
+    .bind(employee_id)
+    .bind(created_at)
+    .execute(db.pool())
+    .await
+    .expect("seed delegation at");
+    id
+}
+
+/// Registra um evento assinado de execução na cadeia do funcionário
+/// e devolve o id do evento.
+async fn seed_signed_event(
+    db: &Database,
+    installation_id: &str,
+    credential_id: &str,
+    key: &SigningKey,
+    anchors: &MemoryAnchorStore,
+    task_id: &str,
+    occurred_at: &str,
+) -> String {
+    record_event(
+        db.pool(),
+        installation_id,
+        credential_id,
+        key,
+        AuditEventInput {
+            task_id: task_id.to_string(),
+            requester_id: "owner-janela".to_string(),
+            delegator_id: None,
+            reviewer_id: Some("owner-janela".to_string()),
+            action: "gerar_relatorio".to_string(),
+            resource_type: "report".to_string(),
+            resource_id: "rel-janela".to_string(),
+            outcome: "executed".to_string(),
+            reason: None,
+            model_id: "nvidia/test".to_string(),
+            model_version: "1".to_string(),
+            occurred_at: occurred_at.to_string(),
+            payload_digest: [7u8; 32],
+        },
+        anchors,
+    )
+    .await
+    .expect("record signed event")
+    .id
+}
+
+/// Registra uma delegação real para o funcionário e devolve o id.
+async fn seed_delegation(db: &Database, employee_id: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO delegations (id, delegante_id, delegado_id, task_description, status) \
+         VALUES (?, ?, ?, 'Tarefa delegada do período', 'completed')",
+    )
+    .bind(&id)
+    .bind(employee_id)
+    .bind(employee_id)
+    .execute(db.pool())
+    .await
+    .expect("seed delegation");
+    id
+}
+
 /// Cria, lastreia e conclui uma avaliação; devolve a avaliação concluída.
 async fn completed_review(
     db: &Database,
@@ -123,6 +256,7 @@ async fn completed_review(
         .await
         .expect("Failed to create draft review");
 
+    seed_execution_task(db, org, employee_id, "task-001").await;
     repo.add_evidence(
         &review.id,
         &org.installation_id,
@@ -175,12 +309,13 @@ async fn test_review_completion_requires_evidence_and_criteria() {
         .contains("avaliação sem evidência"));
 
     // Com evidência, mas sem critério: continua rejeitada.
+    let delegation_id = seed_delegation(&db, &employee.id).await;
     repo.add_evidence(
         &review.id,
         &org.installation_id,
         NewReviewEvidence {
             evidence_kind: EvidenceKind::Delegation,
-            evidence_ref: "delegation-001",
+            evidence_ref: &delegation_id,
             description: "Delegação concluída no período.",
             occurred_at: None,
         },
@@ -383,12 +518,13 @@ async fn test_supersession_preserves_history() {
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].id, original.id);
 
+    seed_execution_task(&db, &org, &employee.id, "task-recusa-001").await;
     repo.add_evidence(
         &replacement.id,
         &org.installation_id,
         NewReviewEvidence {
-            evidence_kind: EvidenceKind::Event,
-            evidence_ref: "event-refusal-001",
+            evidence_kind: EvidenceKind::Task,
+            evidence_ref: "task-recusa-001",
             description: "Registro da recusa e do escopo aprovado.",
             occurred_at: Some("2026-11-20"),
         },
@@ -700,6 +836,13 @@ async fn test_migration_030_upgrade_from_published_baseline() {
 /// Lastreia um rascunho com uma evidência e um critério (sem concluir).
 async fn back_draft(db: &Database, org: &Org, review_id: &str) {
     let repo = PerformanceReviewRepository::new(db.pool());
+    let employee_id: String =
+        sqlx::query_scalar("SELECT employee_id FROM performance_reviews WHERE id = ?")
+            .bind(review_id)
+            .fetch_one(db.pool())
+            .await
+            .expect("review employee");
+    seed_execution_task(db, org, &employee_id, &format!("task-{review_id}")).await;
     repo.add_evidence(
         review_id,
         &org.installation_id,
@@ -1371,6 +1514,7 @@ async fn test_repository_trims_padding_before_storing() {
     assert_eq!(review.period_start, "2026-11-01");
     assert_eq!(review.period_end, "2026-11-30");
 
+    seed_execution_task(&db, &org, &employee.id, "task-padding").await;
     let evidence = repo
         .add_evidence(
             &review.id,
@@ -1526,13 +1670,14 @@ async fn test_repository_rejects_invisible_only_text() {
     }
 
     // Data do fato só invisível vira None; data inválida é rejeitada.
+    seed_execution_task(&db, &org, &employee.id, "task-data-invisivel").await;
     let evidence = repo
         .add_evidence(
             &review.id,
             &org.installation_id,
             NewReviewEvidence {
-                evidence_kind: EvidenceKind::Event,
-                evidence_ref: "event-001",
+                evidence_kind: EvidenceKind::Task,
+                evidence_ref: "task-data-invisivel",
                 description: "Evento registrado no período.",
                 occurred_at: Some("\u{FEFF}"),
             },
@@ -1624,6 +1769,677 @@ async fn test_repository_rejects_period_outside_iso_date_format() {
     })
     .await
     .expect("Failed to create leap-day draft");
+
+    cleanup_test_db(&path);
+}
+
+/// Fontes vivas (issue #60, follow-up 2): evidências dos tipos
+/// verificáveis só entram referenciando fatos reais do funcionário
+/// no escopo; fonte inexistente ou de outro funcionário/empresa é
+/// rejeitada com a mesma mensagem genérica.
+#[tokio::test]
+async fn test_live_evidence_sources_are_validated() {
+    let (db, path) = setup_test_db("live_sources").await;
+    let org = setup_organization(&db, "live_sources").await;
+    let employee = create_employee(&db, &org.position_id, "Funcionária Fontes").await;
+    let other = create_employee(&db, &org.position_id, "Outro Funcionário").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+    let review = repo
+        .create_draft(draft(&org, &employee.id, ReviewOutcome::Success))
+        .await
+        .expect("create draft");
+
+    let generic = "evidência não localizada nas fontes verificáveis";
+    let add = |kind: EvidenceKind, reference: &str| {
+        let repo = PerformanceReviewRepository::new(db.pool());
+        let review_id = review.id.clone();
+        let installation_id = org.installation_id.clone();
+        let reference = reference.to_string();
+        async move {
+            repo.add_evidence(
+                &review_id,
+                &installation_id,
+                NewReviewEvidence {
+                    evidence_kind: kind,
+                    evidence_ref: &reference,
+                    description: "Evidência do teste de fontes vivas.",
+                    occurred_at: Some("2026-11-15"),
+                },
+            )
+            .await
+        }
+    };
+
+    // Prontuário: registro real do funcionário entra; o do outro
+    // funcionário e um id inexistente são rejeitados igual.
+    let records = crate::infra::ProfessionalRecordRepository::new(db.pool());
+    let own_record = records
+        .append_record(
+            &org.installation_id,
+            &org.company_id,
+            &employee.id,
+            "owner-live-sources",
+            crate::infra::NewProfessionalRecord::verified(
+                "training",
+                "Concluiu o treinamento de relatórios.",
+                "certificado://treinamento",
+            ),
+        )
+        .await
+        .expect("append own record");
+    let other_record = records
+        .append_record(
+            &org.installation_id,
+            &org.company_id,
+            &other.id,
+            "owner-live-sources",
+            crate::infra::NewProfessionalRecord::verified(
+                "training",
+                "Treinamento do outro funcionário.",
+                "certificado://outro",
+            ),
+        )
+        .await
+        .expect("append other record");
+    add(EvidenceKind::ProntuarioRecord, &own_record)
+        .await
+        .expect("prontuario record of the employee is accepted");
+    for reference in [other_record.as_str(), "registro-inexistente"] {
+        let rejected = add(EvidenceKind::ProntuarioRecord, reference)
+            .await
+            .expect_err("out-of-scope or missing record must be rejected");
+        assert!(rejected.to_string().contains(generic), "{rejected}");
+    }
+
+    // Tarefa/evento: execução registrada do funcionário entra; a do
+    // outro funcionário e ids inexistentes são rejeitados igual.
+    seed_execution_task(&db, &org, &employee.id, "task-viva-1").await;
+    seed_execution_task(&db, &org, &other.id, "task-viva-outra").await;
+    add(EvidenceKind::Task, "task-viva-1")
+        .await
+        .expect("recorded task of the employee is accepted");
+    for reference in ["task-viva-outra", "task-inexistente"] {
+        let rejected = add(EvidenceKind::Task, reference)
+            .await
+            .expect_err("task of another employee or missing must be rejected");
+        assert!(rejected.to_string().contains(generic), "{rejected}");
+    }
+    let rejected = add(EvidenceKind::Event, "evento-inexistente")
+        .await
+        .expect_err("missing event must be rejected");
+    assert!(rejected.to_string().contains(generic), "{rejected}");
+
+    // Delegação real do funcionário entra.
+    let delegation_id = seed_delegation(&db, &employee.id).await;
+    add(EvidenceKind::Delegation, &delegation_id)
+        .await
+        .expect("delegation of the employee is accepted");
+
+    // Tipos sem registro verificável seguem como referência livre
+    // validada pelo formato (declarado, não fingido como verificado).
+    add(EvidenceKind::Other, "referencia-livre")
+        .await
+        .expect("free reference kind keeps format-only validation");
+
+    cleanup_test_db(&path);
+}
+
+/// F-1 (auditoria dos follow-ups da #60): a validação de fontes
+/// vivas impõe a janela completa de vínculo com a empresa da
+/// avaliação. Após a transferência A→B, fato do período B não
+/// valida em rascunho da empresa A no nível do repositório (só o
+/// piso de tenure vazaria entre empresas), e fato dentro da janela
+/// de A continua válido.
+#[tokio::test]
+async fn test_live_evidence_company_window_after_transfer() {
+    let (db, path) = setup_test_db("company_window").await;
+    let org_a = setup_organization(&db, "company_window_a").await;
+    let employee = create_employee(&db, &org_a.position_id, "Funcionária Janela").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+
+    // Empresa B na mesma instalação.
+    let company_b = CompanyRepository::new(db.pool())
+        .create(&org_a.installation_id, "Empresa B Janela")
+        .await
+        .expect("company B");
+    let department_b = DepartmentRepository::new(db.pool())
+        .create(&company_b.id, "DEPT-B-JANELA", "Departamento B", None)
+        .await
+        .expect("department B");
+    let position_b = PositionRepository::new(db.pool())
+        .create(&department_b.id, "Cargo B", 1, 100, None)
+        .await
+        .expect("position B");
+    let org_b = Org {
+        installation_id: org_a.installation_id.clone(),
+        company_id: company_b.id.clone(),
+        department_id: department_b.id.clone(),
+        position_id: position_b.id.clone(),
+    };
+
+    // Período A: evento assinado, delegação e evento organizacional.
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let credential_id =
+        register_credential(db.pool(), &employee.id, &key.verifying_key().to_bytes())
+            .await
+            .expect("register credential");
+    let anchors = MemoryAnchorStore::default();
+    let day_a = day_offset(-5);
+    let event_a = seed_signed_event(
+        &db,
+        &org_a.installation_id,
+        &credential_id,
+        &key,
+        &anchors,
+        "task-janela-a",
+        &format!("{day_a}T10:00:00Z"),
+    )
+    .await;
+    let delegation_a = seed_delegation_at(&db, &employee.id, &format!("{day_a} 10:00:00")).await;
+    let org_event_a = seed_execution_event(
+        &db,
+        &org_a.installation_id,
+        &org_a.company_id,
+        &employee.id,
+        "task-org-a",
+        &format!("{day_a} 11:00:00"),
+    )
+    .await;
+    let draft_a = repo
+        .create_draft(draft(&org_a, &employee.id, ReviewOutcome::Mixed))
+        .await
+        .expect("draft A");
+
+    // Transferência A→B.
+    crate::infra::ProfessionalRecordRepository::new(db.pool())
+        .transfer_employee(
+            &org_a.installation_id,
+            &employee.id,
+            &position_b.id,
+            "Mudança de empresa",
+            "owner-janela",
+        )
+        .await
+        .expect("transfer A to B");
+
+    // Período B.
+    let day_b = day_offset(0);
+    let event_b = seed_signed_event(
+        &db,
+        &org_a.installation_id,
+        &credential_id,
+        &key,
+        &anchors,
+        "task-janela-b",
+        &format!("{day_b}T00:00:01Z"),
+    )
+    .await;
+    let delegation_b = seed_delegation_at(&db, &employee.id, &format!("{day_b} 09:00:00")).await;
+    let org_event_b = seed_execution_event(
+        &db,
+        &org_a.installation_id,
+        &company_b.id,
+        &employee.id,
+        "task-org-b",
+        &format!("{day_b} 09:30:00"),
+    )
+    .await;
+
+    let generic = "evidência não localizada nas fontes verificáveis";
+    let add = |review_id: String, kind: EvidenceKind, reference: String| {
+        let repo = PerformanceReviewRepository::new(db.pool());
+        let installation_id = org_a.installation_id.clone();
+        async move {
+            repo.add_evidence(
+                &review_id,
+                &installation_id,
+                NewReviewEvidence {
+                    evidence_kind: kind,
+                    evidence_ref: &reference,
+                    description: "Evidência do teste de janela de empresa.",
+                    occurred_at: None,
+                },
+            )
+            .await
+        }
+    };
+
+    // Fatos do período B recusados no rascunho A (janela, não piso).
+    for (kind, reference) in [
+        (EvidenceKind::Event, event_b.clone()),
+        (EvidenceKind::Task, "task-janela-b".to_string()),
+        (EvidenceKind::Delegation, delegation_b.clone()),
+        (EvidenceKind::Event, org_event_b.clone()),
+        (EvidenceKind::Task, "task-org-b".to_string()),
+    ] {
+        let rejected = add(draft_a.id.clone(), kind, reference)
+            .await
+            .expect_err("fact from company B period must not validate in company A draft");
+        assert!(rejected.to_string().contains(generic), "{rejected}");
+    }
+
+    // Fatos dentro da janela de A continuam aceitos no rascunho A.
+    add(draft_a.id.clone(), EvidenceKind::Event, event_a.clone())
+        .await
+        .expect("signed event inside A window is accepted");
+    add(
+        draft_a.id.clone(),
+        EvidenceKind::Task,
+        "task-janela-a".to_string(),
+    )
+    .await
+    .expect("signed task inside A window is accepted");
+    add(draft_a.id.clone(), EvidenceKind::Delegation, delegation_a)
+        .await
+        .expect("delegation inside A window is accepted");
+    add(draft_a.id.clone(), EvidenceKind::Event, org_event_a)
+        .await
+        .expect("organizational event inside A window is accepted");
+
+    // Rascunho B: fatos B entram; fato A fica fora (lado da entrada).
+    let draft_b = repo
+        .create_draft(draft(&org_b, &employee.id, ReviewOutcome::Mixed))
+        .await
+        .expect("draft B");
+    add(draft_b.id.clone(), EvidenceKind::Event, event_b)
+        .await
+        .expect("signed event of B period is accepted in B draft");
+    add(draft_b.id.clone(), EvidenceKind::Delegation, delegation_b)
+        .await
+        .expect("delegation of B period is accepted in B draft");
+    let rejected = add(draft_b.id.clone(), EvidenceKind::Event, event_a)
+        .await
+        .expect_err("fact from A period must not validate in company B draft");
+    assert!(rejected.to_string().contains(generic), "{rejected}");
+
+    cleanup_test_db(&path);
+}
+
+/// F-2 (auditoria dos follow-ups da #60): versão do prontuário já
+/// substituída por correção não serve como evidência — só a versão
+/// vigente lastreia avaliação, com a mesma rejeição genérica de
+/// registro inexistente (sem oráculo de existência).
+#[tokio::test]
+async fn test_superseded_prontuario_record_is_not_live_evidence() {
+    let (db, path) = setup_test_db("superseded_record").await;
+    let org = setup_organization(&db, "superseded_record").await;
+    let employee = create_employee(&db, &org.position_id, "Funcionária Versões").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+    let review = repo
+        .create_draft(draft(&org, &employee.id, ReviewOutcome::Success))
+        .await
+        .expect("create draft");
+
+    let records = crate::infra::ProfessionalRecordRepository::new(db.pool());
+    let superseded_id = records
+        .append_record(
+            &org.installation_id,
+            &org.company_id,
+            &employee.id,
+            "owner-versoes",
+            crate::infra::NewProfessionalRecord::verified(
+                "training",
+                "Versão antiga do fato.",
+                "certificado://antigo",
+            ),
+        )
+        .await
+        .expect("append original record");
+    let current_id = records
+        .append_record(
+            &org.installation_id,
+            &org.company_id,
+            &employee.id,
+            "owner-versoes",
+            crate::infra::NewProfessionalRecord::verified(
+                "training",
+                "Versão corrigida do fato.",
+                "certificado://corrigido",
+            )
+            .superseding(&superseded_id),
+        )
+        .await
+        .expect("append correcting record");
+
+    let add = |reference: &str| {
+        let repo = PerformanceReviewRepository::new(db.pool());
+        let review_id = review.id.clone();
+        let installation_id = org.installation_id.clone();
+        let reference = reference.to_string();
+        async move {
+            repo.add_evidence(
+                &review_id,
+                &installation_id,
+                NewReviewEvidence {
+                    evidence_kind: EvidenceKind::ProntuarioRecord,
+                    evidence_ref: &reference,
+                    description: "Evidência do teste de versão vigente.",
+                    occurred_at: None,
+                },
+            )
+            .await
+        }
+    };
+
+    let rejected = add(&superseded_id)
+        .await
+        .expect_err("superseded record version must be rejected");
+    let missing = add("registro-inexistente")
+        .await
+        .expect_err("missing record must be rejected");
+    assert_eq!(
+        rejected.to_string(),
+        missing.to_string(),
+        "versão substituída e inexistente recebem a mesma rejeição genérica"
+    );
+    add(&current_id)
+        .await
+        .expect("current record version is accepted");
+
+    cleanup_test_db(&path);
+}
+
+/// F-4 (auditoria dos follow-ups da #60): o lote supervisionado da
+/// Tina Central recusa evidência livre (`chat`/`other`) no nível do
+/// repositório e não grava rascunho parcial; o caminho manual do
+/// proprietário continua aceitando referência livre.
+#[tokio::test]
+async fn test_tina_central_draft_rejects_free_evidence() {
+    let (db, path) = setup_test_db("tina_central_free").await;
+    let org = setup_organization(&db, "tina_central_free").await;
+    let employee = create_employee(&db, &org.position_id, "Funcionária Lote").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+
+    let criteria = [NewReviewCriterion {
+        criterion_key: "qualidade_entrega",
+        verdict: CriterionVerdict::Met,
+        justification: "Justificativa do critério do lote.",
+    }];
+    let guard: crate::infra::SessionGuard<'_> = &|| Ok(());
+    for kind in [EvidenceKind::Chat, EvidenceKind::Other] {
+        let evidence = [NewReviewEvidence {
+            evidence_kind: kind,
+            evidence_ref: "referencia-inventada",
+            description: "Referência livre sem fonte verificável.",
+            occurred_at: None,
+        }];
+        let rejected = repo
+            .create_tina_central_draft_as_owner(
+                TinaCentralDraft {
+                    installation_id: &org.installation_id,
+                    owner_id: "owner-lote",
+                    company_id: &org.company_id,
+                    employee_id: &employee.id,
+                    period_start: "2026-11-01",
+                    period_end: "2026-11-30",
+                    outcome: ReviewOutcome::Mixed,
+                    summary: "Síntese do lote supervisionado.",
+                    criteria: &criteria,
+                    evidence: &evidence,
+                    facts_considered: 1,
+                    model_id: "nvidia/test",
+                },
+                guard,
+            )
+            .await
+            .expect_err("Tina Central batch must reject free evidence");
+        assert!(
+            rejected.to_string().contains("fontes vivas verificadas"),
+            "{rejected}"
+        );
+    }
+    assert!(
+        repo.list_history(&employee.id, &org.installation_id)
+            .await
+            .expect("list history")
+            .is_empty(),
+        "nenhum rascunho da Tina Central pode ser gravado com evidência livre"
+    );
+
+    // Caminho manual do proprietário: referência livre continua
+    // aceita, como antes.
+    let manual = repo
+        .create_draft(NewPerformanceReview {
+            reviewer_type: ReviewerType::Owner,
+            reviewer_id: "owner-lote",
+            ..draft(&org, &employee.id, ReviewOutcome::Mixed)
+        })
+        .await
+        .expect("manual draft");
+    repo.add_evidence(
+        &manual.id,
+        &org.installation_id,
+        NewReviewEvidence {
+            evidence_kind: EvidenceKind::Chat,
+            evidence_ref: "conversa-do-proprietario",
+            description: "Referência de conversa do proprietário.",
+            occurred_at: None,
+        },
+    )
+    .await
+    .expect("manual free reference keeps working");
+
+    cleanup_test_db(&path);
+}
+
+/// Métricas do Comando Central (issue #60, follow-up 3): recusa
+/// legítima nunca conta como falha; rascunhos aguardando revisão são
+/// contados à parte, com os da Tina Central destacados.
+#[tokio::test]
+async fn test_installation_metrics_separate_refusal_from_failure() {
+    let (db, path) = setup_test_db("central_metrics").await;
+    let org = setup_organization(&db, "central_metrics").await;
+    let ana = create_employee(&db, &org.position_id, "Ana Avaliada").await;
+    let bruno = create_employee(&db, &org.position_id, "Bruno Avaliado").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+
+    completed_review(&db, &org, &ana.id, ReviewOutcome::LegitimateRefusal).await;
+    completed_review(&db, &org, &ana.id, ReviewOutcome::Success).await;
+    completed_review(&db, &org, &bruno.id, ReviewOutcome::Failure).await;
+    // Rascunho do proprietário e rascunho da Tina Central aguardando
+    // revisão (não entram nas contagens de vigentes).
+    repo.create_draft(NewPerformanceReview {
+        reviewer_type: ReviewerType::Owner,
+        reviewer_id: "owner-metrics",
+        ..draft(&org, &ana.id, ReviewOutcome::Mixed)
+    })
+    .await
+    .expect("owner draft");
+    repo.create_draft(draft(&org, &bruno.id, ReviewOutcome::Mixed))
+        .await
+        .expect("tina central draft");
+
+    let metrics = repo
+        .installation_metrics(&org.installation_id)
+        .await
+        .expect("installation metrics");
+    assert_eq!(metrics.current_reviews, 3);
+    assert_eq!(metrics.outcomes.legitimate_refusal, 1);
+    assert_eq!(metrics.outcomes.failure, 1, "recusa legítima não é falha");
+    assert_eq!(metrics.outcomes.success, 1);
+    assert_eq!(metrics.drafts_pending, 2);
+    assert_eq!(metrics.tina_central_drafts_pending, 1);
+    assert_eq!(metrics.employees_with_current_reviews, 2);
+
+    let ana_metrics = metrics
+        .employees
+        .iter()
+        .find(|entry| entry.employee_name == "Ana Avaliada")
+        .expect("ana metrics");
+    assert_eq!(ana_metrics.current_reviews, 2);
+    assert_eq!(ana_metrics.outcomes.legitimate_refusal, 1);
+    assert_eq!(ana_metrics.outcomes.failure, 0);
+    assert_eq!(ana_metrics.drafts_pending, 1);
+    assert_eq!(ana_metrics.tina_central_drafts_pending, 0);
+    let bruno_metrics = metrics
+        .employees
+        .iter()
+        .find(|entry| entry.employee_name == "Bruno Avaliado")
+        .expect("bruno metrics");
+    assert_eq!(bruno_metrics.outcomes.failure, 1);
+    assert_eq!(bruno_metrics.tina_central_drafts_pending, 1);
+
+    // Instalação sem avaliações: métricas zeradas, sem inventar nota.
+    let empty = repo
+        .installation_metrics("instalacao-sem-avaliacoes")
+        .await
+        .expect("empty metrics");
+    assert_eq!(empty.current_reviews, 0);
+    assert!(empty.employees.is_empty());
+
+    cleanup_test_db(&path);
+}
+
+/// M2 (extensão): identidade de avaliador/revisor com whitespace ou
+/// invisível interno é rejeitada no padrão das validações puras, não
+/// só a identidade vazia ou só invisível.
+#[tokio::test]
+async fn test_reviewer_identity_rejects_internal_whitespace_and_invisibles() {
+    let (db, path) = setup_test_db("reviewer_identity").await;
+    let org = setup_organization(&db, "reviewer_identity").await;
+    let employee = create_employee(&db, &org.position_id, "Funcionário Identidade").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+
+    for reviewer_id in [
+        "owner reviewer",
+        "owner\u{200B}reviewer",
+        "owner\u{00A0}reviewer",
+        // F-3: brancos hieroglíficos egípcios internos (exceções de
+        // `has_visible_content`) também são invisíveis internos.
+        "owner\u{13441}reviewer",
+        "owner\u{13442}reviewer",
+    ] {
+        let rejected = repo
+            .create_draft(NewPerformanceReview {
+                reviewer_id,
+                ..draft(&org, &employee.id, ReviewOutcome::Success)
+            })
+            .await
+            .expect_err("reviewer with internal whitespace/invisible must be rejected");
+        assert!(
+            rejected.to_string().contains("identificador estável"),
+            "{rejected}"
+        );
+    }
+    // Branco hieroglífico sozinho não é identidade.
+    repo.create_draft(NewPerformanceReview {
+        reviewer_id: "\u{13441}",
+        ..draft(&org, &employee.id, ReviewOutcome::Success)
+    })
+    .await
+    .expect_err("hieroglyph-only reviewer must be rejected");
+
+    // Identificadores legítimos atuais continuam aceitos: o do lote
+    // da Tina Central e acento decomposto sobre caractere-base.
+    repo.create_draft(NewPerformanceReview {
+        reviewer_id: "ac\u{0327}a\u{0303}o",
+        ..draft(&org, &employee.id, ReviewOutcome::Success)
+    })
+    .await
+    .expect("legitimate decomposed-accent reviewer is accepted");
+
+    let review = repo
+        .create_draft(draft(&org, &employee.id, ReviewOutcome::Success))
+        .await
+        .expect("create draft");
+    // A chave de critério compartilha o validador: hieroglífico
+    // interno também é recusado nela.
+    let rejected = repo
+        .add_criterion(
+            &review.id,
+            &org.installation_id,
+            NewReviewCriterion {
+                criterion_key: "qualidade\u{13441}entrega",
+                verdict: CriterionVerdict::Met,
+                justification: "Justificativa do critério.",
+            },
+        )
+        .await
+        .expect_err("criterion key with internal hieroglyph blank must be rejected");
+    assert!(
+        rejected.to_string().contains("identificador estável"),
+        "{rejected}"
+    );
+    back_draft(&db, &org, &review.id).await;
+    let rejected = repo
+        .complete(&review.id, &org.installation_id, "owner reviewer")
+        .await
+        .expect_err("owner reviewer with internal whitespace must be rejected");
+    assert!(
+        rejected.to_string().contains("identificador estável"),
+        "{rejected}"
+    );
+
+    cleanup_test_db(&path);
+}
+
+/// M3: o payload IPC de avaliações, critérios e evidências não
+/// carrega ids internos sem uso na tela; a versão substituída chega
+/// como número (`supersedesVersion`), sem o id anterior.
+#[tokio::test]
+async fn test_ipc_payload_hides_internal_ids() {
+    let (db, path) = setup_test_db("ipc_payload").await;
+    let org = setup_organization(&db, "ipc_payload").await;
+    let employee = create_employee(&db, &org.position_id, "Funcionária Payload").await;
+    let repo = PerformanceReviewRepository::new(db.pool());
+
+    let original = completed_review(&db, &org, &employee.id, ReviewOutcome::Success).await;
+    let replacement = repo
+        .supersede(
+            &original.id,
+            &org.installation_id,
+            "Evidência nova do período.",
+            draft(&org, &employee.id, ReviewOutcome::Mixed),
+        )
+        .await
+        .expect("supersede draft");
+    back_draft(&db, &org, &replacement.id).await;
+    let completed = repo
+        .complete_supersession(&replacement.id, &org.installation_id, "owner-reviewer")
+        .await
+        .expect("complete supersession");
+
+    let payload = serde_json::to_value(&completed).expect("serialize review");
+    let object = payload.as_object().expect("payload object");
+    for internal in [
+        "installationId",
+        "companyId",
+        "employeeId",
+        "reviewerId",
+        "ownerReviewerId",
+        "supersedesId",
+        "completedAt",
+    ] {
+        assert!(
+            !object.contains_key(internal),
+            "id interno não pode ir ao IPC: {internal}"
+        );
+    }
+    assert_eq!(object["supersedesVersion"], serde_json::json!(1));
+    assert_eq!(object["version"], serde_json::json!(2));
+
+    let criteria = repo
+        .list_criteria(&completed.id, &org.installation_id)
+        .await
+        .expect("list criteria");
+    let criterion_payload = serde_json::to_value(&criteria[0]).expect("serialize criterion");
+    let criterion_object = criterion_payload.as_object().expect("criterion object");
+    assert!(!criterion_object.contains_key("reviewId"));
+    assert!(!criterion_object.contains_key("createdAt"));
+    assert_eq!(
+        criterion_object["criterionKey"],
+        serde_json::json!("qualidade_entrega")
+    );
+
+    let evidence = repo
+        .list_evidence(&completed.id, &org.installation_id)
+        .await
+        .expect("list evidence");
+    let evidence_payload = serde_json::to_value(&evidence[0]).expect("serialize evidence");
+    let evidence_object = evidence_payload.as_object().expect("evidence object");
+    assert!(!evidence_object.contains_key("reviewId"));
+    assert!(!evidence_object.contains_key("createdAt"));
+    assert!(evidence_object.contains_key("evidenceRef"));
 
     cleanup_test_db(&path);
 }

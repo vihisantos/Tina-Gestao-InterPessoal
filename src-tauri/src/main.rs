@@ -611,6 +611,8 @@ fn main() {
             commands::add_performance_criterion,
             commands::complete_performance_review,
             commands::supersede_performance_review,
+            commands::generate_performance_draft,
+            commands::performance_central_metrics,
             commands::list_employee_record_history,
             commands::list_employee_current_records,
             commands::append_employee_record,

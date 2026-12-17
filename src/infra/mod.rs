@@ -29,6 +29,8 @@ pub mod memory_extraction;
 pub mod nvidia_evaluation;
 mod operational_state;
 mod performance;
+/// Rascunhos de avaliação da Tina Central com fontes vivas (#60).
+pub mod performance_draft;
 mod position;
 mod professional_records;
 mod redis;

@@ -13,6 +13,11 @@
   import OrganizationDirectory from '$lib/components/OrganizationDirectory.svelte';
   import ToolsDirectory from '$lib/components/ToolsDirectory.svelte';
   import ToolPlanCard from '$lib/components/ToolPlanCard.svelte';
+  import {
+    OUTCOME_LABELS,
+    performanceCentralMetrics,
+    type PerformanceCentralMetrics
+  } from '$lib/performance';
 
   type BootstrapInfo = {
     version: string;
@@ -60,7 +65,30 @@
   let pendingSend: { sessionId: string; messageId: string; content: string; title: string; creating: boolean } | null = $state(null);
   let retryAvailable = $derived(!!retryMessageId && messages.at(-1)?.id === retryMessageId && messages.at(-1)?.role === 'user');
   let chatLimits = $state<ChatLimits>({ maxUserMessageBytes: 4032 });
-  let view = $state<'chat' | 'pessoal' | 'organizations' | 'tools'>('chat');
+  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'tools'>('chat');
+
+  // Comando Central: métricas agregadas de avaliação da instalação.
+  let centralMetrics = $state<PerformanceCentralMetrics | null>(null);
+  let centralLoading = $state(false);
+  let centralError = $state('');
+
+  async function loadCentral() {
+    if (!ownerStatus?.unlocked || centralLoading) return;
+    centralLoading = true;
+    centralError = '';
+    try {
+      centralMetrics = await performanceCentralMetrics();
+    } catch (cause) {
+      centralError = String(cause);
+    } finally {
+      centralLoading = false;
+    }
+  }
+
+  function openCentral() {
+    view = 'central';
+    void loadCentral();
+  }
   let initialGreeting = $derived.by(() => {
     const name = ownerStatus?.displayName?.trim();
     return name
@@ -273,6 +301,7 @@
     hasKey = false; chatBusy = false; chatLoading = false; generating = false;
     cancelling = false; retryMessageId = ''; runId = ''; renaming = false; renameDraft = '';
     chatError = ''; info = null; ownerPassword = ''; ownerConfirm = ''; pendingSend = null;
+    centralMetrics = null; centralLoading = false; centralError = '';
     view = 'chat';
   }
 
@@ -508,6 +537,7 @@
     <section class="workspace" aria-label="Área principal">
       <nav class="app-nav" aria-label="Navegação principal">
         <button type="button" class:active={view === 'chat'} aria-current={view === 'chat' ? 'page' : undefined} onclick={() => (view = 'chat')}>Chat</button>
+        <button type="button" class:active={view === 'central'} aria-current={view === 'central' ? 'page' : undefined} onclick={openCentral}>Comando Central</button>
         <button type="button" class:active={view === 'organizations'} aria-current={view === 'organizations' ? 'page' : undefined} onclick={() => (view = 'organizations')}>Organizações</button>
         <button type="button" class:active={view === 'tools'} aria-current={view === 'tools' ? 'page' : undefined} onclick={() => (view = 'tools')}>Tools</button>
         <button type="button" class:active={view === 'pessoal'} aria-current={view === 'pessoal' ? 'page' : undefined} onclick={() => (view = 'pessoal')}>Pessoal</button>
@@ -557,6 +587,84 @@
           <ChatComposer bind:draft disabled={chatLoading || !hasKey} readOnly={!!pendingSend} busy={chatBusy} {generating} {cancelling} onSend={sendChat} onCancel={cancelChat} />
         </div>
       </section>
+      {:else if view === 'central'}
+        <section class="central-shell" aria-label="Comando Central">
+          <Card title="Avaliações profissionais">
+            {#snippet badge()}
+              <Badge tone={centralMetrics && centralMetrics.draftsPending > 0 ? 'ok' : 'default'}>
+                {centralMetrics ? `${centralMetrics.draftsPending} aguardando revisão` : '…'}
+              </Badge>
+            {/snippet}
+            <p class="detail">
+              Contagens verificáveis das avaliações da instalação, derivadas só de registros
+              reais. Recusa legítima é contada à parte e nunca entra como falha; não há nota
+              numérica.
+            </p>
+            {#if centralLoading}
+              <p class="detail">Carregando métricas…</p>
+            {:else if centralError}
+              <p class="error" role="alert">Não foi possível carregar as métricas: {centralError}</p>
+              <Button onclick={() => void loadCentral()}>Tentar novamente</Button>
+            {:else if centralMetrics}
+              <div class="central-metrics">
+                <div class="central-metric">
+                  <span class="central-value">{centralMetrics.currentReviews}</span>
+                  <span class="central-label">Avaliações vigentes</span>
+                </div>
+                <div class="central-metric">
+                  <span class="central-value">{centralMetrics.employeesWithCurrentReviews}</span>
+                  <span class="central-label">Funcionários com avaliação vigente</span>
+                </div>
+                <div class="central-metric">
+                  <span class="central-value">{centralMetrics.draftsPending}</span>
+                  <span class="central-label">Rascunhos aguardando sua revisão</span>
+                </div>
+                <div class="central-metric">
+                  <span class="central-value">{centralMetrics.tinaCentralDraftsPending}</span>
+                  <span class="central-label">Rascunhos da Tina aguardando revisão</span>
+                </div>
+              </div>
+              <div class="central-outcomes">
+                <span class="central-outcome">{OUTCOME_LABELS.success}: <strong>{centralMetrics.outcomes.success}</strong></span>
+                <span class="central-outcome">{OUTCOME_LABELS.failure}: <strong>{centralMetrics.outcomes.failure}</strong></span>
+                <span class="central-outcome">{OUTCOME_LABELS.rework}: <strong>{centralMetrics.outcomes.rework}</strong></span>
+                <span class="central-outcome highlight">
+                  {OUTCOME_LABELS.legitimate_refusal}: <strong>{centralMetrics.outcomes.legitimateRefusal}</strong>
+                  <span class="central-note">não conta como falha</span>
+                </span>
+                <span class="central-outcome">{OUTCOME_LABELS.mixed}: <strong>{centralMetrics.outcomes.mixed}</strong></span>
+              </div>
+              {#if centralMetrics.employees.length === 0}
+                <p class="detail">Nenhuma avaliação registrada ainda.</p>
+              {:else}
+                <ul class="central-employees">
+                  {#each centralMetrics.employees as employee, index (employee.employeeName + employee.companyName + index)}
+                    <li>
+                      <span class="central-employee-name">{employee.employeeName}</span>
+                      <span class="central-employee-meta">{employee.companyName}</span>
+                      <span class="central-employee-meta">
+                        {employee.currentReviews} vigente(s) · {employee.draftsPending} rascunho(s)
+                        {#if employee.tinaCentralDraftsPending > 0}
+                          · {employee.tinaCentralDraftsPending} da Tina
+                        {/if}
+                      </span>
+                      <span class="central-employee-meta">
+                        {OUTCOME_LABELS.success} {employee.outcomes.success} ·
+                        {OUTCOME_LABELS.failure} {employee.outcomes.failure} ·
+                        {OUTCOME_LABELS.rework} {employee.outcomes.rework} ·
+                        {OUTCOME_LABELS.legitimate_refusal} {employee.outcomes.legitimateRefusal} ·
+                        {OUTCOME_LABELS.mixed} {employee.outcomes.mixed}
+                      </span>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+              <p class="detail">
+                <a class="central-link" href="/admin/performance">Abrir avaliações profissionais</a>
+              </p>
+            {/if}
+          </Card>
+        </section>
       {:else if view === 'organizations'}
         <OrganizationDirectory />
       {:else if view === 'tools'}
@@ -622,6 +730,22 @@
   .chat-main form { display: flex; flex-direction: column; gap: .5rem; }
   .chat-shell button, .chat-shell input { padding: .65rem; border: 1px solid var(--tina-border); border-radius: 8px; font: inherit; }
   .pessoal-shell { max-width: 52rem; }
+  .central-shell { max-width: 52rem; }
+  .central-metrics { display: flex; gap: .75rem; flex-wrap: wrap; margin: .75rem 0; }
+  .central-metric { display: flex; flex-direction: column; gap: .15rem; min-width: 9rem; padding: .75rem 1rem; border: 1px solid var(--tina-border); border-radius: var(--tina-radius-md); background: var(--tina-surface-tint); }
+  .central-value { font-size: 1.5rem; font-weight: 700; color: var(--tina-pink-deep); }
+  .central-label { font-size: .85rem; font-weight: 600; color: var(--tina-text); }
+  .central-outcomes { display: flex; gap: .5rem; flex-wrap: wrap; margin: .5rem 0; }
+  .central-outcome { padding: .4rem .75rem; border: 1px solid var(--tina-border); border-radius: var(--tina-radius-pill); background: var(--tina-surface-tint); color: var(--tina-text); font-size: .85rem; }
+  .central-outcome.highlight { border-color: var(--tina-border-strong); background: var(--tina-surface-pink); }
+  .central-note { color: var(--tina-text-muted); font-size: .75rem; }
+  .central-employees { list-style: none; margin: .75rem 0 0; padding: 0; display: flex; flex-direction: column; }
+  .central-employees li { display: flex; flex-direction: column; gap: .1rem; padding: .6rem 0; border-bottom: 1px solid var(--tina-border); }
+  .central-employees li:last-child { border-bottom: none; }
+  .central-employee-name { font-weight: 700; color: var(--tina-text); }
+  .central-employee-meta { font-size: .85rem; color: var(--tina-text-muted); }
+  .central-link { color: var(--tina-pink-deep); font-weight: 600; text-decoration: none; }
+  .central-link:hover { text-decoration: underline; }
   @media (max-width: 640px) { .chat-shell { grid-template-columns: 1fr; } .app-nav { width: 100%; } .app-nav button { flex: 1; } }
 
   :global(*) {

@@ -10,8 +10,16 @@
 //! **Proveniência não forjável:** nenhum pedido carrega tipo ou
 //! identidade do avaliador. O caminho do proprietário grava sempre o
 //! proprietário como avaliador e revisor. Rascunhos da Tina Central
-//! ou de superior terão caminhos próprios futuros (NVIDIA NIM e
-//! supervisão).
+//! nascem pelo caminho supervisionado `generate_performance_draft`
+//! (fontes vivas + NVIDIA NIM) e só viram registro com a revisão do
+//! proprietário; rascunhos de superior virão com a supervisão.
+//!
+//! **Sessão antes da validação (M4):** nos commands de escrita, a
+//! sessão do proprietário é conferida (com negação auditada) antes
+//! de validar os valores recebidos, para uma entrada inválida com
+//! sessão bloqueada não vazar a ordem das checagens nem pular o
+//! registro da tentativa. Os métodos `owner_*` reconferem a sessão
+//! ao executar.
 //!
 //! Erros devolvidos à UI são mensagens em pt-BR sem detalhes internos:
 //! falhas técnicas (banco, I/O, migração) viram uma mensagem genérica.
@@ -22,7 +30,10 @@ use tina::core::performance::{
     criterion_from_persisted, evidence_from_persisted, review_draft_from_persisted,
     validate_supersession_reason, PerformanceReviewDetail,
 };
-use tina::infra::{OutcomeCounts, PerformanceReview, ReviewCriterion, ReviewEvidence};
+use tina::infra::performance_draft::PerformanceDraftSummary;
+use tina::infra::{
+    OutcomeCounts, PerformanceCentralMetrics, PerformanceReview, ReviewCriterion, ReviewEvidence,
+};
 use tina::{TinaApp, TinaError};
 
 /// Converte um erro do backend em mensagem segura para a UI.
@@ -108,6 +119,10 @@ pub async fn create_performance_review(
     employee_id: String,
     request: CreatePerformanceReviewRequest,
 ) -> Result<PerformanceReview, String> {
+    state
+        .ensure_owner_performance_write(&employee_id, "performance_create")
+        .await
+        .map_err(user_facing_error)?;
     let draft = review_draft_from_persisted(
         &request.period_start,
         &request.period_end,
@@ -131,6 +146,8 @@ pub struct AddPerformanceEvidenceRequest {
 }
 
 /// Adiciona uma evidência referenciada a um rascunho de avaliação.
+/// Tipos verificáveis (prontuário, evento, tarefa, delegação) são
+/// conferidos contra os registros reais do funcionário no backend.
 #[tauri::command]
 pub async fn add_performance_evidence(
     state: State<'_, TinaApp>,
@@ -138,6 +155,10 @@ pub async fn add_performance_evidence(
     review_id: String,
     request: AddPerformanceEvidenceRequest,
 ) -> Result<ReviewEvidence, String> {
+    state
+        .ensure_owner_performance_write(&employee_id, "performance_add_evidence")
+        .await
+        .map_err(user_facing_error)?;
     let evidence = evidence_from_persisted(
         &request.evidence_kind,
         &request.evidence_ref,
@@ -167,6 +188,10 @@ pub async fn add_performance_criterion(
     review_id: String,
     request: AddPerformanceCriterionRequest,
 ) -> Result<ReviewCriterion, String> {
+    state
+        .ensure_owner_performance_write(&employee_id, "performance_add_criterion")
+        .await
+        .map_err(user_facing_error)?;
     let criterion = criterion_from_persisted(
         &request.criterion_key,
         &request.verdict,
@@ -214,6 +239,10 @@ pub async fn supersede_performance_review(
     review_id: String,
     request: SupersedePerformanceReviewRequest,
 ) -> Result<PerformanceReview, String> {
+    state
+        .ensure_owner_performance_write(&employee_id, "performance_supersede")
+        .await
+        .map_err(user_facing_error)?;
     let reason = validate_supersession_reason(&request.reason)?.to_string();
     let draft = review_draft_from_persisted(
         &request.period_start,
@@ -223,6 +252,42 @@ pub async fn supersede_performance_review(
     )?;
     state
         .owner_supersede_performance_review(&employee_id, &review_id, &reason, draft)
+        .await
+        .map_err(user_facing_error)
+}
+
+/// Gera um rascunho de avaliação da Tina Central para o funcionário
+/// no período informado, a partir das fontes vivas de evidência
+/// (prontuário e execuções registradas) com o modelo NVIDIA NIM do
+/// chat. O rascunho aguarda a revisão do proprietário — gerar nunca
+/// conclui avaliação. Sem fatos verificáveis no período, nada é
+/// gravado.
+#[tauri::command]
+pub async fn generate_performance_draft(
+    state: State<'_, TinaApp>,
+    employee_id: String,
+    period_start: String,
+    period_end: String,
+) -> Result<PerformanceDraftSummary, String> {
+    state
+        .ensure_owner_performance_write(&employee_id, "performance_draft_generate")
+        .await
+        .map_err(user_facing_error)?;
+    state
+        .owner_generate_performance_draft(&employee_id, &period_start, &period_end)
+        .await
+        .map_err(user_facing_error)
+}
+
+/// Métricas agregadas de avaliação da instalação para o Comando
+/// Central: vigentes por resultado (recusa legítima separada de
+/// falha), rascunhos aguardando revisão e detalhe por funcionário.
+#[tauri::command]
+pub async fn performance_central_metrics(
+    state: State<'_, TinaApp>,
+) -> Result<PerformanceCentralMetrics, String> {
+    state
+        .owner_performance_central_metrics()
         .await
         .map_err(user_facing_error)
 }

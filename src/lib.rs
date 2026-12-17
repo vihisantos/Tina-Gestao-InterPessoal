@@ -280,7 +280,7 @@ impl TinaApp {
     pub fn require_owner(&self, operation: Operation) -> Result<()> {
         if !self.owner_access.is_unlocked()? {
             return Err(TinaError::Unauthorized(
-                "sessÃƒÂ£o do proprietÃƒÂ¡rio bloqueada".into(),
+                "sessão do proprietário bloqueada".into(),
             ));
         }
         let context = ActorContext::verified(self.config.installation_id.clone(), Actor::Owner);
@@ -1798,7 +1798,10 @@ impl TinaApp {
             .await
     }
 
-    /// Resolve a empresa de um funcionário pela cadeia organizacional.
+    /// Resolve a empresa de um funcionário pela cadeia
+    /// organizacional, escopada à instalação autenticada (M6 da
+    /// auditoria da PR #142): funcionário de outra instalação não
+    /// resolve empresa aqui.
     async fn employee_company_id(&self, employee_id: &str) -> Result<String> {
         let company_id: Option<String> = sqlx::query_scalar(
             r#"
@@ -1807,10 +1810,11 @@ impl TinaApp {
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
             JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ?
+            WHERE e.id = ? AND c.installation_id = ?
             "#,
         )
         .bind(employee_id)
+        .bind(&self.config.installation_id)
         .fetch_optional(self.database.pool())
         .await?;
         company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))
@@ -2150,6 +2154,22 @@ impl TinaApp {
         .await
     }
 
+    /// Porta de sessão para os commands IPC de escrita de
+    /// avaliações: a sessão é conferida (com negação auditada)
+    /// antes da validação dos valores recebidos, para uma entrada
+    /// inválida com sessão bloqueada não vazar a ordem das
+    /// checagens nem pular o registro da tentativa (M4 da auditoria
+    /// da PR #142). Os métodos `owner_*` reconferem a sessão ao
+    /// executar.
+    pub async fn ensure_owner_performance_write(
+        &self,
+        employee_id: &str,
+        action: &str,
+    ) -> Result<()> {
+        self.require_owner_performance_write(employee_id, action)
+            .await
+    }
+
     /// Exige sessão desbloqueada para escrita de avaliações
     /// profissionais, registrando a tentativa negada na trilha de
     /// auditoria (padrão de `require_owner_memory_write`).
@@ -2197,8 +2217,10 @@ impl TinaApp {
     ///
     /// A proveniência não é forjável por este caminho: o avaliador
     /// gravado é sempre o proprietário (`ReviewerType::Owner` +
-    /// `owner_uuid` da configuração). Rascunhos da Tina Central ou
-    /// de superior terão caminhos próprios futuros.
+    /// `owner_uuid` da configuração). Rascunhos da Tina Central têm
+    /// caminho próprio supervisionado
+    /// (`owner_generate_performance_draft`); os de superior virão
+    /// com a supervisão.
     pub async fn owner_create_performance_review(
         &self,
         employee_id: &str,
@@ -2399,6 +2421,23 @@ impl TinaApp {
             .await?;
         self.require_owner(Operation::Read)?;
         Ok(counts)
+    }
+
+    /// Métricas agregadas de avaliação da instalação para o Comando
+    /// Central (issue #60): avaliações vigentes por resultado
+    /// (recusa legítima separada de falha), rascunhos aguardando
+    /// revisão e o detalhe por funcionário — tudo derivado dos
+    /// registros reais, com sessão verificada e escopo de
+    /// instalação.
+    pub async fn owner_performance_central_metrics(
+        &self,
+    ) -> Result<infra::PerformanceCentralMetrics> {
+        self.require_owner(Operation::Read)?;
+        let metrics = infra::PerformanceReviewRepository::new(self.database.pool())
+            .installation_metrics(&self.config.installation_id)
+            .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(metrics)
     }
 
     /// Exige sessão desbloqueada para escrita no prontuário,

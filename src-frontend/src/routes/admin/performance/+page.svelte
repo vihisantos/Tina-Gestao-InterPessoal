@@ -15,6 +15,7 @@
     addPerformanceEvidence,
     completePerformanceReview,
     createPerformanceReview,
+    generatePerformanceDraft,
     listEmployees,
     listPerformanceReviews,
     performanceOutcomeCounts,
@@ -65,6 +66,15 @@
   let formOutcome = $state<ReviewOutcome>('success');
   let formSummary = $state('');
 
+  let draftStart = $state('');
+  let draftEnd = $state('');
+  let generatingDraft = $state(false);
+
+  // Erros de detalhe por avaliação: uma falha ao pré-carregar um
+  // rascunho não derruba os demais (M5).
+  let detailErrors = $state<Record<string, string>>({});
+  let countsError = $state('');
+
   let epoch = 0;
   const chosen = $derived(employees.find((employee) => employee.id === employeeId));
   const drafts = $derived(reviews.filter((review) => review.status === 'draft'));
@@ -82,6 +92,9 @@
       supersedeEnd !== '' &&
       supersedeEnd >= supersedeStart &&
       supersedeSummary.trim().length > 0
+  );
+  const draftValid = $derived(
+    draftStart !== '' && draftEnd !== '' && draftEnd >= draftStart
   );
 
   function formatDate(value: string | null): string {
@@ -106,8 +119,7 @@
   }
 
   function supersededVersion(review: PerformanceReview): number | null {
-    if (!review.supersedesId) return null;
-    return reviews.find((candidate) => candidate.id === review.supersedesId)?.version ?? null;
+    return review.supersedesVersion;
   }
 
   function ensureForms(reviewId: string) {
@@ -151,33 +163,70 @@
     reviews = [];
     counts = null;
     details = {};
+    detailErrors = {};
+    countsError = '';
     expanded = {};
     supersedeTargetId = '';
     if (!employeeId) return;
     loading = true;
     error = '';
     try {
-      const [reviewRows, outcomeCounts] = await Promise.all([
+      // Carregamentos independentes com allSettled: a falha das
+      // métricas não esconde as avaliações, e vice-versa (M5).
+      const [reviewsResult, countsResult] = await Promise.allSettled([
         listPerformanceReviews(employeeId),
         performanceOutcomeCounts(employeeId)
       ]);
       if (currentEpoch !== epoch) return;
+      if (reviewsResult.status === 'rejected') {
+        error = friendlyError(reviewsResult.reason);
+        return;
+      }
+      const reviewRows = reviewsResult.value;
       reviews = reviewRows;
-      counts = outcomeCounts;
+      if (countsResult.status === 'fulfilled') {
+        counts = countsResult.value;
+      } else {
+        countsError = friendlyError(countsResult.reason);
+      }
       for (const review of reviewRows) ensureForms(review.id);
       // Detalhes dos rascunhos já vêm carregados: o botão de concluir
-      // depende de haver evidência e critério registrados.
+      // depende de haver evidência e critério registrados. Cada
+      // detalhe falha sozinho, com erro próprio e nova tentativa ao
+      // expandir (M5) — um rascunho com problema não derruba os
+      // demais.
       const draftRows = reviewRows.filter((review) => review.status === 'draft');
-      const draftDetails = await Promise.all(
+      const draftResults = await Promise.allSettled(
         draftRows.map((review) => performanceReviewDetail(employeeId, review.id))
       );
       if (currentEpoch !== epoch) return;
-      for (const detail of draftDetails) details[detail.review.id] = detail;
+      draftResults.forEach((result, index) => {
+        const reviewId = draftRows[index].id;
+        if (result.status === 'fulfilled') {
+          details[reviewId] = result.value;
+        } else {
+          detailErrors[reviewId] = friendlyError(result.reason);
+        }
+      });
       if (keepExpandedId) expanded[keepExpandedId] = true;
-    } catch (cause) {
-      if (currentEpoch === epoch) error = friendlyError(cause);
     } finally {
       if (currentEpoch === epoch) loading = false;
+    }
+  }
+
+  async function loadDetail(review: PerformanceReview) {
+    if (details[review.id]) return;
+    const currentEpoch = epoch;
+    loadingDetailId = review.id;
+    try {
+      const detail = await performanceReviewDetail(employeeId, review.id);
+      if (currentEpoch !== epoch) return;
+      details[review.id] = detail;
+      delete detailErrors[review.id];
+    } catch (cause) {
+      if (currentEpoch === epoch) detailErrors[review.id] = friendlyError(cause);
+    } finally {
+      if (currentEpoch === epoch) loadingDetailId = '';
     }
   }
 
@@ -187,18 +236,7 @@
       return;
     }
     expanded[review.id] = true;
-    if (details[review.id]) return;
-    const currentEpoch = epoch;
-    loadingDetailId = review.id;
-    try {
-      const detail = await performanceReviewDetail(employeeId, review.id);
-      if (currentEpoch !== epoch) return;
-      details[review.id] = detail;
-    } catch (cause) {
-      if (currentEpoch === epoch) error = friendlyError(cause);
-    } finally {
-      if (currentEpoch === epoch) loadingDetailId = '';
-    }
+    await loadDetail(review);
   }
 
   async function runAction(
@@ -263,10 +301,33 @@
     void runAction(
       review.id,
       () => completePerformanceReview(employeeId, review.id).then(() => undefined),
-      review.supersedesId
+      review.supersedesVersion !== null
         ? 'Correção concluída. A nova versão é a vigente e a anterior ficou no histórico.'
         : 'Avaliação concluída com a sua revisão. Ela já conta nas métricas verificáveis.'
     );
+  }
+
+  function submitTinaDraft() {
+    if (!draftValid || generatingDraft || busyId) return;
+    generatingDraft = true;
+    busyId = 'tina-draft';
+    error = '';
+    notice = '';
+    void (async () => {
+      try {
+        const summary = await generatePerformanceDraft(employeeId, draftStart, draftEnd);
+        notice =
+          `A Tina preparou um rascunho com ${summary.factsConsidered} fato(s) verificável(is) ` +
+          `do período, ${summary.criteriaCount} critério(s) e ${summary.evidenceCount} evidência(s). ` +
+          'Revise o rascunho abaixo e conclua com a sua revisão para ele virar registro.';
+        await loadReviews(summary.reviewId);
+      } catch (cause) {
+        error = friendlyError(cause);
+      } finally {
+        generatingDraft = false;
+        busyId = '';
+      }
+    })();
   }
 
   function startSupersede(review: PerformanceReview) {
@@ -373,6 +434,15 @@
 {#snippet reviewDetail(review: PerformanceReview)}
   {#if loadingDetailId === review.id && !details[review.id]}
     <p class="meta">Carregando detalhes…</p>
+  {:else if detailErrors[review.id] && !details[review.id]}
+    <p class="error" role="alert">
+      Não foi possível carregar os detalhes desta avaliação: {detailErrors[review.id]}
+    </p>
+    <div class="actions">
+      <Button variant="secondary" onclick={() => void loadDetail(review)} disabled={busyId !== ''}>
+        Tentar novamente
+      </Button>
+    </div>
   {:else if details[review.id]}
     {@const detail = details[review.id]}
     <div class="detail-block">
@@ -463,6 +533,10 @@
       </p>
       {#if loading}
         <p class="meta">Carregando…</p>
+      {:else if countsError}
+        <p class="error" role="alert">
+          Não foi possível carregar as métricas: {countsError}
+        </p>
       {:else if counts}
         <div class="metrics">
           <div class="metric">
@@ -510,6 +584,13 @@
         {#each drafts as review (review.id)}
           <article class="entry">
             {@render reviewHead(review)}
+            {#if review.reviewerType === 'tina_central'}
+              <p class="meta">
+                Rascunho preparado pela Tina a partir dos registros do período. Ele só vira
+                registro com a sua revisão: confira os critérios e as evidências antes de
+                concluir.
+              </p>
+            {/if}
             <p class="content">{review.summary}</p>
             <div class="actions">
               <Button
@@ -572,6 +653,11 @@
               </div>
               <div class="form-block">
                 <h3>Adicionar evidência</h3>
+                <p class="meta">
+                  Registros do prontuário, eventos, tarefas e delegações são conferidos
+                  contra os registros reais deste funcionário: informe o identificador do
+                  registro na fonte. Referências de conversa ou outra fonte são livres.
+                </p>
                 <label for={`evidence-kind-${review.id}`}>Tipo de evidência</label>
                 <select
                   id={`evidence-kind-${review.id}`}
@@ -722,6 +808,27 @@
           </article>
         {/each}
       {/if}
+    </Card>
+
+    <Card title="Rascunho com a Tina">
+      <p class="meta">
+        A Tina lê os registros reais de {chosen.name} no período (prontuário e execuções
+        registradas) e prepara um rascunho de avaliação lastreado nesses fatos. O rascunho
+        aguarda a sua revisão: nada é concluído sem você. Sem fatos verificáveis no período,
+        nenhum rascunho é criado.
+      </p>
+      <label for="tina-draft-start">Início do período</label>
+      <input id="tina-draft-start" type="date" bind:value={draftStart} disabled={generatingDraft} />
+      <label for="tina-draft-end">Fim do período</label>
+      <input id="tina-draft-end" type="date" bind:value={draftEnd} disabled={generatingDraft} />
+      {#if draftStart && draftEnd && draftEnd < draftStart}
+        <p class="meta">O período termina antes de começar. Confira as datas.</p>
+      {/if}
+      <div class="actions">
+        <Button onclick={submitTinaDraft} disabled={!draftValid || generatingDraft || busyId !== ''}>
+          {generatingDraft ? 'A Tina está preparando…' : 'Pedir rascunho à Tina'}
+        </Button>
+      </div>
     </Card>
 
     <Card title="Nova avaliação">

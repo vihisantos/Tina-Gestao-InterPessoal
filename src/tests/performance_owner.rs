@@ -55,6 +55,35 @@ async fn create_employee_via_owner(
 /// Lastreia um rascunho com uma evidência e um critério pelo caminho
 /// do proprietário (validação pura + métodos `owner_*`).
 async fn back_draft_via_owner(app: &crate::TinaApp, employee_id: &str, review_id: &str) {
+    // Fonte viva real para a evidência: execução registrada da tarefa
+    // do funcionário (a validação de fontes vivas exige fato real).
+    let (installation_id, company_id): (String, String) = sqlx::query_as(
+        "SELECT c.installation_id, c.id FROM employees e \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies c ON c.id = d.company_id WHERE e.id = ?",
+    )
+    .bind(employee_id)
+    .fetch_one(app.database().pool())
+    .await
+    .expect("employee scope");
+    sqlx::query(
+        "INSERT INTO organizational_audit_events \
+         (id, installation_id, company_id, entity_type, entity_id, action, outcome, \
+          occurred_at, metadata_json) \
+         VALUES (?, ?, ?, 'agent_execution', ?, 'executar_tarefa', 'success', \
+                 '2026-11-15 10:00:00', ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&installation_id)
+    .bind(&company_id)
+    .bind(employee_id)
+    .bind(
+        serde_json::json!({ "task_id": "task-uso-001", "signed_outcome": "executed" }).to_string(),
+    )
+    .execute(app.database().pool())
+    .await
+    .expect("seed execution task event");
     let evidence = evidence_from_persisted(
         "task",
         "task-uso-001",

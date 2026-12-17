@@ -13,11 +13,12 @@
 //! **Proveniência não forjável:** nenhum pedido desta camada carrega
 //! tipo ou identidade do avaliador. O caminho do proprietário grava
 //! sempre `ReviewerType::Owner` com o `owner_uuid` da configuração.
-//! Rascunhos da Tina Central ou de superior direto terão caminhos
-//! próprios futuros (extração via NVIDIA NIM e supervisão), com ator
-//! e referência reais — nunca declarados pela UI.
+//! Rascunhos da Tina Central têm caminho próprio supervisionado
+//! (fontes vivas + NVIDIA NIM, em `src/infra/performance_draft.rs`),
+//! com ator e referências reais — nunca declarados pela UI.
+//! Rascunhos de superior direto virão com a supervisão.
 
-use crate::core::memory::has_visible_content;
+use crate::core::memory::{has_visible_content, is_visible_base_char};
 use crate::infra::{
     CriterionVerdict, EvidenceKind, PerformanceReview, ReviewCriterion, ReviewEvidence,
     ReviewOutcome,
@@ -199,23 +200,47 @@ fn is_real_iso_datetime(value: &str) -> bool {
 /// nem no meio. Marcas combinantes só valem sobre um caractere-base
 /// (ex.: "ação" decomposto continua aceito; uma marca solta, não).
 pub fn validate_criterion_key(key: &str) -> Result<&str, String> {
+    validate_stable_identifier(
+        key,
+        "Informe a chave do critério.",
+        "A chave do critério deve ser um identificador estável, sem espaços nem caracteres invisíveis (por exemplo, qualidade_entrega).",
+    )
+}
+
+/// Valida a identidade de um avaliador (`reviewer_id` /
+/// `owner_reviewer_id`) com o mesmo padrão da chave de critério: um
+/// identificador estável, sem whitespace nem caracteres invisíveis
+/// internos. Um identificador só com caracteres invisíveis não é
+/// identidade (M2 da auditoria da PR #142) — antes, o repositório
+/// rejeitava apenas o vazio após o corte.
+pub fn validate_reviewer_id(reviewer_id: &str) -> Result<&str, String> {
+    validate_stable_identifier(
+        reviewer_id,
+        "Informe a identidade do avaliador.",
+        "A identidade do avaliador deve ser um identificador estável, sem espaços nem caracteres invisíveis.",
+    )
+}
+
+/// Identificador estável: aparado, com ao menos um caractere base
+/// visível e nenhum whitespace, formatação invisível ou controle no
+/// meio. Marcas combinantes só são aceitas após uma base (acentos
+/// legítimos). É a regra compartilhada da chave de critério e da
+/// identidade do avaliador.
+fn validate_stable_identifier<'a>(
+    value: &'a str,
+    empty_message: &str,
+    invalid_message: &str,
+) -> Result<&'a str, String> {
     use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
-    let key = key.trim();
+    let value = value.trim();
     let mut has_base = false;
-    for character in key.chars() {
-        // Mesmas exceções de `has_visible_content`: "brancos"
-        // classificados como letra/símbolo não são base visível.
-        let is_base = !matches!(
-            character,
-            '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
-        ) && matches!(
-            character.general_category_group(),
-            GeneralCategoryGroup::Letter
-                | GeneralCategoryGroup::Number
-                | GeneralCategoryGroup::Punctuation
-                | GeneralCategoryGroup::Symbol
-        );
+    for character in value.chars() {
+        // Mesma classificação de caractere-base de
+        // `has_visible_content` (inclui as exceções desenhadas como
+        // branco, como U+13441/U+13442): reutilizada, não duplicada,
+        // para as duas regras nunca divergirem.
+        let is_base = is_visible_base_char(character);
         if is_base {
             has_base = true;
             continue;
@@ -223,15 +248,12 @@ pub fn validate_criterion_key(key: &str) -> Result<&str, String> {
         if has_base && character.general_category_group() == GeneralCategoryGroup::Mark {
             continue;
         }
-        return Err(
-            "A chave do critério deve ser um identificador estável, sem espaços nem caracteres invisíveis (por exemplo, qualidade_entrega)."
-                .to_string(),
-        );
+        return Err(invalid_message.to_string());
     }
     if !has_base {
-        return Err("Informe a chave do critério.".to_string());
+        return Err(empty_message.to_string());
     }
-    Ok(key)
+    Ok(value)
 }
 
 /// Valida o motivo obrigatório de uma supersessão (correção de uma

@@ -329,7 +329,7 @@ impl<'a> NewMemoryCandidate<'a> {
 /// U+13442: controles de formatação de quadrantes desenhados como
 /// espaço em branco, F2d da auditoria da PR #141). Sem a exceção,
 /// um texto só com eles passaria como "visível" sem mostrar nada.
-fn is_visible_base_char(c: char) -> bool {
+pub(crate) fn is_visible_base_char(c: char) -> bool {
     use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
     if matches!(

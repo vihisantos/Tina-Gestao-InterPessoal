@@ -37,46 +37,42 @@ export type EvidenceKind =
   | 'chat'
   | 'other';
 
-/** Avaliação profissional versionada sobre a matrícula do funcionário. */
+/**
+ * Avaliação profissional versionada sobre a matrícula do funcionário.
+ * O payload carrega só o que a tela usa: ids internos de escopo e
+ * proveniência não vêm do backend (a versão substituída chega como
+ * número em `supersedesVersion`).
+ */
 export type PerformanceReview = {
   id: string;
-  companyId: string;
-  employeeId: string;
   periodStart: string;
   periodEnd: string;
   reviewerType: ReviewerType;
-  reviewerId: string;
   outcome: ReviewOutcome;
   summary: string;
   status: ReviewStatus;
   version: number;
-  supersedesId: string | null;
+  supersedesVersion: number | null;
   supersessionReason: string | null;
-  ownerReviewerId: string | null;
   ownerReviewedAt: string | null;
   createdAt: string;
-  completedAt: string | null;
 };
 
 /** Critério estruturado de uma avaliação. */
 export type ReviewCriterion = {
   id: string;
-  reviewId: string;
   criterionKey: string;
   verdict: CriterionVerdict;
   justification: string;
-  createdAt: string;
 };
 
 /** Evidência referenciada por uma avaliação. */
 export type ReviewEvidence = {
   id: string;
-  reviewId: string;
   evidenceKind: EvidenceKind;
   evidenceRef: string;
   description: string;
   occurredAt: string | null;
-  createdAt: string;
 };
 
 /** Detalhe completo de uma avaliação, com critérios e evidências. */
@@ -93,6 +89,37 @@ export type OutcomeCounts = {
   rework: number;
   legitimateRefusal: number;
   mixed: number;
+};
+
+/** Resumo de um rascunho gerado pela Tina Central a partir das fontes vivas. */
+export type PerformanceDraftSummary = {
+  reviewId: string;
+  periodStart: string;
+  periodEnd: string;
+  outcome: ReviewOutcome;
+  factsConsidered: number;
+  criteriaCount: number;
+  evidenceCount: number;
+};
+
+/** Métricas de avaliação de um funcionário para o Comando Central. */
+export type EmployeePerformanceMetrics = {
+  employeeName: string;
+  companyName: string;
+  currentReviews: number;
+  draftsPending: number;
+  tinaCentralDraftsPending: number;
+  outcomes: OutcomeCounts;
+};
+
+/** Métricas agregadas de avaliação da instalação para o Comando Central. */
+export type PerformanceCentralMetrics = {
+  currentReviews: number;
+  draftsPending: number;
+  tinaCentralDraftsPending: number;
+  employeesWithCurrentReviews: number;
+  outcomes: OutcomeCounts;
+  employees: EmployeePerformanceMetrics[];
 };
 
 /** Dados de um novo rascunho de avaliação. */
@@ -261,4 +288,28 @@ export function supersedePerformanceReview(
     reviewId,
     request
   });
+}
+
+/**
+ * Pede à Tina um rascunho de avaliação do funcionário no período, a
+ * partir das fontes vivas (prontuário e execuções registradas) com
+ * o modelo NVIDIA NIM. O rascunho aguarda a revisão do proprietário:
+ * gerar nunca conclui avaliação. Sem fatos verificáveis no período,
+ * o backend recusa e nada é gravado.
+ */
+export function generatePerformanceDraft(
+  employeeId: string,
+  periodStart: string,
+  periodEnd: string
+): Promise<PerformanceDraftSummary> {
+  return invoke<PerformanceDraftSummary>('generate_performance_draft', {
+    employeeId,
+    periodStart,
+    periodEnd
+  });
+}
+
+/** Métricas agregadas de avaliação da instalação (Comando Central). */
+export function performanceCentralMetrics(): Promise<PerformanceCentralMetrics> {
+  return invoke<PerformanceCentralMetrics>('performance_central_metrics');
 }

@@ -2704,6 +2704,34 @@ impl TinaApp {
         company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))
     }
 
+    /// Porta de sessão para o command IPC de transição de estado
+    /// operacional: a sessão é conferida (com negação auditada) antes
+    /// da validação dos valores recebidos, para uma entrada inválida
+    /// com sessão bloqueada não vazar a ordem das checagens nem pular
+    /// o registro da tentativa (mesmo padrão M4 das avaliações). O
+    /// método `owner_transition_employee_state` reconfere a sessão ao
+    /// executar.
+    pub async fn ensure_owner_operational_write(
+        &self,
+        employee_id: &str,
+        action: &str,
+    ) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "operational_state",
+                employee_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Transiciona o estado operacional de um funcionário (issue #61).
     ///
     /// A transição é validada pela matriz de estados e registrada no

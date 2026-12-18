@@ -142,6 +142,115 @@ impl std::fmt::Display for OperationalState {
     }
 }
 
+/// Converte o estado textual recebido da camada de uso (IPC) para o
+/// tipo de domínio, aceitando apenas os valores canônicos persistidos.
+///
+/// Função pura e testável sem Tauri, no mesmo padrão das validações de
+/// memória e avaliações: estado desconhecido é rejeitado com mensagem
+/// em pt-BR, sem vazar detalhes internos.
+pub fn operational_state_from_persisted(value: &str) -> Result<OperationalState, String> {
+    OperationalState::from_db(value.trim()).ok_or_else(|| {
+        "Estado operacional desconhecido. Use disponível, trabalhando, aguardando aprovação, suspenso ou desligado."
+            .to_string()
+    })
+}
+
+/// Valida o motivo obrigatório de uma transição de estado operacional
+/// e devolve o valor aparado.
+///
+/// Motivo sem conteúdo visível (vazio, só com espaços ou só com
+/// caracteres invisíveis) é rejeitado, com a mesma regra de
+/// [`crate::core::memory::has_visible_content`] usada nas demais
+/// camadas de uso — reutilizada, não duplicada, para as regras nunca
+/// divergirem.
+pub fn validate_transition_reason(reason: &str) -> Result<&str, String> {
+    let reason = reason.trim();
+    if !crate::core::memory::has_visible_content(reason) {
+        return Err(
+            "Informe o motivo da mudança de estado: ele fica registrado no histórico.".to_string(),
+        );
+    }
+    Ok(reason)
+}
+
+/// Normaliza a delegação opcional de uma transição vinda da camada de
+/// uso: ausente, vazia ou só com espaços vira `None`; texto só com
+/// caracteres invisíveis é rejeitado (não é um identificador válido);
+/// caso contrário, devolve o identificador aparado. A existência e o
+/// escopo da delegação são conferidos pelo serviço na transação.
+pub fn normalize_transition_delegation(
+    delegation_id: Option<&str>,
+) -> Result<Option<&str>, String> {
+    match delegation_id {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if !crate::core::memory::has_visible_content(trimmed) {
+                return Err("Delegação inválida para vincular à transição.".to_string());
+            }
+            Ok(Some(trimmed))
+        }
+    }
+}
+
+/// `true` quando uma delegação no estado `status` pode ser vinculada
+/// a uma transição para `new_state`.
+///
+/// Estados da delegação (migration 001): `pending`, `in_progress`,
+/// `paused` e `interrupted` são vivos e sustentam qualquer vínculo;
+/// `completed`, `cancelled` e `failed` são finais. Delegação final
+/// não sustenta execução nem aprovação: transições para
+/// [`OperationalState::Working`] ou
+/// [`OperationalState::AwaitingApproval`] exigem delegação viva. A
+/// conclusão pode vincular a delegação concluída (o executor conclui
+/// o trabalho e registra o fim com o mesmo elo). Delegação cancelada
+/// ou falhada só pode aparecer no evento que encerra a própria
+/// execução vinculada a ela (`closes_current_link`): sem isso, quem
+/// aguardava aprovação de uma delegação cancelada ficaria preso no
+/// estado, sem saída registrada. Estado desconhecido é rejeitado
+/// (fail-closed), mesmo com o `CHECK` da migration 001.
+pub fn delegation_link_allowed(
+    status: &str,
+    new_state: OperationalState,
+    closes_current_link: bool,
+) -> bool {
+    match status {
+        "pending" | "in_progress" | "paused" | "interrupted" => true,
+        "completed" => !matches!(
+            new_state,
+            OperationalState::Working | OperationalState::AwaitingApproval
+        ),
+        "cancelled" | "failed" => {
+            closes_current_link
+                && matches!(
+                    new_state,
+                    OperationalState::Available
+                        | OperationalState::Suspended
+                        | OperationalState::Terminated
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Rótulo em pt-BR do estado final de uma delegação, para mensagens
+/// de rejeição do vínculo.
+pub fn delegation_status_label_pt(status: &str) -> &'static str {
+    match status {
+        "completed" => "concluída",
+        "cancelled" => "cancelada",
+        "failed" => "falhada",
+        "pending" => "pendente",
+        "in_progress" => "em andamento",
+        "paused" => "pausada",
+        "interrupted" => "interrompida",
+        _ => "em estado não reconhecido",
+    }
+}
+
 /// Origem de uma transição de estado operacional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransitionOrigin {
@@ -298,4 +407,134 @@ pub struct OperationalRecoveryReport {
     /// desligados): a recuperação nunca desbloqueia quem estava
     /// suspenso.
     pub kept_blocked_employee_ids: Vec<String>,
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn state_from_persisted_accepts_canonical_values() {
+        for (raw, expected) in [
+            ("available", OperationalState::Available),
+            ("working", OperationalState::Working),
+            ("awaiting_approval", OperationalState::AwaitingApproval),
+            ("suspended", OperationalState::Suspended),
+            ("terminated", OperationalState::Terminated),
+            ("  working  ", OperationalState::Working),
+        ] {
+            assert_eq!(
+                operational_state_from_persisted(raw).expect("valor canônico deve ser aceito"),
+                expected,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn state_from_persisted_rejects_unknown_values() {
+        for raw in ["", "disponível", "paused", "AVAILABLE", "awaiting-approval"] {
+            assert!(
+                operational_state_from_persisted(raw).is_err(),
+                "valor desconhecido deve ser rejeitado: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transition_reason_requires_visible_content() {
+        assert_eq!(
+            validate_transition_reason("  Aprovado após revisão  ")
+                .expect("motivo visível deve ser aceito"),
+            "Aprovado após revisão"
+        );
+        // Vazio, só espaços e só invisíveis (zero-width, bidi, hieroglifo
+        // desenhado como branco) são rejeitados.
+        for invisible in ["", "   ", "\u{200b}\u{200d}", "\u{feff}", "\u{13441}"] {
+            assert!(
+                validate_transition_reason(invisible).is_err(),
+                "motivo sem conteúdo visível deve ser rejeitado: {invisible:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delegation_normalization_trims_and_rejects_invisible() {
+        assert_eq!(normalize_transition_delegation(None).unwrap(), None);
+        assert_eq!(normalize_transition_delegation(Some("")).unwrap(), None);
+        assert_eq!(normalize_transition_delegation(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_transition_delegation(Some("  del-1  ")).unwrap(),
+            Some("del-1")
+        );
+        assert!(normalize_transition_delegation(Some("\u{200b}")).is_err());
+    }
+
+    #[test]
+    fn delegation_link_requires_live_delegation_to_work_or_request_approval() {
+        use OperationalState::*;
+        // Delegações vivas sustentam qualquer vínculo.
+        for status in ["pending", "in_progress", "paused", "interrupted"] {
+            for target in [Working, AwaitingApproval, Available, Suspended, Terminated] {
+                assert!(
+                    delegation_link_allowed(status, target, false),
+                    "{status} -> {target:?}"
+                );
+            }
+        }
+        // Concluída não retoma trabalho nem pede aprovação, mas pode
+        // registrar a conclusão.
+        assert!(!delegation_link_allowed("completed", Working, false));
+        assert!(!delegation_link_allowed(
+            "completed",
+            AwaitingApproval,
+            false
+        ));
+        assert!(delegation_link_allowed("completed", Available, false));
+        assert!(delegation_link_allowed("completed", Available, true));
+        // Cancelada/falhada só no encerramento da própria execução
+        // vinculada; nunca sustenta aprovação nem vínculo novo.
+        for status in ["cancelled", "failed"] {
+            assert!(!delegation_link_allowed(status, Working, true), "{status}");
+            assert!(
+                !delegation_link_allowed(status, AwaitingApproval, true),
+                "{status}"
+            );
+            assert!(
+                !delegation_link_allowed(status, Available, false),
+                "{status}"
+            );
+            assert!(delegation_link_allowed(status, Available, true), "{status}");
+            assert!(delegation_link_allowed(status, Suspended, true), "{status}");
+            assert!(
+                delegation_link_allowed(status, Terminated, true),
+                "{status}"
+            );
+        }
+        // Estado desconhecido é rejeitado.
+        assert!(!delegation_link_allowed("desconhecido", Available, true));
+    }
+
+    #[test]
+    fn matrix_has_exactly_the_fourteen_allowed_pairs() {
+        use OperationalState::*;
+        let all = [Available, Working, AwaitingApproval, Suspended, Terminated];
+        let allowed: Vec<(OperationalState, OperationalState)> = all
+            .iter()
+            .flat_map(|from| all.iter().map(move |to| (*from, *to)))
+            .filter(|(from, to)| from.can_transition_to(*to))
+            .collect();
+        assert_eq!(allowed.len(), 14);
+        // Aprovação retoma o trabalho; rejeição/conclusão devolve a
+        // disponível; nenhum estado transiciona para si mesmo.
+        assert!(AwaitingApproval.can_transition_to(Working));
+        assert!(AwaitingApproval.can_transition_to(Available));
+        for state in all {
+            assert!(!state.can_transition_to(state), "{state:?}");
+        }
+        // Saltos proibidos citados na matriz.
+        assert!(!Available.can_transition_to(AwaitingApproval));
+        assert!(!Suspended.can_transition_to(Working));
+        assert!(!Terminated.can_transition_to(Working));
+    }
 }

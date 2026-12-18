@@ -200,6 +200,37 @@ async fn raw_insert_event_in_org(
     .await
 }
 
+/// Insere uma delegação executada por `delegado_id` no estado dado.
+async fn insert_delegation(
+    db: &Database,
+    delegante_id: &str,
+    delegado_id: &str,
+    status: &str,
+) -> String {
+    let delegation_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO delegations (id, delegante_id, delegado_id, task_description, status) \
+         VALUES (?, ?, ?, 'tarefa de teste', ?)",
+    )
+    .bind(&delegation_id)
+    .bind(delegante_id)
+    .bind(delegado_id)
+    .bind(status)
+    .execute(db.pool())
+    .await
+    .expect("delegation insert should work");
+    delegation_id
+}
+
+async fn set_delegation_status(db: &Database, delegation_id: &str, status: &str) {
+    sqlx::query("UPDATE delegations SET status = ? WHERE id = ?")
+        .bind(status)
+        .bind(delegation_id)
+        .execute(db.pool())
+        .await
+        .expect("delegation status update should work");
+}
+
 async fn event_count(db: &Database, employee_id: &str) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM employee_operational_events WHERE employee_id = ?")
         .bind(employee_id)
@@ -951,6 +982,389 @@ async fn test_delegation_link_execution_review_approval() {
             Some("delegacao-inexistente"),
         )
         .await,
+    );
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_approval_without_delegation_inherits_link() {
+    let (db, path) = setup_test_db("approval-inherits").await;
+    let org = setup_organization(&db, "approval-inherits").await;
+    let supervisor = create_employee(&db, &org.position_id, "Delegante").await;
+    let employee = create_supervised(&db, &org, "Delegado", &supervisor.id).await;
+    let delegation_id = insert_delegation(&db, &supervisor.id, &employee.id, "in_progress").await;
+
+    let svc = service(&db);
+    svc.transition(
+        &employee.id,
+        &org.company_id,
+        OperationalState::Working,
+        TransitionOrigin::Executor,
+        "execução iniciada",
+        None,
+        Some(&delegation_id),
+    )
+    .await
+    .expect("execution start should be accepted");
+    svc.transition(
+        &employee.id,
+        &org.company_id,
+        OperationalState::AwaitingApproval,
+        TransitionOrigin::Employee,
+        "revisão pedida",
+        Some(&employee.id),
+        Some(&delegation_id),
+    )
+    .await
+    .expect("review request should be accepted");
+
+    // Aprovar sem informar a delegação herda o elo da entrada: a
+    // decisão não some do histórico da delegação.
+    let approved = svc
+        .transition(
+            &employee.id,
+            &org.company_id,
+            OperationalState::Working,
+            TransitionOrigin::Owner,
+            "aprovado após revisão",
+            None,
+            None,
+        )
+        .await
+        .expect("approval without delegation should inherit the link");
+    assert_eq!(
+        approved.delegation_id.as_deref(),
+        Some(delegation_id.as_str())
+    );
+
+    // Encerrar o trabalho sem informar a delegação também herda o
+    // elo da execução vigente.
+    let finished = svc
+        .transition(
+            &employee.id,
+            &org.company_id,
+            OperationalState::Available,
+            TransitionOrigin::Owner,
+            "trabalho encerrado",
+            None,
+            None,
+        )
+        .await
+        .expect("finish without delegation should inherit the link");
+    assert_eq!(
+        finished.delegation_id.as_deref(),
+        Some(delegation_id.as_str())
+    );
+
+    let linked = svc
+        .history_for_delegation(&delegation_id, &org.company_id)
+        .await
+        .expect("delegation history should load");
+    let states: Vec<OperationalState> = linked.iter().map(|t| t.new_state).collect();
+    assert_eq!(
+        states,
+        vec![
+            OperationalState::Working,
+            OperationalState::AwaitingApproval,
+            OperationalState::Working,
+            OperationalState::Available,
+        ],
+        "history_for_delegation must show entry and decision"
+    );
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_rejection_without_delegation_inherits_link() {
+    let (db, path) = setup_test_db("rejection-inherits").await;
+    let org = setup_organization(&db, "rejection-inherits").await;
+    let supervisor = create_employee(&db, &org.position_id, "Delegante").await;
+    let employee = create_supervised(&db, &org, "Delegado", &supervisor.id).await;
+    let delegation_id = insert_delegation(&db, &supervisor.id, &employee.id, "in_progress").await;
+
+    let svc = service(&db);
+    svc.transition(
+        &employee.id,
+        &org.company_id,
+        OperationalState::Working,
+        TransitionOrigin::Executor,
+        "execução iniciada",
+        None,
+        Some(&delegation_id),
+    )
+    .await
+    .expect("execution start should be accepted");
+    svc.transition(
+        &employee.id,
+        &org.company_id,
+        OperationalState::AwaitingApproval,
+        TransitionOrigin::Employee,
+        "revisão pedida",
+        Some(&employee.id),
+        Some(&delegation_id),
+    )
+    .await
+    .expect("review request should be accepted");
+
+    let rejected = svc
+        .transition(
+            &employee.id,
+            &org.company_id,
+            OperationalState::Available,
+            TransitionOrigin::Owner,
+            "recusado: entrega fora do pedido",
+            None,
+            None,
+        )
+        .await
+        .expect("rejection without delegation should inherit the link");
+    assert_eq!(
+        rejected.delegation_id.as_deref(),
+        Some(delegation_id.as_str())
+    );
+
+    let linked = svc
+        .history_for_delegation(&delegation_id, &org.company_id)
+        .await
+        .expect("delegation history should load");
+    let states: Vec<OperationalState> = linked.iter().map(|t| t.new_state).collect();
+    assert_eq!(
+        states,
+        vec![
+            OperationalState::Working,
+            OperationalState::AwaitingApproval,
+            OperationalState::Available,
+        ]
+    );
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_different_delegation_on_decision_rejected() {
+    let (db, path) = setup_test_db("decision-mismatch").await;
+    let org = setup_organization(&db, "decision-mismatch").await;
+    let supervisor = create_employee(&db, &org.position_id, "Delegante").await;
+    let employee = create_supervised(&db, &org, "Delegado", &supervisor.id).await;
+    let delegation_id = insert_delegation(&db, &supervisor.id, &employee.id, "in_progress").await;
+    let other_delegation =
+        insert_delegation(&db, &supervisor.id, &employee.id, "in_progress").await;
+
+    let svc = service(&db);
+    svc.transition(
+        &employee.id,
+        &org.company_id,
+        OperationalState::Working,
+        TransitionOrigin::Executor,
+        "execução iniciada",
+        None,
+        Some(&delegation_id),
+    )
+    .await
+    .expect("execution start should be accepted");
+    svc.transition(
+        &employee.id,
+        &org.company_id,
+        OperationalState::AwaitingApproval,
+        TransitionOrigin::Employee,
+        "revisão pedida",
+        Some(&employee.id),
+        Some(&delegation_id),
+    )
+    .await
+    .expect("review request should be accepted");
+
+    // Trocar o elo na decisão é rejeitado sem gravar evento: o elo é
+    // o mesmo da entrada.
+    let before = event_count(&db, &employee.id).await;
+    assert_validation_error(
+        svc.transition(
+            &employee.id,
+            &org.company_id,
+            OperationalState::Working,
+            TransitionOrigin::Owner,
+            "aprovado com outra delegação",
+            None,
+            Some(&other_delegation),
+        )
+        .await,
+    );
+    assert_eq!(event_count(&db, &employee.id).await, before);
+    assert_eq!(
+        current(&db, &org, &employee.id).await,
+        OperationalState::AwaitingApproval
+    );
+
+    // A delegação da entrada continua aceita.
+    let approved = svc
+        .transition(
+            &employee.id,
+            &org.company_id,
+            OperationalState::Working,
+            TransitionOrigin::Owner,
+            "aprovado após revisão",
+            None,
+            Some(&delegation_id),
+        )
+        .await
+        .expect("approval with the entry delegation should be accepted");
+    assert_eq!(
+        approved.delegation_id.as_deref(),
+        Some(delegation_id.as_str())
+    );
+
+    cleanup_test_db(&path);
+}
+
+#[tokio::test]
+async fn test_terminal_delegations_cannot_sustain_execution_or_approval() {
+    let (db, path) = setup_test_db("terminal-delegation").await;
+    let org = setup_organization(&db, "terminal-delegation").await;
+    let supervisor = create_employee(&db, &org.position_id, "Delegante").await;
+    let employee = create_supervised(&db, &org, "Delegado", &supervisor.id).await;
+
+    let svc = service(&db);
+    // Cancelada, falhada e concluída não iniciam execução, e a
+    // rejeição não grava evento.
+    for status in ["cancelled", "failed", "completed"] {
+        let delegation_id = insert_delegation(&db, &supervisor.id, &employee.id, status).await;
+        let before = event_count(&db, &employee.id).await;
+        assert_validation_error(
+            svc.transition(
+                &employee.id,
+                &org.company_id,
+                OperationalState::Working,
+                TransitionOrigin::Executor,
+                "execução com delegação final",
+                None,
+                Some(&delegation_id),
+            )
+            .await,
+        );
+        assert_eq!(
+            event_count(&db, &employee.id).await,
+            before,
+            "status {status} must not record an event"
+        );
+    }
+    assert_eq!(
+        current(&db, &org, &employee.id).await,
+        OperationalState::Available
+    );
+
+    // Delegação concluída durante a execução: pedir aprovação é
+    // rejeitado, mas a conclusão registra o fim com o mesmo elo.
+    let delegation_id = insert_delegation(&db, &supervisor.id, &employee.id, "in_progress").await;
+    svc.transition(
+        &employee.id,
+        &org.company_id,
+        OperationalState::Working,
+        TransitionOrigin::Executor,
+        "execução iniciada",
+        None,
+        Some(&delegation_id),
+    )
+    .await
+    .expect("execution start should be accepted");
+    set_delegation_status(&db, &delegation_id, "completed").await;
+    assert_validation_error(
+        svc.transition(
+            &employee.id,
+            &org.company_id,
+            OperationalState::AwaitingApproval,
+            TransitionOrigin::Employee,
+            "revisão de delegação concluída",
+            Some(&employee.id),
+            None,
+        )
+        .await,
+    );
+    let finished = svc
+        .transition(
+            &employee.id,
+            &org.company_id,
+            OperationalState::Available,
+            TransitionOrigin::Executor,
+            "execução concluída",
+            None,
+            Some(&delegation_id),
+        )
+        .await
+        .expect("conclusion may link the completed delegation");
+    assert_eq!(
+        finished.delegation_id.as_deref(),
+        Some(delegation_id.as_str())
+    );
+
+    // Delegação cancelada enquanto aguardava aprovação: aprovar é
+    // rejeitado, mas recusar encerra a execução com o elo — ninguém
+    // fica preso em `awaiting_approval`.
+    let cancelled_id = insert_delegation(&db, &supervisor.id, &employee.id, "in_progress").await;
+    svc.transition(
+        &employee.id,
+        &org.company_id,
+        OperationalState::Working,
+        TransitionOrigin::Executor,
+        "execução iniciada",
+        None,
+        Some(&cancelled_id),
+    )
+    .await
+    .expect("execution start should be accepted");
+    svc.transition(
+        &employee.id,
+        &org.company_id,
+        OperationalState::AwaitingApproval,
+        TransitionOrigin::Employee,
+        "revisão pedida",
+        Some(&employee.id),
+        Some(&cancelled_id),
+    )
+    .await
+    .expect("review request should be accepted");
+    set_delegation_status(&db, &cancelled_id, "cancelled").await;
+    assert_validation_error(
+        svc.transition(
+            &employee.id,
+            &org.company_id,
+            OperationalState::Working,
+            TransitionOrigin::Owner,
+            "aprovado",
+            None,
+            None,
+        )
+        .await,
+    );
+    let rejected = svc
+        .transition(
+            &employee.id,
+            &org.company_id,
+            OperationalState::Available,
+            TransitionOrigin::Owner,
+            "delegação cancelada: execução encerrada",
+            None,
+            None,
+        )
+        .await
+        .expect("rejection must close the cancelled execution");
+    assert_eq!(
+        rejected.delegation_id.as_deref(),
+        Some(cancelled_id.as_str())
+    );
+    let linked = svc
+        .history_for_delegation(&cancelled_id, &org.company_id)
+        .await
+        .expect("delegation history should load");
+    let states: Vec<OperationalState> = linked.iter().map(|t| t.new_state).collect();
+    assert_eq!(
+        states,
+        vec![
+            OperationalState::Working,
+            OperationalState::AwaitingApproval,
+            OperationalState::Available,
+        ]
     );
 
     cleanup_test_db(&path);

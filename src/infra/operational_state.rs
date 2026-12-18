@@ -23,8 +23,9 @@ use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use crate::core::operational_state::{
-    OperationalRecoveryReport, OperationalSnapshot, OperationalState, OperationalTransition,
-    ResponsibilityLink, ResponsibilityResolution, TransitionOrigin,
+    delegation_link_allowed, delegation_status_label_pt, OperationalRecoveryReport,
+    OperationalSnapshot, OperationalState, OperationalTransition, ResponsibilityLink,
+    ResponsibilityResolution, TransitionOrigin,
 };
 use crate::error::{Result, TinaError};
 
@@ -60,6 +61,15 @@ pub enum OperationalStateError {
     /// Delegação inexistente ou não executada por este funcionário.
     #[error("delegação não encontrada ou não executada por este funcionário")]
     DelegationUnavailable,
+    /// Delegação informada difere da vinculada à execução em
+    /// andamento: o elo delegação → execução → revisão → aprovação
+    /// é um só e não pode ser trocado na saída.
+    #[error("delegação informada difere da delegação vinculada à execução em andamento")]
+    DelegationLinkMismatch,
+    /// Delegação em estado final que não sustenta esta transição
+    /// (ver `delegation_link_allowed`).
+    #[error("delegação {0} não pode ser vinculada a esta transição")]
+    DelegationClosed(&'static str),
     /// Funcionário bloqueado para execução no estado atual.
     #[error("funcionário bloqueado para execução no estado {0}")]
     Blocked(OperationalState),
@@ -198,8 +208,14 @@ impl<'a> OperationalStateService<'a> {
     /// matriz de transições, gate cadastral (inativo só vai para
     /// desligado) e vínculo com a delegação (quando informada, o
     /// funcionário precisa ser o delegado/executor dela e a delegação
-    /// precisa pertencer à mesma empresa). O responsável resolvido
-    /// pela cadeia de supervisão é gravado como snapshot do evento.
+    /// precisa pertencer à mesma empresa). O vínculo da execução em
+    /// andamento é preservado: ao sair de `working` ou
+    /// `awaiting_approval` sem delegação informada, a transição herda
+    /// a delegação da execução vigente; informar uma delegação
+    /// diferente da vigente é rejeitado. Delegação em estado final
+    /// não sustenta execução nem aprovação (ver
+    /// `delegation_link_allowed`). O responsável resolvido pela
+    /// cadeia de supervisão é gravado como snapshot do evento.
     /// Transições rejeitadas não gravam evento. Os triggers da
     /// migration 031 impõem as mesmas regras no banco.
     #[allow(clippy::too_many_arguments)]
@@ -569,26 +585,67 @@ impl<'a> OperationalStateService<'a> {
             return Err(OperationalStateError::EmployeeInactive.into());
         }
 
-        if let Some(delegation_id) = delegation_id {
-            // A delegação precisa ser executada por este funcionário e
-            // pertencer à mesma empresa: o delegante é resolvido pela
-            // cadeia cargo → departamento → empresa. Delegação de
-            // outra empresa é indistinguível de inexistente (o trigger
-            // de escopo da migration 031 repete a garantia no banco).
-            let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM delegations dg \
-                 JOIN employees delegante ON delegante.id = dg.delegante_id \
-                 JOIN positions p ON p.id = delegante.position_id \
-                 JOIN departments d ON d.id = p.department_id \
-                 WHERE dg.id = ? AND dg.delegado_id = ? AND d.company_id = ?",
+        // Vínculo vigente da execução em andamento: a delegação da
+        // transição que colocou o funcionário em `working` ou
+        // `awaiting_approval`. Sair desses estados sem informar a
+        // delegação herda o elo (a aprovação/recusa continua visível
+        // em `history_for_delegation`); informar outra delegação é
+        // rejeitado — o elo é o mesmo da entrada. Fora de uma
+        // execução em andamento não há herança.
+        let current_link: Option<String> = if matches!(
+            current,
+            OperationalState::Working | OperationalState::AwaitingApproval
+        ) {
+            let latest: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT delegation_id FROM employee_operational_events \
+                 WHERE employee_id = ? ORDER BY rowid DESC LIMIT 1",
             )
-            .bind(delegation_id)
             .bind(employee_id)
-            .bind(company_id)
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-            if count == 0 {
+            latest.flatten()
+        } else {
+            None
+        };
+
+        // A delegação precisa ser executada por este funcionário e
+        // pertencer à mesma empresa: o delegante é resolvido pela
+        // cadeia cargo → departamento → empresa. Delegação de
+        // outra empresa é indistinguível de inexistente (o trigger
+        // de escopo da migration 031 repete a garantia no banco). O
+        // estado da delegação também é conferido: delegação final
+        // (concluída/cancelada/falhada) não sustenta execução nem
+        // aprovação — ver `delegation_link_allowed`.
+        let mut provided_status: Option<String> = None;
+        if let Some(delegation_id) = delegation_id {
+            provided_status =
+                Self::delegation_status(conn, delegation_id, employee_id, company_id).await?;
+            if provided_status.is_none() {
                 return Err(OperationalStateError::DelegationUnavailable.into());
+            }
+        }
+
+        if let (Some(link), Some(provided)) = (current_link.as_deref(), delegation_id) {
+            if link != provided {
+                return Err(OperationalStateError::DelegationLinkMismatch.into());
+            }
+        }
+
+        let effective_delegation: Option<&str> = delegation_id.or(current_link.as_deref());
+        let closes_current_link =
+            current_link.is_some() && effective_delegation == current_link.as_deref();
+        if let Some(effective) = effective_delegation {
+            let status = match provided_status {
+                Some(status) => status,
+                None => Self::delegation_status(conn, effective, employee_id, company_id)
+                    .await?
+                    .ok_or(OperationalStateError::DelegationUnavailable)?,
+            };
+            if !delegation_link_allowed(&status, new_state, closes_current_link) {
+                return Err(
+                    OperationalStateError::DelegationClosed(delegation_status_label_pt(&status))
+                        .into(),
+                );
             }
         }
 
@@ -611,7 +668,7 @@ impl<'a> OperationalStateService<'a> {
         .bind(origin.as_str())
         .bind(reason)
         .bind(actor_id)
-        .bind(delegation_id)
+        .bind(effective_delegation)
         .bind(responsible_id.as_deref())
         .bind(&scope.position_id)
         .bind(&scope.department_id)
@@ -619,6 +676,29 @@ impl<'a> OperationalStateService<'a> {
         .await?;
 
         Self::fetch_event(conn, &id).await
+    }
+
+    /// Estado de uma delegação executada por este funcionário na
+    /// empresa, ou `None` quando ela não existe nesse escopo.
+    async fn delegation_status(
+        conn: &mut SqliteConnection,
+        delegation_id: &str,
+        employee_id: &str,
+        company_id: &str,
+    ) -> Result<Option<String>> {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT dg.status FROM delegations dg \
+             JOIN employees delegante ON delegante.id = dg.delegante_id \
+             JOIN positions p ON p.id = delegante.position_id \
+             JOIN departments d ON d.id = p.department_id \
+             WHERE dg.id = ? AND dg.delegado_id = ? AND d.company_id = ?",
+        )
+        .bind(delegation_id)
+        .bind(employee_id)
+        .bind(company_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(status)
     }
 
     async fn snapshot_in(

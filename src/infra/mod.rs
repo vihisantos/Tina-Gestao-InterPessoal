@@ -19,6 +19,8 @@ mod employee;
 mod employee_memory;
 /// Execução experimental isolada de funcionários.
 pub mod employee_runtime;
+/// Revisão do responsável na execução: retenção e decisão (#158).
+pub mod execution_review;
 mod hierarchy;
 mod hr_contracts;
 mod hr_tools;

@@ -42,7 +42,8 @@ use crate::infra::agent_audit_chain::{
 };
 use crate::infra::agent_credentials::register_credential;
 use crate::infra::agent_execution::{
-    execute_employee_work, minimized_digest, AuditEventRecorder, ExecutionRequest, WorkOutput,
+    execute_employee_work, minimized_digest, AuditEventRecorder, ExecutionOutcome,
+    ExecutionRequest, WorkOutput,
 };
 
 const ACTOR: &str = "owner-exec-test";
@@ -115,6 +116,7 @@ fn gateway_request(task_id: &str) -> ExecutionRequest {
         model_id: MODEL.into(),
         model_version: "1".into(),
         payload_before: Some(json!({"task": task_id})),
+        require_review: false,
     }
 }
 
@@ -751,8 +753,9 @@ async fn delegacao_vincula_transicoes_e_responsavel_pula_suspenso() {
         model_id: MODEL.into(),
         model_version: "1".into(),
         payload_before: Some(json!({"task_description": "Tarefa delegada em teste"})),
+        require_review: false,
     };
-    let (value, receipt) = execute_employee_work(
+    let ExecutionOutcome::Delivered { value, receipt } = execute_employee_work(
         pool,
         INSTALLATION,
         ACTOR,
@@ -763,11 +766,14 @@ async fn delegacao_vincula_transicoes_e_responsavel_pula_suspenso() {
             Ok(WorkOutput {
                 value: 42,
                 payload_after: Some(json!({"result": "feito"})),
+                retained_content: None,
             })
         },
     )
     .await
-    .expect("delegated work executes");
+    .expect("delegated work executes") else {
+        panic!("execução sem revisão deve entregar o resultado");
+    };
     assert_eq!(value, 42);
     assert_eq!(receipt.outcome, "executed");
     assert_eq!(
@@ -829,6 +835,7 @@ async fn delegacao_vincula_transicoes_e_responsavel_pula_suspenso() {
             Ok(WorkOutput {
                 value: (),
                 payload_after: None,
+                retained_content: None,
             })
         },
     )
@@ -992,6 +999,7 @@ async fn desativacao_durante_execucao_deixa_rastro_organizacional() {
             Ok(WorkOutput {
                 value: 42,
                 payload_after: Some(json!({"result": "descartado"})),
+                retained_content: None,
             })
         },
     )
@@ -1043,6 +1051,7 @@ async fn recorder_falhando_no_sucesso_retem_resultado_e_deixa_rastro() {
             Ok(WorkOutput {
                 value: 7,
                 payload_after: Some(json!({"result": "retido"})),
+                retained_content: None,
             })
         },
     )
@@ -1099,6 +1108,7 @@ async fn execucoes_concorrentes_se_excluem_com_recusa_registrada() {
                     Ok(WorkOutput {
                         value: 1,
                         payload_after: None,
+                        retained_content: None,
                     })
                 },
             )
@@ -1123,6 +1133,7 @@ async fn execucoes_concorrentes_se_excluem_com_recusa_registrada() {
             Ok(WorkOutput {
                 value: 2,
                 payload_after: None,
+                retained_content: None,
             })
         },
     )
@@ -1136,10 +1147,13 @@ async fn execucoes_concorrentes_se_excluem_com_recusa_registrada() {
     );
 
     release.notify_one();
-    let (value, receipt) = first
+    let ExecutionOutcome::Delivered { value, receipt } = first
         .await
         .expect("primeira execução não pode entrar em pânico")
-        .expect("primeira execução conclui");
+        .expect("primeira execução conclui")
+    else {
+        panic!("execução sem revisão deve entregar o resultado");
+    };
     assert_eq!(value, 1);
     assert_eq!(receipt.outcome, "executed");
     assert_eq!(fixture.state().await, OperationalState::Available);
@@ -1210,6 +1224,7 @@ async fn aguardando_aprovacao_durante_execucao_descarta_resultado() {
             Ok(WorkOutput {
                 value: 9,
                 payload_after: Some(json!({"result": "aguardando"})),
+                retained_content: None,
             })
         },
     )
@@ -1260,6 +1275,7 @@ async fn falha_ao_reler_estado_retem_resultado() {
             Ok(WorkOutput {
                 value: 3,
                 payload_after: None,
+                retained_content: None,
             })
         },
     )

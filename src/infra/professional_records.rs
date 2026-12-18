@@ -557,7 +557,10 @@ impl<'a> ProfessionalRecordRepository<'a> {
     /// `transfer` ao prontuário (origem na empresa destino, evidência
     /// referenciando o registro da transferência). Funcionário com
     /// subordinados não é transferido: os vínculos de supervisão
-    /// precisam ser reorganizados antes.
+    /// precisam ser reorganizados antes. Revisões de execução
+    /// ativas tiradas de escopo pela transferência (issue #158) são
+    /// encerradas pelo sistema na mesma transação, sem entrega —
+    /// a transferência não é bloqueada por uma revisão pendente.
     pub(crate) async fn transfer_employee(
         &self,
         installation_id: &str,
@@ -797,6 +800,16 @@ impl<'a> ProfessionalRecordRepository<'a> {
             &NewProfessionalRecord::verified("transfer", &description, &evidence_ref),
         )
         .await?;
+
+        // Revisões de execução ativas que esta transferência tira
+        // de escopo (issue #158): a revisão do funcionário
+        // transferido e as revisões delegadas por ele são
+        // encerradas pelo sistema na mesma transação, fail-closed
+        // e sem entrega, liberando cada funcionário revisado na
+        // empresa atual. A transferência não é bloqueada por uma
+        // revisão pendente, e nenhuma revisão fica sem saída por
+        // causa dela; o prontuário e as origens não são tocados.
+        crate::infra::execution_review::close_active_reviews_on_transfer(conn, employee_id).await?;
 
         Self::get_transfer_in_tx(conn, installation_id, employee_id, &transfer_id).await
     }

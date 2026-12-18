@@ -23,6 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
+use tina::core::execution_review::{ExecutionReview, ReviewDecision, SupervisionCentralMetrics};
 use tina::core::operational_state::{
     normalize_transition_delegation, operational_state_from_persisted, validate_transition_reason,
     OperationalSnapshot, OperationalTransition, ResponsibilityResolution,
@@ -285,5 +286,202 @@ pub async fn employee_responsibility(
         .owner_employee_responsibility(&employee_id)
         .await
         .map(ResponsibilityDto::from)
+        .map_err(user_facing_error)
+}
+
+/// Revisão de execução ativa, com o conteúdo retido para o
+/// proprietário decidir (issue #158). O conteúdo é o resultado da
+/// execução na própria instalação e só cruza o IPC atrás da sessão
+/// desbloqueada, para a tela de supervisão.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionReviewDto {
+    /// ID da revisão.
+    pub review_id: String,
+    /// Matrícula do funcionário executor.
+    pub employee_id: String,
+    /// Tarefa da execução retida.
+    pub task_id: String,
+    /// Delegação vinculada, quando houver.
+    pub delegation_id: Option<String>,
+    /// Ação executada.
+    pub action: String,
+    /// Tipo do recurso afetado.
+    pub resource_type: String,
+    /// Identificador do recurso afetado.
+    pub resource_id: String,
+    /// Modelo aprovado que executou o trabalho.
+    pub model_id: String,
+    /// Conteúdo retido entregável (JSON do resultado).
+    pub content: serde_json::Value,
+    /// Estado da revisão (`pending` ou `deciding` nas ativas).
+    pub state: String,
+    /// Instante da retenção.
+    pub created_at: String,
+}
+
+impl From<ExecutionReview> for ExecutionReviewDto {
+    fn from(review: ExecutionReview) -> Self {
+        Self {
+            review_id: review.id,
+            employee_id: review.employee_id,
+            task_id: review.task_id,
+            delegation_id: review.delegation_id,
+            action: review.action,
+            resource_type: review.resource_type,
+            resource_id: review.resource_id,
+            model_id: review.model_id,
+            content: review.retained_content,
+            state: review.state.as_str().to_string(),
+            created_at: review.created_at,
+        }
+    }
+}
+
+/// Revisão ativa do funcionário, quando houver resultado retido
+/// aguardando decisão.
+#[tauri::command]
+pub async fn employee_execution_review(
+    state: State<'_, TinaApp>,
+    employee_id: String,
+) -> Result<Option<ExecutionReviewDto>, String> {
+    state
+        .owner_employee_execution_review(&employee_id)
+        .await
+        .map(|review| review.map(ExecutionReviewDto::from))
+        .map_err(user_facing_error)
+}
+
+/// Revisões ativas da empresa, da mais antiga à mais nova.
+#[tauri::command]
+pub async fn list_company_execution_reviews(
+    state: State<'_, TinaApp>,
+    company_id: String,
+) -> Result<Vec<ExecutionReviewDto>, String> {
+    state
+        .owner_company_execution_reviews(&company_id)
+        .await
+        .map(|reviews| reviews.into_iter().map(ExecutionReviewDto::from).collect())
+        .map_err(user_facing_error)
+}
+
+/// Pedido de decisão de uma revisão de execução. O motivo é
+/// obrigatório com texto visível nos dois desfechos.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecideExecutionReviewRequest {
+    pub approve: bool,
+    pub reason: String,
+}
+
+/// Resultado de uma decisão de revisão: o conteúdo entregue só
+/// aparece na aprovação.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDecisionDto {
+    /// ID da revisão decidida.
+    pub review_id: String,
+    /// Estado final (`approved` ou `rejected`).
+    pub state: String,
+    /// Evento assinado gravado na decisão, quando houver.
+    pub audit_event_id: Option<String>,
+    /// Conteúdo entregue (apenas na aprovação).
+    pub delivered_content: Option<serde_json::Value>,
+}
+
+impl From<ReviewDecision> for ReviewDecisionDto {
+    fn from(decision: ReviewDecision) -> Self {
+        Self {
+            review_id: decision.review.id,
+            state: decision.review.state.as_str().to_string(),
+            audit_event_id: decision.review.audit_event_id,
+            delivered_content: decision.delivered_content,
+        }
+    }
+}
+
+/// Decide uma revisão pendente: aprovação entrega o conteúdo retido
+/// e grava o evento assinado; recusa encerra sem entregar. A sessão
+/// é conferida antes da validação do motivo (padrão M4).
+#[tauri::command]
+pub async fn decide_execution_review(
+    state: State<'_, TinaApp>,
+    review_id: String,
+    request: DecideExecutionReviewRequest,
+) -> Result<ReviewDecisionDto, String> {
+    state
+        .ensure_owner_review_write(&review_id, "execution_review_decide")
+        .await
+        .map_err(user_facing_error)?;
+    let reason = validate_transition_reason(&request.reason)?.to_string();
+    state
+        .owner_decide_execution_review(&review_id, request.approve, &reason)
+        .await
+        .map(ReviewDecisionDto::from)
+        .map_err(user_facing_error)
+}
+
+/// Linha da fila de aprovação do Comando Central.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisionQueueEntryDto {
+    pub employee_id: String,
+    pub employee_name: String,
+    pub company_name: String,
+    pub state_since: String,
+    pub review_id: Option<String>,
+    pub review_action: Option<String>,
+}
+
+/// Quadro de supervisão do Comando Central: presença por estado e
+/// fila aguardando aprovação da instalação.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisionCentralMetricsDto {
+    pub available: i64,
+    pub working: i64,
+    pub awaiting_approval: i64,
+    pub suspended: i64,
+    pub terminated: i64,
+    pub total_employees: i64,
+    pub pending_reviews: i64,
+    pub queue: Vec<SupervisionQueueEntryDto>,
+}
+
+impl From<SupervisionCentralMetrics> for SupervisionCentralMetricsDto {
+    fn from(metrics: SupervisionCentralMetrics) -> Self {
+        Self {
+            available: metrics.available,
+            working: metrics.working,
+            awaiting_approval: metrics.awaiting_approval,
+            suspended: metrics.suspended,
+            terminated: metrics.terminated,
+            total_employees: metrics.total_employees,
+            pending_reviews: metrics.pending_reviews,
+            queue: metrics
+                .queue
+                .into_iter()
+                .map(|entry| SupervisionQueueEntryDto {
+                    employee_id: entry.employee_id,
+                    employee_name: entry.employee_name,
+                    company_name: entry.company_name,
+                    state_since: entry.state_since,
+                    review_id: entry.review_id,
+                    review_action: entry.review_action,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Métricas de supervisão da instalação para o Comando Central.
+#[tauri::command]
+pub async fn supervision_central_metrics(
+    state: State<'_, TinaApp>,
+) -> Result<SupervisionCentralMetricsDto, String> {
+    state
+        .owner_supervision_central_metrics()
+        .await
+        .map(SupervisionCentralMetricsDto::from)
         .map_err(user_facing_error)
 }

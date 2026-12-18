@@ -107,10 +107,23 @@ async fn run_employee(
     app: State<'_, TinaApp>,
     employee_id: String,
     task: String,
-) -> Result<tina::infra::employee_runtime::EmployeeRun, String> {
-    app.owner_run_employee(&employee_id, &task)
+    require_review: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    use tina::infra::employee_runtime::EmployeeRunOutcome;
+    let outcome = app
+        .owner_run_employee_with_review(&employee_id, &task, require_review.unwrap_or(false))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(match outcome {
+        EmployeeRunOutcome::Delivered(run) => serde_json::json!({
+            "status": "delivered",
+            "run": run,
+        }),
+        EmployeeRunOutcome::AwaitingReview { review_id } => serde_json::json!({
+            "status": "awaitingReview",
+            "reviewId": review_id,
+        }),
+    })
 }
 
 #[tauri::command]
@@ -636,7 +649,11 @@ fn main() {
             commands::employee_operational_state,
             commands::transition_employee_state,
             commands::employee_operational_history,
-            commands::employee_responsibility
+            commands::employee_responsibility,
+            commands::employee_execution_review,
+            commands::list_company_execution_reviews,
+            commands::decide_execution_review,
+            commands::supervision_central_metrics
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar a aplicação desktop Tina");

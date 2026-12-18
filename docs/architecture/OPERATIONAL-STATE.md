@@ -84,6 +84,75 @@ Assim, delegação, execução, revisão e aprovação formam uma trilha
 
 `history_for_delegation` reconstrói essa sequência por delegação.
 
+## Revisão do responsável na execução (issue #158)
+
+Quando uma execução exige revisão, o gateway do executor produz o
+`awaiting_approval` de verdade: o trabalho bem-sucedido transiciona
+`working` → `awaiting_approval` (origem `executor`) e o resultado
+fica retido de forma durável em `employee_execution_reviews`
+(migration 037) — sem evento assinado `executed` e sem entrega ao
+chamador, que recebe apenas o recibo de aguardando revisão.
+
+A decisão do responsável (proprietário, nesta camada) resolve a
+revisão e a trilha na mesma operação:
+
+- **Aprovação:** grava o evento assinado `executed` na decisão (com
+  o digest antes/depois persistido na retenção), transiciona
+  `awaiting_approval` → `working` (origem `owner`) → `available`
+  (origem `executor`) e o conteúdo retido passa a entregável.
+- **Recusa:** grava o evento assinado `denied` com o motivo da
+  decisão (o trabalho executou bem; quem nega a entrega é a
+  decisão), transiciona `awaiting_approval` → `available` e o
+  conteúdo retido nunca é entregue.
+
+A decisão revalida o estado cadastral e operacional: funcionário
+suspenso, desligado ou inativo durante a espera encerra a revisão
+pelo sistema (fail-closed, sem entrega, com evento `denied`
+correspondente) — aprovação tardia não ressuscita o resultado. A
+fila genérica de estados não fura a revisão: com revisão pendente,
+sair de `awaiting_approval` para `working`/`available` é rejeitado
+pelo backend e pelo banco; decidir pela fila resolve a revisão.
+
+O vínculo entre o evento assinado e a revisão é conferido por
+inteiro — tarefa, credencial do funcionário, desfecho e digest de
+payload — na retomada da decisão, na conclusão e na entrega; a
+migration 037 repete a conferência para o estado `approved`.
+Evento de outra tarefa ou com digest divergente nunca entrega: a
+revisão é encerrada pelo sistema, sem entrega. Se a delegação
+vinculada não sustenta a conclusão da decisão — concluída ou
+cancelada durante a espera, fora do escopo da empresa da revisão
+ou não localizada —, a revisão também é encerrada pelo sistema,
+com o motivo registrado nomeando a causa.
+
+Transferência entre empresas durante a espera (issue #57) tira a
+revisão de escopo: a revisão pertence à empresa de origem e o
+resultado retido nunca é entregue na nova empresa. A transferência
+não é bloqueada por uma revisão pendente: na própria transação,
+as revisões ativas tiradas de escopo — a do funcionário
+transferido e as delegadas por ele — são encerradas pelo sistema,
+fail-closed e sem entrega, liberando cada funcionário revisado
+na empresa atual. A liberação do encerramento não depende do elo
+de delegação: quando a delegação não sustenta a saída ou saiu de
+escopo, a transição de liberação é registrada sem vínculo, para
+nenhum funcionário ficar preso em `awaiting_approval` sem saída
+registrada. Estados fora de escopo preexistentes são curados da
+mesma forma na decisão e na recuperação.
+
+Na recuperação pós-reinício, funcionário com revisão pendente no
+escopo permanece em `awaiting_approval`: a revisão continua
+decidível e o resultado retido não é entregue nem apagado.
+Decisão interrompida antes do evento assinado volta a pendente;
+com o evento já gravado, a recuperação conclui a decisão
+registrada nele, desde que o vínculo confira e a delegação
+sustente a conclusão — caso contrário, encerra a revisão pelo
+sistema. Revisão ativa fora de escopo é encerrada pelo sistema
+com o funcionário liberado na empresa atual, inclusive quando o
+encerramento aconteceu em uma recuperação anterior. Nenhuma
+revisão aborta a inicialização, qualquer que seja o estado da
+revisão, da delegação ou do escopo. Cadastro inativado com o
+aplicativo fechado encerra a revisão pelo sistema e desliga o
+funcionário.
+
 ## Bloqueio e recuperação
 
 - `ensure_can_work` é o bloqueio aplicado antes de qualquer execução:
@@ -93,7 +162,11 @@ Assim, delegação, execução, revisão e aprovação formam uma trilha
   interrompidas (`working`/`awaiting_approval` → `available`, origem
   `recovery`; → `terminated` se o cadastro foi inativado com o app
   fechado). Suspensos permanecem suspensos: a recuperação nunca
-  desbloqueia quem estava bloqueado.
+  desbloqueia quem estava bloqueado. A exceção é a revisão de
+  execução pendente no escopo (issue #158): o funcionário
+  permanece em `awaiting_approval` e a revisão continua decidível,
+  conforme a seção acima. Revisão fora de escopo é encerrada pelo
+  sistema com o funcionário liberado, sem abortar a inicialização.
 
 ## Integridade
 
@@ -121,8 +194,8 @@ Assim, delegação, execução, revisão e aprovação formam uma trilha
 
 ## Fora desta camada (dependências)
 
-- Interface (Svelte) para exibir estados e aprovar/rejeitar.
-- Executor de tarefas que chama `ensure_can_work` e transiciona com
-  origem `executor` (issues do executor/delegações).
+- Decisão por superior autenticado (além do proprietário): a
+  cadeia resolve o responsável, mas quem decide nesta camada é o
+  proprietário na tela de supervisão.
 - Presença em tempo real: o estado é persistido e derivado do
   histórico; indicadores "ao vivo" são camada de apresentação.

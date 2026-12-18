@@ -2737,6 +2737,13 @@ impl TinaApp {
     /// A transição é validada pela matriz de estados e registrada no
     /// histórico append-only com origem do proprietário, motivo e
     /// responsável resolvido pela cadeia de supervisão.
+    ///
+    /// Com uma revisão de execução pendente (issue #158), decidir
+    /// pela fila resolve a revisão: aprovar (`working`) entrega o
+    /// conteúdo retido com o evento assinado da decisão e conclui a
+    /// trilha; recusar (`available`) encerra sem entregar.
+    /// Suspender ou desligar encerra a revisão pelo sistema, sem
+    /// entrega, com o evento `denied` correspondente.
     pub async fn owner_transition_employee_state(
         &self,
         employee_id: &str,
@@ -2744,12 +2751,110 @@ impl TinaApp {
         reason: &str,
         delegation_id: Option<&str>,
     ) -> Result<crate::core::OperationalTransition> {
+        self.transition_employee_state_with_recorder(
+            employee_id,
+            new_state,
+            reason,
+            delegation_id,
+            &infra::agent_execution::VaultAuditRecorder,
+        )
+        .await
+    }
+
+    /// Transição com registrador de auditoria injetável (testes em
+    /// bancos descartáveis); produção usa
+    /// [`Self::owner_transition_employee_state`].
+    pub(crate) async fn transition_employee_state_with_recorder(
+        &self,
+        employee_id: &str,
+        new_state: crate::core::OperationalState,
+        reason: &str,
+        delegation_id: Option<&str>,
+        recorder: &dyn infra::agent_execution::AuditEventRecorder,
+    ) -> Result<crate::core::OperationalTransition> {
         self.require_owner(Operation::Write)?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
         let company_id = self.owner_employee_company_id(employee_id).await?;
+        let pool = self.database.pool();
 
-        infra::OperationalStateService::new(self.database.pool())
+        let pending_review = match infra::execution_review::active_review_for_employee(
+            pool,
+            installation_id,
+            &company_id,
+            employee_id,
+        )
+        .await?
+        {
+            Some(review) => Some(review),
+            // Revisão fora de escopo por transferência entre
+            // empresas durante a espera (issue #158): a fila
+            // genérica também resolve pela decisão, que encerra a
+            // revisão pelo sistema sem entrega — nunca uma saída
+            // bloqueada sem caminho de resolução.
+            None => {
+                infra::execution_review::active_review_for_employee_any_company(
+                    pool,
+                    installation_id,
+                    employee_id,
+                )
+                .await?
+            }
+        };
+        if let Some(review) = pending_review {
+            match new_state {
+                crate::core::OperationalState::Working
+                | crate::core::OperationalState::Available => {
+                    let approve = new_state == crate::core::OperationalState::Working;
+                    infra::execution_review::decide_review(
+                        pool,
+                        installation_id,
+                        owner_id,
+                        &review.id,
+                        approve,
+                        reason,
+                        recorder,
+                    )
+                    .await?;
+                    self.require_owner(Operation::Write)?;
+                    return infra::OperationalStateService::new(pool)
+                        .current_state(employee_id, &company_id)
+                        .await
+                        .map(|snapshot| snapshot.last_transition);
+                }
+                crate::core::OperationalState::Suspended
+                | crate::core::OperationalState::Terminated => {
+                    let transition = infra::OperationalStateService::new(pool)
+                        .transition_with_owner(
+                            employee_id,
+                            &company_id,
+                            installation_id,
+                            owner_id,
+                            new_state,
+                            reason,
+                            delegation_id,
+                        )
+                        .await?;
+                    // A transição já encerrou a revisão pelo sistema
+                    // (mesma transação); o evento assinado `denied`
+                    // correspondente é gravado agora, em melhor
+                    // esforço, sem alterar o encerramento.
+                    infra::execution_review::record_system_close_event(
+                        pool,
+                        installation_id,
+                        owner_id,
+                        &review,
+                        "revisão encerrada pelo sistema: funcionário suspenso ou desligado com revisão pendente; resultado retido não entregue",
+                        recorder,
+                    )
+                    .await;
+                    return Ok(transition);
+                }
+                crate::core::OperationalState::AwaitingApproval => {}
+            }
+        }
+
+        infra::OperationalStateService::new(pool)
             .transition_with_owner(
                 employee_id,
                 &company_id,
@@ -2760,6 +2865,148 @@ impl TinaApp {
                 delegation_id,
             )
             .await
+    }
+
+    /// Porta de sessão para o command IPC de decisão de revisão:
+    /// sessão conferida (com negação auditada) antes da validação
+    /// dos valores, no padrão de
+    /// [`Self::ensure_owner_operational_write`].
+    pub async fn ensure_owner_review_write(&self, review_id: &str, action: &str) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "execution_review",
+                review_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decide uma revisão de execução pendente (issue #158).
+    ///
+    /// Aprovação entrega o conteúdo retido e grava o evento assinado
+    /// `executed` na decisão; recusa encerra sem entregar, com
+    /// motivo e evento `denied`. Funcionário bloqueado durante a
+    /// espera encerra a revisão pelo sistema, sem entrega.
+    pub async fn owner_decide_execution_review(
+        &self,
+        review_id: &str,
+        approve: bool,
+        reason: &str,
+    ) -> Result<crate::core::ReviewDecision> {
+        self.decide_execution_review_with_recorder(
+            review_id,
+            approve,
+            reason,
+            &infra::agent_execution::VaultAuditRecorder,
+        )
+        .await
+    }
+
+    /// Decisão com registrador injetável (testes em bancos
+    /// descartáveis); produção usa
+    /// [`Self::owner_decide_execution_review`].
+    pub(crate) async fn decide_execution_review_with_recorder(
+        &self,
+        review_id: &str,
+        approve: bool,
+        reason: &str,
+        recorder: &dyn infra::agent_execution::AuditEventRecorder,
+    ) -> Result<crate::core::ReviewDecision> {
+        self.require_owner(Operation::Write)?;
+        let decision = infra::execution_review::decide_review(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            review_id,
+            approve,
+            reason,
+            recorder,
+        )
+        .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(decision)
+    }
+
+    /// Revisão ativa de um funcionário, com o conteúdo retido para o
+    /// proprietário decidir (dado do proprietário na própria
+    /// instalação, atrás da sessão desbloqueada).
+    pub async fn owner_employee_execution_review(
+        &self,
+        employee_id: &str,
+    ) -> Result<Option<crate::core::ExecutionReview>> {
+        self.require_owner(Operation::Read)?;
+        let company_id = self.owner_employee_company_id(employee_id).await?;
+        let review = infra::execution_review::active_review_for_employee(
+            self.database.pool(),
+            &self.config.installation_id,
+            &company_id,
+            employee_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(review)
+    }
+
+    /// Revisões ativas de uma empresa da instalação, da mais antiga
+    /// à mais nova.
+    pub async fn owner_company_execution_reviews(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::core::ExecutionReview>> {
+        self.require_owner(Operation::Read)?;
+        let belongs = infra::CompanyRepository::new(self.database.pool())
+            .belongs_to_installation(company_id, &self.config.installation_id)
+            .await?;
+        if !belongs {
+            return Err(TinaError::Unauthorized("empresa fora da instalação".into()));
+        }
+        let reviews = infra::execution_review::list_active_reviews_by_company(
+            self.database.pool(),
+            &self.config.installation_id,
+            company_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(reviews)
+    }
+
+    /// Conteúdo entregue de uma revisão aprovada (issue #158).
+    pub async fn owner_delivered_review_content(
+        &self,
+        review_id: &str,
+    ) -> Result<serde_json::Value> {
+        self.require_owner(Operation::Read)?;
+        let content = infra::execution_review::delivered_content(
+            self.database.pool(),
+            &self.config.installation_id,
+            review_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(content)
+    }
+
+    /// Quadro de supervisão do Comando Central (issue #158):
+    /// presença por estado e fila aguardando aprovação em toda a
+    /// instalação, derivados dos registros reais.
+    pub async fn owner_supervision_central_metrics(
+        &self,
+    ) -> Result<crate::core::SupervisionCentralMetrics> {
+        self.require_owner(Operation::Read)?;
+        let metrics = infra::execution_review::supervision_central_metrics(
+            self.database.pool(),
+            &self.config.installation_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(metrics)
     }
 
     /// Estado operacional atual de um funcionário (issue #61).

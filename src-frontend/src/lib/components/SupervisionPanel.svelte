@@ -9,23 +9,28 @@
     STATE_LABELS,
     approvalQueue,
     currentDelegationLink,
+    decideExecutionReview,
     employeeOperationalHistory,
     employeeOperationalState,
     employeeResponsibility,
     formatInstant,
     isValidTransitionReason,
     listCompanies,
+    listCompanyExecutionReviews,
     listCompanyOperationalStates,
     listEmployees,
     presenceRows,
     presenceTone,
     responsibleLabel,
+    reviewByEmployee,
+    reviewContentText,
     shortId,
     supervisionActions,
     transitionActorLabel,
     transitionEmployeeState,
     transitionResponsibleLabel,
     type CompanyOption,
+    type ExecutionReview,
     type OperationalSnapshot,
     type OperationalTransition,
     type PresenceRow,
@@ -48,6 +53,8 @@
 
   let queueResponsibility = $state<Record<string, Responsibility>>({});
   let queueReasons = $state<Record<string, string>>({});
+  let reviews = $state<ExecutionReview[]>([]);
+  let deliveredByEmployee = $state<Record<string, string>>({});
 
   let detailReason = $state('');
   let detailDelegation = $state('');
@@ -62,6 +69,7 @@
   );
   const rows = $derived(presenceRows(companyEmployees, snapshots));
   const queue = $derived(approvalQueue(rows));
+  const reviewsByEmployee = $derived(reviewByEmployee(reviews));
   const selectedRow = $derived(rows.find((row) => row.employee.id === selectedId));
   const nameById = $derived(
     new Map(employees.map((employee) => [employee.id, employee.name]))
@@ -97,6 +105,7 @@
   async function loadPresence() {
     const currentEpoch = ++epoch;
     snapshots = [];
+    reviews = [];
     queueResponsibility = {};
     queueReasons = {};
     selectedId = '';
@@ -109,6 +118,15 @@
       const snapshotRows = await listCompanyOperationalStates(companyId);
       if (currentEpoch !== epoch) return;
       snapshots = snapshotRows;
+      // Revisões de execução ativas: quem aguarda com resultado
+      // retido mostra o conteúdo para a decisão (issue #158).
+      try {
+        const reviewRows = await listCompanyExecutionReviews(companyId);
+        if (currentEpoch !== epoch) return;
+        reviews = reviewRows;
+      } catch {
+        reviews = [];
+      }
       // Responsável de cada funcionário aguardando aprovação: a fila
       // mostra quem responde antes da decisão.
       const waiting = snapshotRows.filter(
@@ -179,15 +197,36 @@
     error = '';
     notice = '';
     try {
-      await transitionEmployeeState(row.employee.id, {
-        newState: target,
-        reason,
-        delegationId: row.snapshot.delegationId
-      });
-      notice =
-        target === 'working'
-          ? `Trabalho de ${row.employee.name} aprovado: ele voltou a trabalhar.`
-          : `Trabalho de ${row.employee.name} recusado: ele voltou a ficar disponível.`;
+      const review = reviewsByEmployee.get(row.employee.id);
+      if (review) {
+        // Com resultado retido, a decisão é a da revisão: aprovar
+        // entrega o conteúdo e grava o evento assinado; recusar
+        // encerra sem entregar (issue #158).
+        const decision = await decideExecutionReview(
+          review.reviewId,
+          target === 'working',
+          reason
+        );
+        if (decision.state === 'approved') {
+          deliveredByEmployee = {
+            ...deliveredByEmployee,
+            [row.employee.id]: reviewContentText(decision.deliveredContent)
+          };
+          notice = `Resultado de ${row.employee.name} aprovado e entregue.`;
+        } else {
+          notice = `Resultado de ${row.employee.name} recusado: nada foi entregue.`;
+        }
+      } else {
+        await transitionEmployeeState(row.employee.id, {
+          newState: target,
+          reason,
+          delegationId: row.snapshot.delegationId
+        });
+        notice =
+          target === 'working'
+            ? `Trabalho de ${row.employee.name} aprovado: ele voltou a trabalhar.`
+            : `Trabalho de ${row.employee.name} recusado: ele voltou a ficar disponível.`;
+      }
       await refreshAfterTransition(row.employee.id);
     } catch (cause) {
       error = friendlyError(cause);
@@ -202,15 +241,33 @@
     error = '';
     notice = '';
     try {
-      await transitionEmployeeState(selectedRow.employee.id, {
-        newState: action.target,
-        reason: detailReason.trim(),
-        // Com execução em andamento, o elo vigente é enviado como
-        // está: ele não é editável e o backend preserva o vínculo
-        // da entrada em qualquer decisão.
-        delegationId: detailLink ?? (detailDelegation.trim() || null)
-      });
-      notice = `${selectedRow.employee.name} agora está ${STATE_LABELS[action.target].toLowerCase()}. A mudança ficou registrada no histórico.`;
+      const review = reviewsByEmployee.get(selectedRow.employee.id);
+      if (review && (action.key === 'approve' || action.key === 'reject')) {
+        const decision = await decideExecutionReview(
+          review.reviewId,
+          action.key === 'approve',
+          detailReason.trim()
+        );
+        if (decision.state === 'approved') {
+          deliveredByEmployee = {
+            ...deliveredByEmployee,
+            [selectedRow.employee.id]: reviewContentText(decision.deliveredContent)
+          };
+          notice = `Resultado de ${selectedRow.employee.name} aprovado e entregue.`;
+        } else {
+          notice = `Resultado de ${selectedRow.employee.name} recusado: nada foi entregue.`;
+        }
+      } else {
+        await transitionEmployeeState(selectedRow.employee.id, {
+          newState: action.target,
+          reason: detailReason.trim(),
+          // Com execução em andamento, o elo vigente é enviado como
+          // está: ele não é editável e o backend preserva o vínculo
+          // da entrada em qualquer decisão.
+          delegationId: detailLink ?? (detailDelegation.trim() || null)
+        });
+        notice = `${selectedRow.employee.name} agora está ${STATE_LABELS[action.target].toLowerCase()}. A mudança ficou registrada no histórico.`;
+      }
       await refreshAfterTransition(selectedRow.employee.id);
     } catch (cause) {
       error = friendlyError(cause);
@@ -304,6 +361,9 @@
                 <Badge tone={presenceTone(row.snapshot)}>
                   {STATE_LABELS[row.snapshot.state]}
                 </Badge>
+                {#if reviewsByEmployee.has(row.employee.id)}
+                  <Badge>Resultado aguardando revisão</Badge>
+                {/if}
                 {#if !row.snapshot.cadastralActive}
                   <Badge>Cadastro inativo</Badge>
                 {/if}
@@ -354,6 +414,14 @@
             {/if}
             · aguardando desde {row.snapshot ? formatInstant(row.snapshot.stateSince) : ''}
           </p>
+          {#if reviewsByEmployee.get(row.employee.id)}
+            {@const review = reviewsByEmployee.get(row.employee.id)}
+            <p class="meta">
+              Resultado aguardando revisão desde {formatInstant(review?.createdAt ?? '')} — ele
+              só é entregue após a sua aprovação.
+            </p>
+            <pre class="review-content">{reviewContentText(review?.content)}</pre>
+          {/if}
           <label for="queue-reason-{row.employee.id}">
             Motivo da decisão (obrigatório, fica registrado)
           </label>
@@ -384,6 +452,16 @@
         </article>
       {/each}
     {/if}
+
+    {#each Object.entries(deliveredByEmployee) as [employeeId, text] (employeeId)}
+      <article class="entry">
+        <div class="entry-head">
+          <strong>Resultado entregue</strong>
+          <Badge tone="ok">Aprovado</Badge>
+        </div>
+        <pre class="review-content">{text}</pre>
+      </article>
+    {/each}
 
     {#if selectedRow}
       <h3>Detalhe de {selectedRow.employee.name}</h3>
@@ -641,5 +719,19 @@
   .content {
     margin: 0.2rem 0;
     color: var(--tina-text);
+  }
+  .review-content {
+    margin: 0;
+    padding: 0.65rem 0.75rem;
+    border: 1px solid var(--tina-border);
+    border-radius: var(--tina-radius-md);
+    background: var(--tina-surface);
+    color: var(--tina-text);
+    font: inherit;
+    font-size: 0.88rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 16rem;
+    overflow-y: auto;
   }
 </style>

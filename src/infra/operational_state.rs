@@ -73,6 +73,12 @@ pub enum OperationalStateError {
     /// Funcionário bloqueado para execução no estado atual.
     #[error("funcionário bloqueado para execução no estado {0}")]
     Blocked(OperationalState),
+    /// Há uma revisão de execução pendente (issue #158): aprovar ou
+    /// liberar pela fila genérica furaria a decisão da revisão e
+    /// entregaria (ou descartaria) o resultado retido sem o evento
+    /// assinado da decisão.
+    #[error("funcionário com revisão de execução pendente: decida a revisão antes de aprovar ou liberar")]
+    ReviewPendingDecision,
 }
 
 impl From<OperationalStateError> for TinaError {
@@ -156,6 +162,60 @@ const EVENT_COLUMNS: &str = "id, employee_id, installation_id, company_id, previ
     new_state, origin, reason, actor_id, delegation_id, responsible_id, \
     position_id, department_id, occurred_at";
 
+/// Revisão ativa (`pending`/`deciding`) a resolver na recuperação
+/// (issue #158), com os campos necessários para conferir o vínculo
+/// do evento assinado e o escopo atual do funcionário. A empresa
+/// atual é resolvida pela cadeia organizacional vigente: revisão
+/// cuja empresa diverge da cadeia atual saiu de escopo (ex.:
+/// transferência entre empresas durante a espera) e é encerrada
+/// pelo sistema na recuperação, sem entrega.
+#[derive(sqlx::FromRow, Debug)]
+struct ActiveReviewRecord {
+    id: String,
+    employee_id: String,
+    company_id: String,
+    current_company_id: String,
+    state: String,
+    task_id: String,
+    payload_digest: String,
+    delegation_id: Option<String>,
+    audit_event_id: Option<String>,
+}
+
+/// Escopo de uma delegação vinculada em relação à empresa de uma
+/// revisão (issue #158). Distingue delegação fora de escopo
+/// (delegante ou funcionário transferido entre empresas durante a
+/// espera) de delegação inexistente e de delegação em estado
+/// final: os motivos registrados do encerramento pelo sistema
+/// nomeiam a causa real, sem chamar delegação viva fora de escopo
+/// de "estado não reconhecido".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DelegationScope {
+    /// Delegação executada por este funcionário, com delegante na
+    /// empresa consultada; carrega o estado persistido.
+    InScope(String),
+    /// Delegação existe, mas não é executada por este funcionário
+    /// ou o delegante não pertence à empresa consultada.
+    OutOfScope,
+    /// Nenhuma delegação com este identificador.
+    Missing,
+}
+
+/// Evento assinado vinculado a uma revisão, para conferência do
+/// vínculo (tarefa, credencial do funcionário, desfecho e digest).
+#[derive(sqlx::FromRow, Debug)]
+struct BoundEventRecord {
+    task_id: String,
+    outcome: String,
+    employee_id: String,
+    payload_digest: Vec<u8>,
+}
+
+/// Digest em hex minúsculo a partir dos bytes persistidos.
+fn digest_bytes_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Linha da cadeia de superiores com estado operacional derivado.
 #[derive(sqlx::FromRow, Debug)]
 struct ChainRecord {
@@ -232,18 +292,18 @@ impl<'a> OperationalStateService<'a> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
-        let outcome = self
-            .apply_transition(
-                &mut conn,
-                employee_id,
-                company_id,
-                new_state,
-                origin,
-                reason,
-                actor_id,
-                delegation_id,
-            )
-            .await;
+        let outcome = Self::apply_transition(
+            &mut conn,
+            employee_id,
+            company_id,
+            new_state,
+            origin,
+            reason,
+            actor_id,
+            delegation_id,
+            false,
+        )
+        .await;
 
         match outcome {
             Ok(transition) => {
@@ -293,18 +353,18 @@ impl<'a> OperationalStateService<'a> {
             ));
         }
 
-        let outcome = self
-            .apply_transition(
-                &mut tx,
-                employee_id,
-                company_id,
-                new_state,
-                TransitionOrigin::Owner,
-                reason,
-                Some(owner_uuid),
-                delegation_id,
-            )
-            .await;
+        let outcome = Self::apply_transition(
+            &mut tx,
+            employee_id,
+            company_id,
+            new_state,
+            TransitionOrigin::Owner,
+            reason,
+            Some(owner_uuid),
+            delegation_id,
+            false,
+        )
+        .await;
 
         match outcome {
             Ok(transition) => {
@@ -330,6 +390,195 @@ impl<'a> OperationalStateService<'a> {
         }
     }
 
+    /// Transiciona dentro de uma transação já aberta pelo chamador
+    /// (issue #158): a criação e a decisão de revisões de execução
+    /// gravam a transição e a revisão na mesma transação. O chamador
+    /// é responsável por `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn transition_in_transaction(
+        conn: &mut SqliteConnection,
+        employee_id: &str,
+        company_id: &str,
+        new_state: OperationalState,
+        origin: TransitionOrigin,
+        reason: &str,
+        actor_id: Option<&str>,
+        delegation_id: Option<&str>,
+    ) -> Result<OperationalTransition> {
+        Self::apply_transition(
+            conn,
+            employee_id,
+            company_id,
+            new_state,
+            origin,
+            reason,
+            actor_id,
+            delegation_id,
+            false,
+        )
+        .await
+    }
+
+    /// Estado atual derivado dentro de uma transação já aberta pelo
+    /// chamador (issue #158), sem abrir uma segunda transação.
+    pub(crate) async fn snapshot_in_transaction(
+        conn: &mut SqliteConnection,
+        employee_id: &str,
+        company_id: &str,
+    ) -> Result<OperationalSnapshot> {
+        Self::snapshot_in(conn, employee_id, company_id).await
+    }
+
+    /// Delegação vinculada à execução em andamento (a do evento
+    /// operacional mais recente), dentro de uma transação já aberta
+    /// pelo chamador (issue #158). É o mesmo elo que
+    /// `apply_transition` herda ao sair de `working`/
+    /// `awaiting_approval` sem delegação informada.
+    pub(crate) async fn current_delegation_link_in_transaction(
+        conn: &mut SqliteConnection,
+        employee_id: &str,
+    ) -> Result<Option<String>> {
+        let latest: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT delegation_id FROM employee_operational_events \
+             WHERE employee_id = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(employee_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(latest.flatten())
+    }
+
+    /// Escopo de uma delegação em relação a uma empresa, dentro de
+    /// uma transação já aberta pelo chamador (issue #158): distingue
+    /// delegação fora de escopo (transferência entre empresas
+    /// durante a espera) de delegação inexistente, para o motivo
+    /// do encerramento pelo sistema nomear a causa real.
+    pub(crate) async fn delegation_scope_in_transaction(
+        conn: &mut SqliteConnection,
+        delegation_id: &str,
+        employee_id: &str,
+        company_id: &str,
+    ) -> Result<DelegationScope> {
+        Self::delegation_scope(conn, delegation_id, employee_id, company_id).await
+    }
+
+    /// Empresa atual do funcionário pela cadeia organizacional
+    /// vigente, dentro de uma transação já aberta pelo chamador
+    /// (issue #158). Após uma transferência entre empresas, é a
+    /// empresa destino — não a empresa registrada na revisão.
+    pub(crate) async fn current_company_id_in_transaction(
+        conn: &mut SqliteConnection,
+        employee_id: &str,
+    ) -> Result<Option<String>> {
+        let company_id: Option<String> = sqlx::query_scalar(
+            "SELECT d.company_id FROM employees e \
+             JOIN positions p ON p.id = e.position_id \
+             JOIN departments d ON d.id = p.department_id \
+             WHERE e.id = ?",
+        )
+        .bind(employee_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(company_id)
+    }
+
+    /// Libera o funcionário após o encerramento de uma revisão
+    /// pelo sistema, dentro de uma transação já aberta pelo
+    /// chamador (issue #158). A liberação acontece na empresa
+    /// atual do funcionário e não depende do elo de delegação:
+    /// tenta a transição normal (preservando o elo quando ele
+    /// confere) e, se a delegação não sustentar a saída, registra
+    /// a saída sem vínculo. Funcionário ativo aguardando aprovação
+    /// ou trabalhando volta a `available`; cadastro inativo vai a
+    /// `terminated`. Estados que já têm saída (`available`,
+    /// `suspended`, `terminated`) não são alterados. Retorna
+    /// `true` quando uma transição foi registrada.
+    pub(crate) async fn release_after_system_close_in_transaction(
+        conn: &mut SqliteConnection,
+        employee_id: &str,
+        origin: TransitionOrigin,
+        reason: &str,
+    ) -> Result<bool> {
+        let Some(company_id) = Self::current_company_id_in_transaction(conn, employee_id).await?
+        else {
+            return Ok(false);
+        };
+        let snapshot = Self::snapshot_in(conn, employee_id, &company_id).await?;
+        if !matches!(
+            snapshot.state,
+            OperationalState::AwaitingApproval | OperationalState::Working
+        ) {
+            return Ok(false);
+        }
+        let target = if snapshot.cadastral_active {
+            OperationalState::Available
+        } else {
+            OperationalState::Terminated
+        };
+        match Self::apply_transition(
+            conn,
+            employee_id,
+            &company_id,
+            target,
+            origin,
+            reason,
+            None,
+            None,
+            false,
+        )
+        .await
+        {
+            Ok(_) => Ok(true),
+            Err(_) => {
+                // A delegação vinculada não sustenta a saída (ex.:
+                // estado final que não fecha o elo vigente): a
+                // saída do sistema é registrada sem vínculo, para
+                // o funcionário nunca ficar preso sem saída.
+                Self::apply_transition(
+                    conn,
+                    employee_id,
+                    &company_id,
+                    target,
+                    origin,
+                    reason,
+                    None,
+                    None,
+                    true,
+                )
+                .await?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Libera o funcionário após o encerramento de uma revisão
+    /// pelo sistema, em transação própria (recuperação pós-reinício,
+    /// issue #158). Melhor esforço: quem chama decide como tratar
+    /// uma falha — a recuperação nunca aborta por causa de uma
+    /// revisão.
+    pub(crate) async fn release_after_system_close(
+        &self,
+        employee_id: &str,
+        origin: TransitionOrigin,
+        reason: &str,
+    ) -> Result<bool> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let outcome =
+            Self::release_after_system_close_in_transaction(&mut conn, employee_id, origin, reason)
+                .await;
+        match outcome {
+            Ok(released) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(released)
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(error)
+            }
+        }
+    }
+
     /// Estado operacional atual derivado do histórico.
     pub async fn current_state(
         &self,
@@ -339,7 +588,7 @@ impl<'a> OperationalStateService<'a> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
-        let outcome = self.snapshot_in(&mut conn, employee_id, company_id).await;
+        let outcome = Self::snapshot_in(&mut conn, employee_id, company_id).await;
 
         match outcome {
             Ok(snapshot) => {
@@ -483,6 +732,338 @@ impl<'a> OperationalStateService<'a> {
         Ok(())
     }
 
+    /// Resolve revisões ativas interrompidas por reinício (issue
+    /// #158). Revisão `deciding` sem evento assinado volta a
+    /// `pending`; com evento assinado, a recuperação conclui a
+    /// decisão registrada, sem gravar um segundo evento. Revisão
+    /// ativa fora de escopo — empresa da revisão divergente da
+    /// cadeia atual do funcionário, ou delegação vinculada fora do
+    /// escopo da empresa da revisão (transferência entre empresas
+    /// durante a espera) — é encerrada pelo sistema, fail-closed
+    /// e com o motivo registrado, e o funcionário é liberado na
+    /// empresa atual: nenhuma revisão fica sem saída.
+    ///
+    /// Nenhuma revisão pode abortar a inicialização: cada revisão
+    /// é resolvida de forma independente e qualquer falha ao
+    /// concluir a decisão registrada encerra a revisão pelo
+    /// sistema em vez de propagar o erro. Retorna os funcionários
+    /// cujas revisões foram encerradas pelo sistema, para a
+    /// recuperação principal tolerar uma eventual falha ao
+    /// liberá-los.
+    async fn recover_execution_reviews(
+        &self,
+        installation_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let active: Vec<ActiveReviewRecord> = sqlx::query_as(
+            "SELECT r.id, r.employee_id, r.company_id,                     d.company_id AS current_company_id, r.state,                     r.task_id, r.payload_digest, r.delegation_id,                     r.audit_event_id              FROM employee_execution_reviews r              JOIN employees e ON e.id = r.employee_id              JOIN positions p ON p.id = e.position_id              JOIN departments d ON d.id = p.department_id              JOIN companies c ON c.id = d.company_id              WHERE c.installation_id = ? AND r.state IN ('pending', 'deciding')              ORDER BY r.created_at, r.id",
+        )
+        .bind(installation_id)
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut closed_by_system = std::collections::HashSet::new();
+        for review in active {
+            match self.recover_active_review(&review).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    closed_by_system.insert(review.employee_id.clone());
+                }
+                Err(_) => {
+                    // A resolução da revisão falhou: ela é encerrada
+                    // pelo sistema, sem entrega, e a recuperação
+                    // segue para as demais. O erro original não
+                    // aborta a inicialização.
+                    self.close_review_in_recovery(
+                        &review,
+                        "Encerrada pelo sistema na recuperação: a revisão interrompida não pôde ser concluída; resultado retido não entregue.",
+                    )
+                    .await;
+                    closed_by_system.insert(review.employee_id.clone());
+                }
+            }
+        }
+        Ok(closed_by_system)
+    }
+
+    /// Resolve uma revisão ativa. Retorna `true` quando a revisão
+    /// foi encerrada pelo sistema (fail-closed).
+    async fn recover_active_review(&self, review: &ActiveReviewRecord) -> Result<bool> {
+        // Funcionário transferido para outra empresa durante a
+        // espera: a revisão pertence à empresa de origem e o
+        // resultado retido nunca é entregue na nova empresa.
+        if review.company_id != review.current_company_id {
+            self.close_review_in_recovery(
+                review,
+                "Encerrada pelo sistema na recuperação: funcionário transferido para outra empresa durante a espera; a revisão pertence à empresa de origem e o resultado retido não é entregue na nova empresa.",
+            )
+            .await;
+            return Ok(true);
+        }
+
+        // Delegação fora do escopo da empresa da revisão (ex.:
+        // delegante transferido durante a espera): a decisão não
+        // pode ser concluída com esse elo, e o motivo registrado
+        // nomeia a saída de escopo — não um estado desconhecido.
+        if let Some(delegation_id) = &review.delegation_id {
+            let mut conn = self.pool.acquire().await?;
+            match Self::delegation_scope(
+                &mut conn,
+                delegation_id,
+                &review.employee_id,
+                &review.company_id,
+            )
+            .await?
+            {
+                DelegationScope::InScope(_) => {}
+                DelegationScope::OutOfScope => {
+                    self.close_review_in_recovery(
+                        review,
+                        "Encerrada pelo sistema na recuperação: a delegação vinculada saiu do escopo da empresa da revisão durante a espera; resultado retido não entregue.",
+                    )
+                    .await;
+                    return Ok(true);
+                }
+                DelegationScope::Missing => {
+                    self.close_review_in_recovery(
+                        review,
+                        "Encerrada pelo sistema na recuperação: a delegação vinculada não foi localizada no escopo da revisão; resultado retido não entregue.",
+                    )
+                    .await;
+                    return Ok(true);
+                }
+            }
+        }
+
+        if review.state == "pending" {
+            // Pendente no escopo: continua decidível após o
+            // reinício (cadastro inativado é tratado na recuperação
+            // principal, que encerra e desliga).
+            return Ok(false);
+        }
+        self.recover_deciding_review(review).await
+    }
+
+    /// Resolve uma revisão `deciding` no escopo. Retorna `true`
+    /// quando a revisão foi encerrada pelo sistema (fail-closed).
+    async fn recover_deciding_review(&self, review: &ActiveReviewRecord) -> Result<bool> {
+        let Some(audit_event_id) = &review.audit_event_id else {
+            sqlx::query(
+                "UPDATE employee_execution_reviews SET state = 'pending'                  WHERE id = ? AND state = 'deciding' AND audit_event_id IS NULL",
+            )
+            .bind(&review.id)
+            .execute(self.pool)
+            .await?;
+            return Ok(false);
+        };
+
+        // O evento vinculado só conclui a decisão se o vínculo
+        // conferir por inteiro (tarefa, credencial do funcionário,
+        // desfecho e digest): evento de outra tarefa ou com digest
+        // divergente nunca aprova nem entrega.
+        let bound: Option<BoundEventRecord> = sqlx::query_as(
+            "SELECT ev.task_id, ev.outcome, cred.employee_id, ev.payload_digest              FROM agent_audit_events ev              JOIN agent_credentials cred ON cred.id = ev.credential_id              WHERE ev.id = ?",
+        )
+        .bind(audit_event_id)
+        .fetch_optional(self.pool)
+        .await?;
+        let approved = match bound {
+            Some(event)
+                if event.task_id == review.task_id
+                    && event.employee_id == review.employee_id
+                    && digest_bytes_hex(&event.payload_digest) == review.payload_digest
+                    && matches!(event.outcome.as_str(), "executed" | "denied") =>
+            {
+                event.outcome == "executed"
+            }
+            _ => {
+                self.close_review_in_recovery(
+                    review,
+                    "Encerrada pelo sistema na recuperação: o evento assinado vinculado não confere com esta revisão; resultado retido não entregue.",
+                )
+                .await;
+                return Ok(true);
+            }
+        };
+
+        let snapshot = self
+            .current_state(&review.employee_id, &review.current_company_id)
+            .await?;
+        if snapshot.state != OperationalState::AwaitingApproval || !snapshot.cadastral_active {
+            // Funcionário bloqueado ou já fora de
+            // `awaiting_approval`: fail-closed, sem entrega. O
+            // evento assinado permanece na cadeia como registro
+            // da decisão interrompida.
+            self.close_review_in_recovery(
+                review,
+                "Encerrada pelo sistema na recuperação: funcionário bloqueado com decisão interrompida; resultado retido não entregue.",
+            )
+            .await;
+            return Ok(true);
+        }
+
+        // Delegação encerrada durante a espera não sustenta a
+        // retomada da aprovação (regra da #61): em vez de falhar e
+        // abortar a inicialização, a revisão é encerrada pelo
+        // sistema, sem entrega, com o motivo registrado.
+        if let Some(reason) = self.delegation_blocks_recovery(review, approved).await? {
+            self.close_review_in_recovery(review, &reason).await;
+            return Ok(true);
+        }
+
+        if approved {
+            self.transition(
+                &review.employee_id,
+                &review.current_company_id,
+                OperationalState::Working,
+                TransitionOrigin::Recovery,
+                "Recuperação após reinício: aprovação de revisão concluída",
+                None,
+                None,
+            )
+            .await?;
+            self.transition(
+                &review.employee_id,
+                &review.current_company_id,
+                OperationalState::Available,
+                TransitionOrigin::Recovery,
+                "Recuperação após reinício: execução aprovada concluída",
+                None,
+                None,
+            )
+            .await?;
+        } else {
+            self.transition(
+                &review.employee_id,
+                &review.current_company_id,
+                OperationalState::Available,
+                TransitionOrigin::Recovery,
+                "Recuperação após reinício: recusa de revisão concluída",
+                None,
+                None,
+            )
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE employee_execution_reviews              SET state = ?,                  decision_reason = 'Decisão concluída na recuperação após reinício: o evento assinado da decisão já estava gravado.',                  decided_by = 'owner', decided_at = datetime('now')              WHERE id = ? AND state = 'deciding'",
+        )
+        .bind(if approved { "approved" } else { "rejected" })
+        .bind(&review.id)
+        .execute(self.pool)
+        .await?;
+        Ok(false)
+    }
+
+    /// Motivo do encerramento quando a delegação não sustenta
+    /// concluir o desfecho registrado na recuperação (aprovação
+    /// exige retomar `working`; recusa exige liberar para
+    /// `available` fechando o elo vigente), ou `None` quando a
+    /// conclusão é sustentável.
+    async fn delegation_blocks_recovery(
+        &self,
+        review: &ActiveReviewRecord,
+        approved: bool,
+    ) -> Result<Option<String>> {
+        let Some(delegation_id) = &review.delegation_id else {
+            return Ok(None);
+        };
+        let mut conn = self.pool.acquire().await?;
+        let status = match Self::delegation_scope(
+            &mut conn,
+            delegation_id,
+            &review.employee_id,
+            &review.company_id,
+        )
+        .await?
+        {
+            DelegationScope::InScope(status) => status,
+            DelegationScope::OutOfScope => {
+                return Ok(Some(
+                    "Encerrada pelo sistema na recuperação: a delegação vinculada saiu do escopo da empresa da revisão durante a espera; resultado retido não entregue.".to_string(),
+                ));
+            }
+            DelegationScope::Missing => {
+                return Ok(Some(
+                    "Encerrada pelo sistema na recuperação: a delegação vinculada não foi localizada no escopo da revisão; resultado retido não entregue.".to_string(),
+                ));
+            }
+        };
+        let current_link =
+            Self::current_delegation_link_in_transaction(&mut conn, &review.employee_id).await?;
+        let closes_current_link = current_link.as_deref() == Some(delegation_id.as_str());
+        let sustains = if approved {
+            delegation_link_allowed(&status, OperationalState::Working, closes_current_link)
+                && delegation_link_allowed(&status, OperationalState::Available, true)
+        } else {
+            delegation_link_allowed(&status, OperationalState::Available, closes_current_link)
+        };
+        Ok(if sustains {
+            None
+        } else {
+            Some(format!(
+                "Encerrada pelo sistema na recuperação: delegação {} não sustenta a conclusão da decisão registrada; resultado retido não entregue.",
+                delegation_status_label_pt(&status)
+            ))
+        })
+    }
+
+    /// Encerra uma revisão ativa pelo sistema na recuperação,
+    /// fail-closed e sem entrega, liberando o funcionário na
+    /// empresa atual sem depender do elo de delegação. Melhor
+    /// esforço: uma falha aqui nunca aborta a inicialização — a
+    /// revisão permanece registrada e a próxima recuperação tenta
+    /// de novo.
+    async fn close_review_in_recovery(&self, review: &ActiveReviewRecord, reason: &str) {
+        let _ = sqlx::query(
+            "UPDATE employee_execution_reviews              SET state = 'rejected', decision_reason = ?,                  decided_by = 'system', decided_at = datetime('now')              WHERE id = ? AND state IN ('pending', 'deciding')",
+        )
+        .bind(reason)
+        .bind(&review.id)
+        .execute(self.pool)
+        .await;
+        let _ = self
+            .release_after_system_close(
+                &review.employee_id,
+                TransitionOrigin::Recovery,
+                "Recuperação após reinício: revisão encerrada pelo sistema, sem entrega",
+            )
+            .await;
+    }
+
+    /// `true` quando uma falha ao liberar o funcionário na
+    /// recuperação está ligada a uma revisão (revisão ativa,
+    /// revisão encerrada pelo sistema em qualquer rodada, ou elo
+    /// de delegação fora de escopo): nesses casos a recuperação
+    /// nunca aborta a inicialização por causa da revisão.
+    async fn recovery_failure_is_review_related(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+    ) -> bool {
+        let review_related: Result<bool> = async {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM employee_execution_reviews                  WHERE employee_id = ?                    AND (state IN ('pending', 'deciding') OR decided_by = 'system'))",
+            )
+            .bind(employee_id)
+            .fetch_one(self.pool)
+            .await?;
+            if exists {
+                return Ok(true);
+            }
+            let mut conn = self.pool.acquire().await?;
+            let link = Self::current_delegation_link_in_transaction(&mut conn, employee_id)
+                .await?;
+            match link {
+                Some(link) => Ok(!matches!(
+                    Self::delegation_scope(&mut conn, &link, employee_id, company_id).await?,
+                    DelegationScope::InScope(_)
+                )),
+                None => Ok(false),
+            }
+        }
+        .await;
+        review_related.unwrap_or(true)
+    }
+
     /// Recupera os estados operacionais após o reinício do aplicativo.
     ///
     /// Execuções interrompidas (`working`/`awaiting_approval`) voltam a
@@ -490,10 +1071,39 @@ impl<'a> OperationalStateService<'a> {
     /// cadastro foi inativado enquanto o aplicativo estava fechado.
     /// Suspensos permanecem suspensos: a recuperação nunca desbloqueia
     /// quem estava bloqueado. Chamado na inicialização da Tina.
+    ///
+    /// Revisões de execução (issue #158) são resolvidas antes, sem
+    /// nunca entregar um resultado retido sem decisão:
+    ///
+    /// - revisão `deciding` sem evento assinado volta a `pending`
+    ///   (a decisão foi interrompida antes de gravar o evento);
+    /// - revisão `deciding` com evento assinado já gravado conclui a
+    ///   decisão registrada no evento (`executed` aprova, `denied`
+    ///   recusa), com as transições de conclusão em origem
+    ///   `recovery`, desde que o vínculo do evento confira por
+    ///   inteiro e a delegação vinculada ainda sustente a conclusão;
+    /// - decisão registrada que não pode ser concluída (delegação
+    ///   encerrada durante a espera, vínculo divergente, funcionário
+    ///   bloqueado) encerra a revisão pelo sistema, fail-closed e
+    ///   com o motivo registrado — nenhuma revisão aborta a
+    ///   inicialização;
+    /// - revisão ativa fora de escopo (funcionário ou delegante
+    ///   transferido entre empresas durante a espera) também é
+    ///   encerrada pelo sistema, com o funcionário liberado na
+    ///   empresa atual sem depender do elo de delegação — inclusive
+    ///   quando o encerramento aconteceu em uma recuperação
+    ///   anterior;
+    /// - funcionário em `awaiting_approval` com revisão `pending`
+    ///   no escopo permanece aguardando: a revisão continua
+    ///   decidível e o resultado retido não é entregue nem apagado.
+    ///   Se o cadastro foi inativado com o aplicativo fechado, a
+    ///   revisão é encerrada pelo sistema (fail-closed) e o
+    ///   funcionário vai a `terminated`.
     pub async fn recover_after_restart(
         &self,
         installation_id: &str,
     ) -> Result<OperationalRecoveryReport> {
+        let reviews_closed_by_system = self.recover_execution_reviews(installation_id).await?;
         // Empresa e instalação são resolvidas pela cadeia organizacional
         // atual (cargo → departamento → empresa), não pelo snapshot do
         // último evento: a recuperação nunca depende de um snapshot
@@ -516,22 +1126,99 @@ impl<'a> OperationalStateService<'a> {
 
         let mut report = OperationalRecoveryReport::default();
         for (employee_id, company_id, status) in interrupted {
+            // Revisão pendente no escopo preserva a decidibilidade
+            // (issue #158): funcionário ativo aguardando decisão
+            // permanece em `awaiting_approval`. Pendente fora de
+            // escopo (transferência entre empresas durante a
+            // espera) não é preservada: ela já foi encerrada na
+            // resolução de revisões acima; se restou alguma, é
+            // encerrada aqui. Cadastro inativado com o app fechado
+            // também encerra a revisão pelo sistema, sem entrega, e
+            // o funcionário é desligado pela transição abaixo.
+            let pending_review: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT company_id, delegation_id FROM employee_execution_reviews \
+                 WHERE employee_id = ? AND state = 'pending' \
+                 ORDER BY created_at, id LIMIT 1",
+            )
+            .bind(&employee_id)
+            .fetch_optional(self.pool)
+            .await?;
+            if let Some((review_company_id, review_delegation_id)) = &pending_review {
+                let mut pending_in_scope = review_company_id == &company_id;
+                if pending_in_scope {
+                    if let Some(delegation_id) = review_delegation_id {
+                        let mut conn = self.pool.acquire().await?;
+                        pending_in_scope = matches!(
+                            Self::delegation_scope(
+                                &mut conn,
+                                delegation_id,
+                                &employee_id,
+                                review_company_id,
+                            )
+                            .await?,
+                            DelegationScope::InScope(_)
+                        );
+                    }
+                }
+                if pending_in_scope && status == "active" {
+                    report.preserved_review_employee_ids.push(employee_id);
+                    continue;
+                }
+                let close_reason = if status != "active" {
+                    "Encerrada pelo sistema na recuperação: cadastro inativo com revisão pendente; resultado retido não entregue."
+                } else if review_company_id != &company_id {
+                    "Encerrada pelo sistema na recuperação: funcionário transferido para outra empresa durante a espera; a revisão pertence à empresa de origem e o resultado retido não é entregue na nova empresa."
+                } else {
+                    "Encerrada pelo sistema na recuperação: a delegação vinculada saiu do escopo da empresa da revisão durante a espera; resultado retido não entregue."
+                };
+                sqlx::query(
+                    "UPDATE employee_execution_reviews \
+                     SET state = 'rejected', decision_reason = ?, \
+                         decided_by = 'system', decided_at = datetime('now') \
+                     WHERE employee_id = ? AND state = 'pending'",
+                )
+                .bind(close_reason)
+                .bind(&employee_id)
+                .execute(self.pool)
+                .await?;
+            }
             let target = if status == "active" {
                 OperationalState::Available
             } else {
                 OperationalState::Terminated
             };
-            self.transition(
-                &employee_id,
-                &company_id,
-                target,
-                TransitionOrigin::Recovery,
-                "Recuperação após reinício: execução interrompida encerrada",
-                None,
-                None,
-            )
-            .await?;
-            report.recovered_employee_ids.push(employee_id);
+            match self
+                .transition(
+                    &employee_id,
+                    &company_id,
+                    target,
+                    TransitionOrigin::Recovery,
+                    "Recuperação após reinício: execução interrompida encerrada",
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => report.recovered_employee_ids.push(employee_id),
+                Err(error) => {
+                    // Falha ligada a uma revisão — encerrada nesta
+                    // recuperação ou em uma anterior, ainda ativa, ou
+                    // com elo de delegação fora de escopo — nunca
+                    // aborta a inicialização: a revisão já está
+                    // encerrada e registrada (ou será encerrada na
+                    // próxima recuperação), e o funcionário permanece
+                    // no estado atual para a próxima recuperação ou
+                    // para a ação do proprietário. Falha sem relação
+                    // com revisão continua propagando.
+                    if !reviews_closed_by_system.contains(&employee_id)
+                        && !self
+                            .recovery_failure_is_review_related(&employee_id, &company_id)
+                            .await
+                    {
+                        return Err(error);
+                    }
+                }
+            }
         }
 
         let kept_blocked: Vec<String> = sqlx::query_scalar(
@@ -554,8 +1241,16 @@ impl<'a> OperationalStateService<'a> {
 
     // -- internos -----------------------------------------------------------
 
+    /// Aplica uma transição. Com `detach_delegation`, o evento é
+    /// registrado sem vínculo de delegação: é a liberação do
+    /// sistema após o encerramento de uma revisão (issue #158),
+    /// quando a delegação vinculada não sustenta a saída ou saiu do
+    /// escopo — o trigger de escopo da migration 031 rejeitaria um
+    /// evento vinculado a delegação de outra empresa, e sem a
+    /// liberação desvinculada o funcionário ficaria preso em
+    /// `awaiting_approval` sem saída registrada.
+    #[allow(clippy::too_many_arguments)]
     async fn apply_transition(
-        &self,
         conn: &mut SqliteConnection,
         employee_id: &str,
         company_id: &str,
@@ -564,6 +1259,7 @@ impl<'a> OperationalStateService<'a> {
         reason: &str,
         actor_id: Option<&str>,
         delegation_id: Option<&str>,
+        detach_delegation: bool,
     ) -> Result<OperationalTransition> {
         let reason = reason.trim();
         if reason.is_empty() {
@@ -583,6 +1279,32 @@ impl<'a> OperationalStateService<'a> {
 
         if !scope.cadastral_active() && new_state != OperationalState::Terminated {
             return Err(OperationalStateError::EmployeeInactive.into());
+        }
+
+        // Revisão de execução pendente (issue #158): sair de
+        // `awaiting_approval` para `working`/`available` pela fila
+        // genérica entregaria ou descartaria o resultado retido sem
+        // a decisão da revisão (e sem o evento assinado dela). A
+        // decisão passa por `deciding`; aqui, `pending` bloqueia. O
+        // trigger da migration 037 repete a garantia no banco.
+        // Suspensão e desligamento seguem permitidos e encerram a
+        // revisão pelo sistema após o registro da transição.
+        if current == OperationalState::AwaitingApproval
+            && matches!(
+                new_state,
+                OperationalState::Working | OperationalState::Available
+            )
+        {
+            let pending_review: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM employee_execution_reviews \
+                 WHERE employee_id = ? AND state = 'pending')",
+            )
+            .bind(employee_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if pending_review {
+                return Err(OperationalStateError::ReviewPendingDecision.into());
+            }
         }
 
         // Vínculo vigente da execução em andamento: a delegação da
@@ -616,6 +1338,21 @@ impl<'a> OperationalStateService<'a> {
         // estado da delegação também é conferido: delegação final
         // (concluída/cancelada/falhada) não sustenta execução nem
         // aprovação — ver `delegation_link_allowed`.
+        //
+        // Saída desvinculada (issue #158): a liberação do sistema
+        // após o encerramento de uma revisão registra o evento sem
+        // vínculo (`detach_delegation`). Além disso, quando o elo
+        // herdado saiu do escopo — delegante ou funcionário
+        // transferido entre empresas durante a execução/espera —,
+        // um evento vinculado seria rejeitado pelo trigger de
+        // escopo e o funcionário ficaria preso sem saída: as
+        // saídas que encerram a execução (`available`, `suspended`,
+        // `terminated`) são registradas sem o elo. Retomar
+        // `working`/`awaiting_approval` nunca desvincula: execução
+        // e aprovação exigem delegação conferível no escopo.
+        // Delegação informada explicitamente fora do escopo
+        // continua rejeitada — quem informou o elo precisa saber
+        // que ele não confere.
         let mut provided_status: Option<String> = None;
         if let Some(delegation_id) = delegation_id {
             provided_status =
@@ -631,7 +1368,31 @@ impl<'a> OperationalStateService<'a> {
             }
         }
 
-        let effective_delegation: Option<&str> = delegation_id.or(current_link.as_deref());
+        let inherited_out_of_scope = if delegation_id.is_none() {
+            match current_link.as_deref() {
+                Some(link) => !matches!(
+                    Self::delegation_scope(conn, link, employee_id, company_id).await?,
+                    DelegationScope::InScope(_)
+                ),
+                None => false,
+            }
+        } else {
+            false
+        };
+        let detach = detach_delegation
+            || (inherited_out_of_scope
+                && matches!(
+                    new_state,
+                    OperationalState::Available
+                        | OperationalState::Suspended
+                        | OperationalState::Terminated
+                ));
+
+        let effective_delegation: Option<&str> = if detach {
+            None
+        } else {
+            delegation_id.or(current_link.as_deref())
+        };
         let closes_current_link =
             current_link.is_some() && effective_delegation == current_link.as_deref();
         if let Some(effective) = effective_delegation {
@@ -675,7 +1436,65 @@ impl<'a> OperationalStateService<'a> {
         .execute(&mut *conn)
         .await?;
 
+        // Suspensão/desligamento com revisão ativa (issue #158): a
+        // revisão é encerrada pelo sistema na mesma transação,
+        // fail-closed — o resultado retido nunca é entregue a
+        // funcionário bloqueado, e a decisão tardia não o ressuscita.
+        // O evento assinado `denied` correspondente é gravado pelo
+        // caminho de decisão do proprietário logo após a transição
+        // (a trilha organizacional já registra o encerramento pelo
+        // trigger da migration 037).
+        if current == OperationalState::AwaitingApproval
+            && matches!(
+                new_state,
+                OperationalState::Suspended | OperationalState::Terminated
+            )
+        {
+            sqlx::query(
+                "UPDATE employee_execution_reviews \
+                 SET state = 'rejected', \
+                     decision_reason = 'Encerrada pelo sistema: funcionário suspenso ou desligado com revisão pendente; resultado retido não entregue.', \
+                     decided_by = 'system', decided_at = datetime('now') \
+                 WHERE employee_id = ? AND state IN ('pending', 'deciding')",
+            )
+            .bind(employee_id)
+            .execute(&mut *conn)
+            .await?;
+        }
+
         Self::fetch_event(conn, &id).await
+    }
+
+    /// Escopo de uma delegação em relação a uma empresa: no escopo
+    /// apenas quando é executada por este funcionário e o
+    /// delegante pertence à empresa. Fora do escopo cobre
+    /// delegante transferido para outra empresa e delegação de
+    /// outro funcionário; inexistente é ausência da linha.
+    async fn delegation_scope(
+        conn: &mut SqliteConnection,
+        delegation_id: &str,
+        employee_id: &str,
+        company_id: &str,
+    ) -> Result<DelegationScope> {
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT dg.status, dg.delegado_id, d.company_id FROM delegations dg \
+             JOIN employees delegante ON delegante.id = dg.delegante_id \
+             JOIN positions p ON p.id = delegante.position_id \
+             JOIN departments d ON d.id = p.department_id \
+             WHERE dg.id = ?",
+        )
+        .bind(delegation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(match row {
+            None => DelegationScope::Missing,
+            Some((status, delegado_id, delegator_company_id))
+                if delegado_id == employee_id && delegator_company_id == company_id =>
+            {
+                DelegationScope::InScope(status)
+            }
+            Some(_) => DelegationScope::OutOfScope,
+        })
     }
 
     /// Estado de uma delegação executada por este funcionário na
@@ -702,7 +1521,6 @@ impl<'a> OperationalStateService<'a> {
     }
 
     async fn snapshot_in(
-        &self,
         conn: &mut SqliteConnection,
         employee_id: &str,
         company_id: &str,

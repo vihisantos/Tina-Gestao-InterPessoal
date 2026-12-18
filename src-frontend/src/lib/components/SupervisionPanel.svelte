@@ -1,0 +1,645 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import Card from './Card.svelte';
+  import Badge from './Badge.svelte';
+  import Button from './Button.svelte';
+  import type { EmployeeDirectoryEntry } from '$lib/personnel';
+  import {
+    ORIGIN_LABELS,
+    STATE_LABELS,
+    approvalQueue,
+    currentDelegationLink,
+    employeeOperationalHistory,
+    employeeOperationalState,
+    employeeResponsibility,
+    formatInstant,
+    isValidTransitionReason,
+    listCompanies,
+    listCompanyOperationalStates,
+    listEmployees,
+    presenceRows,
+    presenceTone,
+    responsibleLabel,
+    shortId,
+    supervisionActions,
+    transitionActorLabel,
+    transitionEmployeeState,
+    transitionResponsibleLabel,
+    type CompanyOption,
+    type OperationalSnapshot,
+    type OperationalTransition,
+    type PresenceRow,
+    type Responsibility,
+    type SupervisionAction
+  } from '$lib/supervision';
+
+  let companies = $state<CompanyOption[]>([]);
+  let companyId = $state('');
+  let employees = $state<EmployeeDirectoryEntry[]>([]);
+  let snapshots = $state<OperationalSnapshot[]>([]);
+  let loadingBase = $state(true);
+  let loadingPresence = $state(false);
+
+  let selectedId = $state('');
+  let history = $state<OperationalTransition[]>([]);
+  let responsibility = $state<Responsibility | null>(null);
+  let loadingDetail = $state(false);
+  let detailError = $state('');
+
+  let queueResponsibility = $state<Record<string, Responsibility>>({});
+  let queueReasons = $state<Record<string, string>>({});
+
+  let detailReason = $state('');
+  let detailDelegation = $state('');
+
+  let error = $state('');
+  let notice = $state('');
+  let busyId = $state('');
+
+  let epoch = 0;
+  const companyEmployees = $derived(
+    employees.filter((employee) => employee.companyId === companyId)
+  );
+  const rows = $derived(presenceRows(companyEmployees, snapshots));
+  const queue = $derived(approvalQueue(rows));
+  const selectedRow = $derived(rows.find((row) => row.employee.id === selectedId));
+  const nameById = $derived(
+    new Map(employees.map((employee) => [employee.id, employee.name]))
+  );
+  const detailReasonValid = $derived(isValidTransitionReason(detailReason));
+  const detailLink = $derived(currentDelegationLink(selectedRow?.snapshot ?? null));
+
+  function friendlyError(cause: unknown): string {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    return message.trim() || 'Algo deu errado. Tente novamente.';
+  }
+
+  async function loadBase() {
+    loadingBase = true;
+    try {
+      const [companyRows, employeeRows] = await Promise.all([
+        listCompanies(),
+        listEmployees()
+      ]);
+      companies = companyRows;
+      employees = employeeRows;
+      if (!companyId && companyRows.length > 0) {
+        companyId = companyRows[0].id;
+        await loadPresence();
+      }
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      loadingBase = false;
+    }
+  }
+
+  async function loadPresence() {
+    const currentEpoch = ++epoch;
+    snapshots = [];
+    queueResponsibility = {};
+    queueReasons = {};
+    selectedId = '';
+    history = [];
+    responsibility = null;
+    if (!companyId) return;
+    loadingPresence = true;
+    error = '';
+    try {
+      const snapshotRows = await listCompanyOperationalStates(companyId);
+      if (currentEpoch !== epoch) return;
+      snapshots = snapshotRows;
+      // Responsável de cada funcionário aguardando aprovação: a fila
+      // mostra quem responde antes da decisão.
+      const waiting = snapshotRows.filter(
+        (snapshot) => snapshot.state === 'awaiting_approval'
+      );
+      const results = await Promise.allSettled(
+        waiting.map((snapshot) => employeeResponsibility(snapshot.employeeId))
+      );
+      if (currentEpoch !== epoch) return;
+      const resolved: Record<string, Responsibility> = {};
+      results.forEach((result, index) => {
+        if (result.status === 'fulfilled') {
+          resolved[waiting[index].employeeId] = result.value;
+        }
+      });
+      queueResponsibility = resolved;
+    } catch (cause) {
+      if (currentEpoch === epoch) error = friendlyError(cause);
+    } finally {
+      if (currentEpoch === epoch) loadingPresence = false;
+    }
+  }
+
+  async function loadDetail(employeeId: string) {
+    const currentEpoch = ++epoch;
+    selectedId = employeeId;
+    history = [];
+    responsibility = null;
+    detailError = '';
+    detailReason = '';
+    detailDelegation = '';
+    if (!employeeId) return;
+    loadingDetail = true;
+    try {
+      const [historyResult, responsibilityResult] = await Promise.allSettled([
+        employeeOperationalHistory(employeeId),
+        employeeResponsibility(employeeId)
+      ]);
+      if (currentEpoch !== epoch) return;
+      if (historyResult.status === 'fulfilled') {
+        history = historyResult.value;
+      } else {
+        detailError = friendlyError(historyResult.reason);
+      }
+      if (responsibilityResult.status === 'fulfilled') {
+        responsibility = responsibilityResult.value;
+      } else if (!detailError) {
+        detailError = friendlyError(responsibilityResult.reason);
+      }
+      const snapshot = snapshots.find((candidate) => candidate.employeeId === employeeId);
+      detailDelegation = snapshot?.delegationId ?? '';
+    } finally {
+      if (currentEpoch === epoch) loadingDetail = false;
+    }
+  }
+
+  async function refreshAfterTransition(employeeId: string) {
+    const keepSelected = selectedId === employeeId;
+    await loadPresence();
+    if (keepSelected) await loadDetail(employeeId);
+  }
+
+  async function decideQueue(row: PresenceRow, target: 'working' | 'available') {
+    if (busyId || !row.snapshot) return;
+    const reason = (queueReasons[row.employee.id] ?? '').trim();
+    if (!isValidTransitionReason(reason)) return;
+    busyId = `queue-${row.employee.id}`;
+    error = '';
+    notice = '';
+    try {
+      await transitionEmployeeState(row.employee.id, {
+        newState: target,
+        reason,
+        delegationId: row.snapshot.delegationId
+      });
+      notice =
+        target === 'working'
+          ? `Trabalho de ${row.employee.name} aprovado: ele voltou a trabalhar.`
+          : `Trabalho de ${row.employee.name} recusado: ele voltou a ficar disponível.`;
+      await refreshAfterTransition(row.employee.id);
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
+  }
+
+  async function runDetailAction(action: SupervisionAction) {
+    if (busyId || !selectedRow?.snapshot || !action.enabled || !detailReasonValid) return;
+    busyId = `action-${action.key}`;
+    error = '';
+    notice = '';
+    try {
+      await transitionEmployeeState(selectedRow.employee.id, {
+        newState: action.target,
+        reason: detailReason.trim(),
+        // Com execução em andamento, o elo vigente é enviado como
+        // está: ele não é editável e o backend preserva o vínculo
+        // da entrada em qualquer decisão.
+        delegationId: detailLink ?? (detailDelegation.trim() || null)
+      });
+      notice = `${selectedRow.employee.name} agora está ${STATE_LABELS[action.target].toLowerCase()}. A mudança ficou registrada no histórico.`;
+      await refreshAfterTransition(selectedRow.employee.id);
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
+  }
+
+  async function registerInitialState(row: PresenceRow) {
+    if (busyId) return;
+    busyId = `initial-${row.employee.id}`;
+    error = '';
+    notice = '';
+    try {
+      const snapshot = await employeeOperationalState(row.employee.id);
+      notice = `Estado inicial de ${row.employee.name} registrado a partir do cadastro: ${STATE_LABELS[snapshot.state].toLowerCase()}.`;
+      await refreshAfterTransition(row.employee.id);
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
+  }
+
+  onMount(() => void loadBase());
+</script>
+
+<Card title="Supervisão e estados">
+  {#snippet badge()}
+    {#if queue.length > 0}
+      <Badge>{queue.length} aguardando aprovação</Badge>
+    {/if}
+  {/snippet}
+  <p class="meta">
+    Presença operacional da equipe: quem está disponível, trabalhando, aguardando a sua
+    aprovação, suspenso ou desligado. Toda mudança de estado exige um motivo e fica registrada
+    no histórico do funcionário.
+  </p>
+
+  <label for="supervision-company">Empresa</label>
+  <select
+    id="supervision-company"
+    bind:value={companyId}
+    onchange={() => void loadPresence()}
+    disabled={loadingBase || companies.length === 0}
+  >
+    <option value="">Selecione uma empresa</option>
+    {#each companies as company (company.id)}
+      <option value={company.id}>{company.name}</option>
+    {/each}
+  </select>
+  {#if loadingBase}
+    <p class="meta">Carregando empresas e funcionários…</p>
+  {:else if companies.length === 0}
+    <p class="meta">Nenhuma empresa cadastrada ainda.</p>
+  {/if}
+
+  {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if notice}<p class="notice" role="status">{notice}</p>{/if}
+
+  {#if companyId}
+    <h3>Presença da equipe</h3>
+    {#if loadingPresence}
+      <p class="meta">Carregando estados…</p>
+    {:else if rows.length === 0}
+      <p class="empty">Nenhum funcionário nesta empresa ainda.</p>
+    {:else}
+      <ul class="rows">
+        {#each rows as row (row.employee.id)}
+          <li class="row" class:selected={selectedId === row.employee.id}>
+            <div class="row-main">
+              <strong>{row.employee.name}</strong>
+              <span class="meta">
+                {row.employee.position} · {row.employee.department}
+              </span>
+              <span class="meta">
+                Cadastro {row.employee.active ? 'ativo' : 'inativo'}
+                {#if row.snapshot}
+                  · neste estado desde {formatInstant(row.snapshot.stateSince)}
+                {/if}
+              </span>
+              {#if row.snapshot && !row.snapshot.cadastralActive && row.snapshot.state !== 'terminated'}
+                <span class="meta">
+                  Cadastro inativo: o estado operacional segue registrado; desligue para
+                  encerrá-lo.
+                </span>
+              {/if}
+            </div>
+            <div class="row-side">
+              {#if row.snapshot}
+                <Badge tone={presenceTone(row.snapshot)}>
+                  {STATE_LABELS[row.snapshot.state]}
+                </Badge>
+                {#if !row.snapshot.cadastralActive}
+                  <Badge>Cadastro inativo</Badge>
+                {/if}
+                <Button
+                  variant="secondary"
+                  onclick={() => void loadDetail(row.employee.id)}
+                  disabled={busyId !== ''}
+                >
+                  Detalhes
+                </Button>
+              {:else}
+                <Badge>Sem estado registrado</Badge>
+                <Button
+                  variant="secondary"
+                  onclick={() => void registerInitialState(row)}
+                  disabled={busyId !== ''}
+                >
+                  Registrar estado inicial
+                </Button>
+              {/if}
+            </div>
+          </li>
+        {/each}
+      </ul>
+      <p class="meta">
+        Funcionários de cadastros antigos podem aparecer sem estado: o registro inicial deriva
+        do cadastro (ativo vira disponível, inativo vira desligado), sem inventar histórico.
+      </p>
+    {/if}
+
+    <h3>Fila aguardando aprovação</h3>
+    {#if queue.length === 0}
+      <p class="empty">Ninguém aguardando aprovação agora.</p>
+    {:else}
+      {#each queue as row (row.employee.id)}
+        <article class="entry">
+          <div class="entry-head">
+            <strong>{row.employee.name}</strong>
+            <Badge>Aguardando aprovação</Badge>
+          </div>
+          <p class="meta">
+            Quem responde:
+            {queueResponsibility[row.employee.id]
+              ? responsibleLabel(queueResponsibility[row.employee.id])
+              : 'consultando a cadeia…'}
+            {#if row.snapshot?.delegationId}
+              · delegação {shortId(row.snapshot.delegationId)}
+            {/if}
+            · aguardando desde {row.snapshot ? formatInstant(row.snapshot.stateSince) : ''}
+          </p>
+          <label for="queue-reason-{row.employee.id}">
+            Motivo da decisão (obrigatório, fica registrado)
+          </label>
+          <input
+            id="queue-reason-{row.employee.id}"
+            type="text"
+            bind:value={queueReasons[row.employee.id]}
+            placeholder="Ex.: revisei a entrega e está de acordo com o pedido"
+            disabled={busyId !== ''}
+          />
+          <div class="actions">
+            <Button
+              onclick={() => void decideQueue(row, 'working')}
+              disabled={busyId !== '' ||
+                !isValidTransitionReason(queueReasons[row.employee.id] ?? '')}
+            >
+              Aprovar e retomar o trabalho
+            </Button>
+            <Button
+              variant="secondary"
+              onclick={() => void decideQueue(row, 'available')}
+              disabled={busyId !== '' ||
+                !isValidTransitionReason(queueReasons[row.employee.id] ?? '')}
+            >
+              Recusar e liberar
+            </Button>
+          </div>
+        </article>
+      {/each}
+    {/if}
+
+    {#if selectedRow}
+      <h3>Detalhe de {selectedRow.employee.name}</h3>
+      {#if loadingDetail}
+        <p class="meta">Carregando histórico e cadeia de responsabilidade…</p>
+      {:else}
+        {#if detailError}<p class="error" role="alert">{detailError}</p>{/if}
+
+        {#if selectedRow.snapshot}
+          <p class="meta">
+            Estado atual: <strong>{STATE_LABELS[selectedRow.snapshot.state]}</strong> ·
+            cadastro {selectedRow.snapshot.cadastralActive ? 'ativo' : 'inativo'} · desde
+            {formatInstant(selectedRow.snapshot.stateSince)}
+          </p>
+          {#if !selectedRow.snapshot.cadastralActive && selectedRow.snapshot.state !== 'terminated'}
+            <p class="meta">
+              Cadastro inativo: ele não pode entrar em estados ativos; desligue para encerrar
+              o estado operacional.
+            </p>
+          {/if}
+
+          <label for="detail-reason">Motivo da mudança (obrigatório)</label>
+          <input
+            id="detail-reason"
+            type="text"
+            bind:value={detailReason}
+            placeholder="Ex.: suspensão temporária enquanto revisamos o acesso"
+            disabled={busyId !== ''}
+          />
+          {#if detailLink}
+            <p class="meta">
+              Delegação vinculada: <strong>{shortId(detailLink)}</strong> — elo da execução
+              em andamento, mantido automaticamente na decisão.
+            </p>
+          {:else}
+            <label for="detail-delegation">Delegação vinculada (opcional)</label>
+            <input
+              id="detail-delegation"
+              type="text"
+              bind:value={detailDelegation}
+              placeholder="Identificador da delegação em revisão, quando houver"
+              disabled={busyId !== ''}
+            />
+          {/if}
+          <div class="actions">
+            {#each supervisionActions(selectedRow.snapshot.state, selectedRow.snapshot.cadastralActive) as action (action.key)}
+              <span class="action-cell">
+                <Button
+                  variant={action.key === 'approve' ? 'primary' : 'secondary'}
+                  onclick={() => void runDetailAction(action)}
+                  disabled={!action.enabled || !detailReasonValid || busyId !== ''}
+                >
+                  {action.label}
+                </Button>
+                {#if !action.enabled}
+                  <span class="hint">{action.hint}</span>
+                {/if}
+              </span>
+            {/each}
+          </div>
+          {#if !detailReasonValid}
+            <p class="meta">Digite o motivo para liberar as ações: ele fica registrado no histórico.</p>
+          {/if}
+        {:else}
+          <p class="meta">
+            Este funcionário ainda não tem estado operacional registrado. Registre o estado
+            inicial na lista de presença para começar a supervisão.
+          </p>
+        {/if}
+
+        <h4>Quem responde por {selectedRow.employee.name}</h4>
+        {#if responsibility}
+          <p class="meta">
+            Responsável agora: <strong>{responsibleLabel(responsibility)}</strong>
+            {#if !responsibility.responsibleEmployeeId}
+              (nenhum superior pode responder neste momento, então a responsabilidade é sua)
+            {/if}
+          </p>
+          {#if responsibility.chain.length === 0}
+            <p class="empty">Sem superiores na cadeia: você responde diretamente.</p>
+          {:else}
+            <ol class="chain">
+              {#each responsibility.chain as link (link.employeeId)}
+                <li>
+                  <strong>{link.name}</strong>
+                  <span class="meta">
+                    {link.depth === 1 ? 'superior direto' : `nível ${link.depth} da cadeia`} ·
+                    {STATE_LABELS[link.state]} · cadastro {link.cadastralActive ? 'ativo' : 'inativo'} ·
+                    {link.eligible ? 'pode responder agora' : 'não pode responder agora'}
+                  </span>
+                  {#if responsibility.responsibleEmployeeId === link.employeeId}
+                    <Badge tone="ok">Responde agora</Badge>
+                  {/if}
+                </li>
+              {/each}
+            </ol>
+          {/if}
+        {:else if !detailError}
+          <p class="meta">Cadeia de responsabilidade indisponível no momento.</p>
+        {/if}
+
+        <h4>Histórico de transições</h4>
+        {#if history.length === 0}
+          <p class="empty">Nenhuma transição registrada ainda.</p>
+        {:else}
+          <ol class="history">
+            {#each [...history].reverse() as transition, index (index)}
+              <li>
+                <div class="entry-head">
+                  <Badge>
+                    {transition.previousState
+                      ? STATE_LABELS[transition.previousState]
+                      : 'Registro inicial'}
+                    → {STATE_LABELS[transition.newState]}
+                  </Badge>
+                  <span class="meta">{formatInstant(transition.occurredAt)}</span>
+                </div>
+                <p class="content">{transition.reason}</p>
+                <p class="meta">
+                  Origem: {ORIGIN_LABELS[transition.origin]} · por
+                  {transitionActorLabel(transition, nameById)} · responsável:
+                  {transitionResponsibleLabel(transition, nameById)}
+                  {#if transition.delegationId}
+                    · delegação {shortId(transition.delegationId)}
+                  {/if}
+                </p>
+              </li>
+            {/each}
+          </ol>
+        {/if}
+      {/if}
+    {/if}
+  {/if}
+</Card>
+
+<style>
+  h3 {
+    margin: 0.5rem 0 0;
+    color: var(--tina-text);
+    font-size: 1rem;
+  }
+  h4 {
+    margin: 0.5rem 0 0;
+    color: var(--tina-text);
+    font-size: 0.92rem;
+  }
+  label {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--tina-text);
+  }
+  select,
+  input {
+    padding: 0.55rem 0.75rem;
+    border: 1px solid var(--tina-border-strong);
+    border-radius: var(--tina-radius-md);
+    background: var(--tina-surface);
+    color: var(--tina-text);
+    font: inherit;
+    font-size: 0.9rem;
+  }
+  .meta {
+    margin: 0;
+    font-size: 0.85rem;
+    color: var(--tina-text-muted);
+  }
+  .empty {
+    margin: 0;
+    color: var(--tina-text-muted);
+    font-style: italic;
+  }
+  .error {
+    margin: 0;
+    color: var(--tina-pink-deep);
+    font-weight: 600;
+  }
+  .notice {
+    margin: 0;
+    color: var(--tina-pink-deep);
+  }
+  .rows {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+  .row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.75rem;
+    border: 1px solid var(--tina-border);
+    border-radius: var(--tina-radius-md);
+    background: var(--tina-surface);
+  }
+  .row.selected {
+    border-color: var(--tina-border-strong);
+    background: var(--tina-surface-tint);
+  }
+  .row-main {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    color: var(--tina-text);
+  }
+  .row-side {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.4rem;
+  }
+  .entry {
+    border: 1px solid var(--tina-border);
+    border-radius: var(--tina-radius-md);
+    padding: 0.85rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    background: var(--tina-surface-tint);
+  }
+  .entry-head {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    color: var(--tina-text);
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .action-cell {
+    display: inline-flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    max-width: 11rem;
+  }
+  .hint {
+    font-size: 0.72rem;
+    color: var(--tina-text-muted);
+  }
+  .chain,
+  .history {
+    margin: 0;
+    padding-left: 1.2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    color: var(--tina-text);
+  }
+  .content {
+    margin: 0.2rem 0;
+    color: var(--tina-text);
+  }
+</style>

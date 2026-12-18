@@ -1,0 +1,547 @@
+/**
+ * Supervisão de estados operacionais e auditoria de agentes
+ * (issues #61 e #56).
+ *
+ * Tipos espelham os DTOs do backend (camelCase) e as funções chamam
+ * os commands Tauri de `src-tauri/src/commands/operational_state.rs`
+ * e `agent_audit.rs`. Toda validação de escopo, matriz de transições
+ * e cadeia de responsabilidade acontece no backend; aqui só
+ * transportamos seletores e o motivo digitado pelo proprietário.
+ *
+ * Nenhum pedido de transição carrega origem, ator ou responsável: a
+ * origem gravada é a do proprietário e o responsável é resolvido
+ * pela cadeia de supervisão no backend.
+ */
+import { invoke } from '@tauri-apps/api/core';
+import type { EmployeeDirectoryEntry } from './personnel';
+
+export type OperationalState =
+  | 'available'
+  | 'working'
+  | 'awaiting_approval'
+  | 'suspended'
+  | 'terminated';
+
+export type TransitionOrigin =
+  | 'system'
+  | 'owner'
+  | 'supervisor'
+  | 'employee'
+  | 'executor'
+  | 'recovery';
+
+export type AuditOutcome = 'executed' | 'denied' | 'failed';
+
+/** Estado operacional atual de um funcionário (lista de presença). */
+export type OperationalSnapshot = {
+  employeeId: string;
+  state: OperationalState;
+  cadastralActive: boolean;
+  stateSince: string;
+  delegationId: string | null;
+};
+
+/** Transição registrada do histórico operacional. */
+export type OperationalTransition = {
+  previousState: OperationalState | null;
+  newState: OperationalState;
+  origin: TransitionOrigin;
+  reason: string;
+  actorId: string | null;
+  delegationId: string | null;
+  responsibleId: string | null;
+  occurredAt: string;
+};
+
+/** Elo da cadeia de responsabilidade de um funcionário. */
+export type ResponsibilityLink = {
+  employeeId: string;
+  name: string;
+  depth: number;
+  cadastralActive: boolean;
+  state: OperationalState;
+  eligible: boolean;
+};
+
+/** Resolução da cadeia de responsabilidade de um funcionário. */
+export type Responsibility = {
+  employeeId: string;
+  responsibleEmployeeId: string | null;
+  chain: ResponsibilityLink[];
+};
+
+/** Dados de uma transição pedida pelo proprietário. */
+export type TransitionEmployeeStateRequest = {
+  newState: OperationalState;
+  reason: string;
+  delegationId?: string | null;
+};
+
+/** Evento de auditoria assinado exposto para consulta (minimizado). */
+export type AuditEventRecord = {
+  id: string;
+  employeeId: string;
+  taskId: string;
+  requesterId: string;
+  delegatorId: string | null;
+  reviewerId: string | null;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  outcome: AuditOutcome;
+  reason: string | null;
+  modelId: string;
+  modelVersion: string;
+  occurredAt: string;
+  payloadDigest: string;
+  previousDigest: string | null;
+  eventDigest: string;
+};
+
+/** Resultado da verificação de integridade do histórico de auditoria. */
+export type AuditHistoryVerification = {
+  employeeId: string;
+  valid: boolean;
+  credentials: number;
+  events: number;
+};
+
+/** Empresa disponível para seleção na supervisão. */
+export type CompanyOption = {
+  id: string;
+  name: string;
+};
+
+export const STATE_LABELS: Record<OperationalState, string> = {
+  available: 'Disponível',
+  working: 'Trabalhando',
+  awaiting_approval: 'Aguardando aprovação',
+  suspended: 'Suspenso',
+  terminated: 'Desligado'
+};
+
+export const ORIGIN_LABELS: Record<TransitionOrigin, string> = {
+  system: 'Sistema',
+  owner: 'Proprietário',
+  supervisor: 'Superior',
+  employee: 'Funcionário',
+  executor: 'Executor',
+  recovery: 'Recuperação'
+};
+
+export const AUDIT_OUTCOME_LABELS: Record<AuditOutcome, string> = {
+  executed: 'Executado',
+  denied: 'Negado',
+  failed: 'Falhou'
+};
+
+/**
+ * Matriz de transições permitidas, espelhando os mesmos 14 pares do
+ * backend (`OperationalState::can_transition_to`). A tela usa o
+ * espelho só para apresentar ações; quem decide é o backend.
+ */
+const ALLOWED_TRANSITIONS: Record<OperationalState, OperationalState[]> = {
+  available: ['working', 'suspended', 'terminated'],
+  working: ['available', 'awaiting_approval', 'suspended', 'terminated'],
+  awaiting_approval: ['working', 'available', 'suspended', 'terminated'],
+  suspended: ['available', 'terminated'],
+  terminated: ['available']
+};
+
+/** Estados alcançáveis a partir do estado atual, pela matriz. */
+export function allowedTransitions(state: OperationalState): OperationalState[] {
+  return [...ALLOWED_TRANSITIONS[state]];
+}
+
+/** `true` quando a transição consta da matriz permitida. */
+export function canTransition(from: OperationalState, to: OperationalState): boolean {
+  return ALLOWED_TRANSITIONS[from].includes(to);
+}
+
+/**
+ * Caracteres desenhados como branco apesar da categoria Unicode
+ * (preenchimentos hangul, braille em branco, hieroglifos brancos):
+ * as mesmas exceções do backend (`is_visible_base_char`).
+ */
+const INVISIBLE_BASE_EXCEPTIONS = new Set([
+  0x115f, 0x1160, 0x2800, 0x3164, 0xffa0, 0x13441, 0x13442
+]);
+
+/** Categorias com glifo próprio: letras, números, pontuação e símbolos. */
+const VISIBLE_BASE = /[\p{L}\p{N}\p{P}\p{S}]/u;
+
+/**
+ * `true` quando o texto tem ao menos um caractere visível, com a
+ * mesma regra do backend (`has_visible_content`): vazio, só com
+ * espaços, só com formatação invisível ou só com marcas combinantes
+ * sem base não conta como conteúdo.
+ */
+export function hasVisibleContent(text: string): boolean {
+  for (const char of text) {
+    const codePoint = char.codePointAt(0);
+    if (codePoint !== undefined && INVISIBLE_BASE_EXCEPTIONS.has(codePoint)) {
+      continue;
+    }
+    if (VISIBLE_BASE.test(char)) return true;
+  }
+  return false;
+}
+
+/**
+ * Gate do motivo de uma transição na tela, espelhando a validação
+ * do backend (`validate_transition_reason`): motivo sem conteúdo
+ * visível não libera as ações.
+ */
+export function isValidTransitionReason(reason: string): boolean {
+  return hasVisibleContent(reason.trim());
+}
+
+/** Ação de supervisão apresentada na tela para um funcionário. */
+export type SupervisionAction = {
+  /** Identificador estável da ação. */
+  key:
+    | 'approve'
+    | 'reject'
+    | 'finish'
+    | 'suspend'
+    | 'reinstate'
+    | 'terminate'
+    | 'readmit';
+  /** Rótulo do botão. */
+  label: string;
+  /** Estado destino da transição. */
+  target: OperationalState;
+  /** `true` quando a ação vale para o estado (e cadastro) atuais. */
+  enabled: boolean;
+  /** Explicação curta quando a ação não vale agora. */
+  hint: string;
+};
+
+/**
+ * Ações do proprietário para um funcionário, sempre na mesma ordem:
+ * aprovar, recusar, encerrar trabalho, suspender, reintegrar,
+ * desligar e readmitir. Ações fora da matriz (ou bloqueadas pelo
+ * cadastro inativo) vêm desabilitadas com a explicação, para a tela
+ * nunca prometer uma transição que o backend recusaria.
+ */
+export function supervisionActions(
+  state: OperationalState,
+  cadastralActive: boolean
+): SupervisionAction[] {
+  const awaitingHint = 'Só vale para quem está aguardando aprovação.';
+  const readmitBlocked = !cadastralActive
+    ? 'A readmissão exige o cadastro ativo: reative o funcionário antes.'
+    : 'Só vale para quem está desligado.';
+  return [
+    {
+      key: 'approve',
+      label: 'Aprovar',
+      target: 'working',
+      enabled: state === 'awaiting_approval',
+      hint: awaitingHint
+    },
+    {
+      key: 'reject',
+      label: 'Recusar',
+      target: 'available',
+      enabled: state === 'awaiting_approval',
+      hint: awaitingHint
+    },
+    {
+      key: 'finish',
+      label: 'Encerrar trabalho',
+      target: 'available',
+      enabled: state === 'working' && cadastralActive,
+      hint: cadastralActive
+        ? 'Só vale para quem está trabalhando.'
+        : 'Com o cadastro inativo, encerre pelo desligamento.'
+    },
+    {
+      key: 'suspend',
+      label: 'Suspender',
+      target: 'suspended',
+      enabled: canTransition(state, 'suspended'),
+      hint: 'Quem já está suspenso ou desligado não pode ser suspenso de novo.'
+    },
+    {
+      key: 'reinstate',
+      label: 'Reintegrar',
+      target: 'available',
+      enabled: state === 'suspended' && cadastralActive,
+      hint: cadastralActive
+        ? 'Só vale para quem está suspenso.'
+        : 'A reintegração exige o cadastro ativo: reative o funcionário antes.'
+    },
+    {
+      key: 'terminate',
+      label: 'Desligar',
+      target: 'terminated',
+      enabled: canTransition(state, 'terminated'),
+      hint: 'Quem já está desligado não pode ser desligado de novo.'
+    },
+    {
+      key: 'readmit',
+      label: 'Readmitir',
+      target: 'available',
+      enabled: state === 'terminated' && cadastralActive,
+      hint: readmitBlocked
+    }
+  ];
+}
+
+/**
+ * Rótulo de quem responde pelo funcionário agora: o primeiro elo
+ * elegível da cadeia, ou o proprietário quando nenhum superior pode
+ * responder.
+ */
+export function responsibleLabel(responsibility: Responsibility): string {
+  const link = responsibility.chain.find(
+    (candidate) => candidate.employeeId === responsibility.responsibleEmployeeId
+  );
+  return link ? link.name : 'Proprietário';
+}
+
+/** Rótulo do responsável gravado numa transição (nulo = proprietário). */
+export function transitionResponsibleLabel(
+  transition: OperationalTransition,
+  nameById: ReadonlyMap<string, string>
+): string {
+  if (!transition.responsibleId) return 'Proprietário';
+  return nameById.get(transition.responsibleId) ?? 'Superior da cadeia';
+}
+
+/**
+ * Rótulo do ator de uma transição: o nome resolvido pelo diretório
+ * quando o ator é um funcionário; a origem do proprietário é
+ * apresentada como proprietário; sem identidade confiável, o rótulo
+ * é o da origem.
+ */
+export function transitionActorLabel(
+  transition: OperationalTransition,
+  nameById: ReadonlyMap<string, string>
+): string {
+  if (transition.actorId) {
+    const name = nameById.get(transition.actorId);
+    if (name) return name;
+  }
+  return ORIGIN_LABELS[transition.origin];
+}
+
+/** Linha de presença: funcionário do diretório com seu estado atual. */
+export type PresenceRow = {
+  employee: EmployeeDirectoryEntry;
+  snapshot: OperationalSnapshot | null;
+};
+
+/**
+ * Junta o diretório da empresa com os estados operacionais. Quem
+ * ainda não tem evento registrado (banco legado) aparece sem estado:
+ * a tela oferece registrar o estado inicial pelo backend, em vez de
+ * inventar um estado.
+ */
+export function presenceRows(
+  employees: EmployeeDirectoryEntry[],
+  snapshots: OperationalSnapshot[]
+): PresenceRow[] {
+  const byId = new Map(snapshots.map((snapshot) => [snapshot.employeeId, snapshot]));
+  return employees.map((employee) => ({
+    employee,
+    snapshot: byId.get(employee.id) ?? null
+  }));
+}
+
+/** Funcionários aguardando aprovação, na ordem da lista de presença. */
+export function approvalQueue(rows: PresenceRow[]): PresenceRow[] {
+  return rows.filter((row) => row.snapshot?.state === 'awaiting_approval');
+}
+
+/**
+ * Tom do selo de presença: verde só para quem pode trabalhar agora
+ * (cadastro ativo e estado disponível/trabalhando). Cadastro inativo
+ * nunca aparece como disponível verde, mesmo quando o estado
+ * operacional ainda é `available` — a desativação cadastral não
+ * transiciona o estado operacional.
+ */
+export function presenceTone(snapshot: OperationalSnapshot): 'ok' | 'default' {
+  return snapshot.cadastralActive &&
+    (snapshot.state === 'available' || snapshot.state === 'working')
+    ? 'ok'
+    : 'default';
+}
+
+/**
+ * Delegação vinculada à execução em andamento, quando houver: o elo
+ * vigente de quem está trabalhando ou aguardando aprovação. Na tela
+ * esse vínculo é somente-leitura — a decisão preserva o elo da
+ * entrada e o backend rejeita qualquer troca.
+ */
+export function currentDelegationLink(
+  snapshot: OperationalSnapshot | null
+): string | null {
+  if (!snapshot) return null;
+  if (snapshot.state !== 'working' && snapshot.state !== 'awaiting_approval') {
+    return null;
+  }
+  return snapshot.delegationId;
+}
+
+/**
+ * Rótulos em pt-BR das ações de auditoria conhecidas. Ação fora do
+ * mapa é exibida como veio do backend, sem inventar tradução.
+ */
+export const AUDIT_ACTION_LABELS: Record<string, string> = {
+  experimental_run: 'Execução experimental',
+  list_positions: 'Consultar cargos'
+};
+
+/** Rótulo da ação de um evento de auditoria. */
+export function auditActionLabel(action: string): string {
+  return AUDIT_ACTION_LABELS[action] ?? action;
+}
+
+/**
+ * Rótulos em pt-BR dos tipos de recurso conhecidos. Tipo fora do
+ * mapa é exibido como veio do backend.
+ */
+export const AUDIT_RESOURCE_LABELS: Record<string, string> = {
+  employee: 'funcionário',
+  delegation: 'delegação',
+  file: 'arquivo'
+};
+
+/** Rótulo do tipo de recurso de um evento de auditoria. */
+export function auditResourceLabel(resourceType: string): string {
+  return AUDIT_RESOURCE_LABELS[resourceType] ?? resourceType;
+}
+
+/**
+ * Rótulo de uma pessoa num evento de auditoria: o nome do diretório
+ * quando houver; identificador fora do diretório (ex.: o
+ * proprietário, que não é funcionário) é rotulado como tal, com o
+ * identificador curto para rastreio — nunca um UUID solto.
+ */
+export function auditPersonLabel(
+  id: string | null,
+  nameById: ReadonlyMap<string, string>
+): string {
+  if (!id) return '—';
+  return nameById.get(id) ?? `Fora do diretório (${shortId(id)})`;
+}
+
+/** Rótulo do executor de um evento: o funcionário dono do evento. */
+export function auditExecutorLabel(
+  event: AuditEventRecord,
+  nameById: ReadonlyMap<string, string>,
+  fallbackName: string
+): string {
+  return nameById.get(event.employeeId) ?? fallbackName;
+}
+
+/** Mensagem clara do resultado da verificação de integridade. */
+export function verificationMessage(verification: AuditHistoryVerification): string {
+  if (verification.valid) {
+    return `Histórico íntegro: ${verification.events} evento(s) verificado(s) em ${verification.credentials} credencial(is), sem divergência com as âncoras.`;
+  }
+  return `A verificação encontrou divergência no histórico (${verification.events} evento(s) em ${verification.credentials} credencial(is)). Novas gravações ficam bloqueadas até a revisão: nada é apagado nem reconstruído automaticamente.`;
+}
+
+/** Formata um instante do backend (`AAAA-MM-DD HH:MM:SS` ou ISO) em pt-BR. */
+export function formatInstant(value: string | null): string {
+  if (!value) return '';
+  const date = new Date(value.replace(' ', 'T'));
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('pt-BR');
+}
+
+/** Identificador curto para exibição (tarefas e delegações). */
+export function shortId(value: string | null): string {
+  if (!value) return '—';
+  return value.length > 12 ? `${value.slice(0, 8)}…` : value;
+}
+
+/** Empresas da instalação, pelo command já existente. */
+export function listCompanies(): Promise<CompanyOption[]> {
+  return invoke<CompanyOption[]>('list_companies');
+}
+
+/** Funcionários disponíveis para seleção, pelo diretório existente. */
+export function listEmployees(): Promise<EmployeeDirectoryEntry[]> {
+  return invoke<EmployeeDirectoryEntry[]>('list_employee_directory');
+}
+
+/** Estados operacionais atuais dos funcionários da empresa. */
+export function listCompanyOperationalStates(
+  companyId: string
+): Promise<OperationalSnapshot[]> {
+  return invoke<OperationalSnapshot[]>('list_company_operational_states', { companyId });
+}
+
+/**
+ * Estado operacional atual do funcionário. Para quem ainda não tem
+ * evento registrado, o backend grava o estado inicial derivado do
+ * cadastro.
+ */
+export function employeeOperationalState(
+  employeeId: string
+): Promise<OperationalSnapshot> {
+  return invoke<OperationalSnapshot>('employee_operational_state', { employeeId });
+}
+
+/**
+ * Transiciona o estado do funcionário com a ação do proprietário. A
+ * matriz, o gate cadastral e o vínculo com a delegação são
+ * validados no backend; transição rejeitada não grava evento.
+ */
+export function transitionEmployeeState(
+  employeeId: string,
+  request: TransitionEmployeeStateRequest
+): Promise<OperationalTransition> {
+  return invoke<OperationalTransition>('transition_employee_state', {
+    employeeId,
+    request
+  });
+}
+
+/** Histórico completo de transições do funcionário. */
+export function employeeOperationalHistory(
+  employeeId: string
+): Promise<OperationalTransition[]> {
+  return invoke<OperationalTransition[]>('employee_operational_history', { employeeId });
+}
+
+/** Cadeia de responsabilidade atual do funcionário. */
+export function employeeResponsibility(employeeId: string): Promise<Responsibility> {
+  return invoke<Responsibility>('employee_responsibility', { employeeId });
+}
+
+/** Filtros da consulta de eventos de auditoria. */
+export type AuditEventQuery = {
+  outcome?: AuditOutcome | null;
+  occurredFrom?: string | null;
+  occurredTo?: string | null;
+  limit?: number;
+};
+
+/**
+ * Eventos de auditoria assinados do funcionário, do mais recente ao
+ * mais antigo. O backend já minimiza o conteúdo: nenhum segredo ou
+ * payload bruto cruza o IPC, só digests e o motivo registrado.
+ */
+export function listAgentAuditEvents(
+  employeeId: string,
+  query: AuditEventQuery = {}
+): Promise<AuditEventRecord[]> {
+  return invoke<AuditEventRecord[]>('list_agent_audit_events', {
+    employeeId,
+    outcome: query.outcome ?? null,
+    occurredFrom: query.occurredFrom || null,
+    occurredTo: query.occurredTo || null,
+    limit: query.limit ?? 100
+  });
+}
+
+/** Verifica a integridade das cadeias de auditoria do funcionário. */
+export function verifyAgentAuditHistory(
+  employeeId: string
+): Promise<AuditHistoryVerification> {
+  return invoke<AuditHistoryVerification>('verify_agent_audit_history', { employeeId });
+}

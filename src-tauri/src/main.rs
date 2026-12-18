@@ -631,7 +631,12 @@ fn main() {
             commands::verify_agent_audit_history,
             commands::employee_credential_status,
             commands::provision_employee_credential,
-            commands::revoke_employee_credential
+            commands::revoke_employee_credential,
+            commands::list_company_operational_states,
+            commands::employee_operational_state,
+            commands::transition_employee_state,
+            commands::employee_operational_history,
+            commands::employee_responsibility
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar a aplicação desktop Tina");

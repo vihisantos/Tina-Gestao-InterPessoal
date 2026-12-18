@@ -78,6 +78,11 @@
     <p class="memory-link"><a href="/admin/prontuario">Abrir o prontuário profissional →</a></p>
 </Card>
 
+<Card title="Supervisão e auditoria">
+    <p class="meta">Presença operacional da equipe, fila de quem aguarda aprovação, cadeia de responsabilidade e o histórico assinado das ações de cada funcionário.</p>
+    <p class="memory-link"><a href="/admin/supervision">Abrir a supervisão e auditoria →</a></p>
+</Card>
+
 <style>
     .memory-link { margin: 4px 0 0; }
     .memory-link a { color: var(--tina-pink-deep); font-weight: 600; text-decoration: none; }

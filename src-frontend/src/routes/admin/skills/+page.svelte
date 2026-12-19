@@ -11,21 +11,37 @@
   import {
     SKILL_ORIGIN_LABELS,
     SKILL_STATUS_LABELS,
+    addPositionSkill,
     assignEmployeeSkill,
     buildManifest,
     createSkill,
     createSkillVersion,
+    failedCheckLabels,
     listEmployeeSkills,
+    listPositionSkills,
     listSkillLibrary,
     manifestSteps,
+    removePositionSkill,
     transitionSkillVersion,
     unassignEmployeeSkill,
+    validateSkillVersion,
     type EmployeeSkillAssignment,
+    type PositionSkillLink,
     type SkillLibraryEntry,
     type SkillVersionStatus
   } from '$lib/skills';
 
   type CompanyDto = { id: string; name: string; status: string };
+  type DepartmentDto = { id: string; name: string; code: string };
+  type PositionDto = { id: string; department_id: string; name: string; status: string };
+  type PositionOption = {
+    id: string;
+    name: string;
+    companyId: string;
+    companyName: string;
+    departmentName: string;
+    active: boolean;
+  };
   type ToolEntry = { key: string; app: string; label: string; assignable: boolean };
 
   let employees = $state<EmployeeDirectoryEntry[]>([]);
@@ -54,6 +70,13 @@
   // Vínculo: justificativa compartilhada pelos botões de vincular.
   let assignJustification = $state('');
 
+  // Conjunto recomendado por cargo (position_skills).
+  let positions = $state<PositionOption[]>([]);
+  let positionId = $state('');
+  let positionLinks = $state<PositionSkillLink[]>([]);
+  let positionVersionKey = $state('');
+  let loadingPosition = $state(false);
+
   let epoch = 0;
   const chosen = $derived(employees.find((employee) => employee.id === employeeId));
   const assignableTools = $derived(tools.filter((tool) => tool.assignable));
@@ -62,6 +85,14 @@
     skillCompanyId.length > 0 && skillName.trim().length > 0 && skillObjective.trim().length > 0
   );
   const versionFormValid = $derived(versionTarget !== null && versionSteps.trim().length > 0);
+  const chosenPosition = $derived(positions.find((position) => position.id === positionId));
+  const positionCandidates = $derived(
+    chosenPosition
+      ? library.filter(
+          (entry) => entry.status === 'published' && entry.company_id === chosenPosition.companyId
+        )
+      : []
+  );
 
   function friendlyError(cause: unknown): string {
     const message = cause instanceof Error ? cause.message : String(cause);
@@ -85,6 +116,28 @@
       companies = companyRows;
       tools = toolRows;
       if (!skillCompanyId && companyRows.length > 0) skillCompanyId = companyRows[0].id;
+      const positionRows: PositionOption[] = [];
+      for (const company of companyRows) {
+        const departments = await invoke<DepartmentDto[]>('list_departments', {
+          companyId: company.id
+        });
+        for (const department of departments) {
+          const departmentPositions = await invoke<PositionDto[]>('list_positions', {
+            departmentId: department.id
+          });
+          for (const position of departmentPositions) {
+            positionRows.push({
+              id: position.id,
+              name: position.name,
+              companyId: company.id,
+              companyName: company.name,
+              departmentName: department.name,
+              active: position.status === 'active'
+            });
+          }
+        }
+      }
+      positions = positionRows;
     } catch (cause) {
       error = friendlyError(cause);
     } finally {
@@ -188,6 +241,68 @@
       entryKey(entry),
       () => transitionSkillVersion(entry.skill_id, entry.version, target),
       messages[target] ?? 'Versão atualizada.'
+    );
+  }
+
+  async function validate(entry: SkillLibraryEntry) {
+    if (busyId) return;
+    busyId = entryKey(entry);
+    error = '';
+    notice = '';
+    try {
+      const run = await validateSkillVersion(entry.skill_id, entry.version);
+      if (run.result === 'pass') {
+        notice = `Validação aprovada para "${entry.name}" (versão ${entry.version}). Publique para ela poder ser vinculada.`;
+      } else {
+        error = `A validação reprovou "${entry.name}" (versão ${entry.version}): ${failedCheckLabels(run).join('; ')}. A publicação fica bloqueada até uma nova versão passar.`;
+      }
+      await loadSkills();
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
+  }
+
+  async function loadPositionLinks() {
+    if (!positionId) {
+      positionLinks = [];
+      return;
+    }
+    loadingPosition = true;
+    try {
+      positionLinks = await listPositionSkills(positionId);
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      loadingPosition = false;
+    }
+  }
+
+  function addToPosition() {
+    const position = chosenPosition;
+    const candidate = positionCandidates.find((entry) => entryKey(entry) === positionVersionKey);
+    if (!position || !candidate || busyId) return;
+    void runAction(
+      `position-add:${position.id}`,
+      async () => {
+        await addPositionSkill(position.id, candidate.skill_id, candidate.version);
+        await loadPositionLinks();
+      },
+      `"${candidate.name}" entrou no conjunto recomendado de ${position.name}. Ela vale para contratações e ativações futuras; funcionários atuais só recebem a habilidade por atribuição explícita.`
+    );
+  }
+
+  function removeFromPosition(link: PositionSkillLink) {
+    const position = chosenPosition;
+    if (!position || busyId) return;
+    void runAction(
+      `position-remove:${link.skill_id}`,
+      async () => {
+        await removePositionSkill(position.id, link.skill_id);
+        await loadPositionLinks();
+      },
+      `"${link.name}" saiu do conjunto recomendado de ${position.name}. Vínculos já existentes de funcionários não foram alterados.`
     );
   }
 
@@ -335,9 +450,87 @@
     employeeSelected={Boolean(chosen)}
     {assignedSkillIds}
     ontransition={transition}
+    onvalidate={validate}
     onassign={assign}
     onnewversion={startVersion}
   />
+
+  <Card title="Habilidades recomendadas por cargo">
+    <p class="meta">
+      O conjunto recomendado é o que novos funcionários do cargo recebem na contratação ou na
+      ativação. Adicionar uma habilidade aqui <strong>não</strong> a aplica a quem já trabalha
+      no cargo: para funcionários atuais, vincule a habilidade na seção do funcionário acima.
+    </p>
+    <label for="skills-position">Cargo</label>
+    <select
+      id="skills-position"
+      bind:value={positionId}
+      onchange={() => void loadPositionLinks()}
+      disabled={loadingBase}
+    >
+      <option value="">Selecione um cargo</option>
+      {#each positions as position (position.id)}
+        <option value={position.id}>
+          {position.name} — {position.companyName} / {position.departmentName}{position.active
+            ? ''
+            : ' (inativo)'}
+        </option>
+      {/each}
+    </select>
+    {#if chosenPosition}
+      {#if loadingPosition}
+        <p class="meta">Carregando conjunto recomendado…</p>
+      {:else if positionLinks.length === 0}
+        <p class="meta">Nenhuma habilidade recomendada para este cargo ainda.</p>
+      {:else}
+        <div class="cards">
+          {#each positionLinks as link (link.skill_id)}
+            <Card title={link.name}>
+              {#snippet badge()}
+                <Badge tone={link.active ? 'ok' : 'default'}>
+                  {link.active ? 'Vigente na contratação' : SKILL_STATUS_LABELS[link.status]}
+                </Badge>
+              {/snippet}
+              <p>{link.objective}</p>
+              <p class="meta">Versão {link.version} · {SKILL_STATUS_LABELS[link.status]}</p>
+              {#if !link.active}
+                <p class="meta">
+                  Este vínculo não seria herdado hoje (versão não publicada ou cadeia inativa).
+                </p>
+              {/if}
+              <Button
+                onclick={() => removeFromPosition(link)}
+                disabled={busyId === `position-remove:${link.skill_id}`}
+              >
+                Remover do cargo
+              </Button>
+            </Card>
+          {/each}
+        </div>
+      {/if}
+      <label for="position-version">Versão publicada para recomendar</label>
+      <select id="position-version" bind:value={positionVersionKey}>
+        <option value="">Selecione uma versão publicada</option>
+        {#each positionCandidates as entry (entryKey(entry))}
+          <option value={entryKey(entry)}>{entry.name} — versão {entry.version}</option>
+        {/each}
+      </select>
+      {#if positionCandidates.length === 0}
+        <p class="meta">
+          Nenhuma versão publicada nesta empresa. Valide e publique uma versão na biblioteca
+          acima para poder recomendá-la.
+        </p>
+      {/if}
+      <div class="actions">
+        <Button
+          onclick={addToPosition}
+          disabled={!positionVersionKey || busyId === `position-add:${chosenPosition.id}`}
+        >
+          Adicionar ao cargo
+        </Button>
+      </div>
+    {/if}
+  </Card>
 
   <Card title="Nova habilidade">
     <div class="form">

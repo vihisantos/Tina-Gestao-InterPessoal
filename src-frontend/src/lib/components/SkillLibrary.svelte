@@ -6,6 +6,7 @@
     SKILL_STATUS_LABELS,
     manifestSteps,
     nextTransition,
+    validationSummary,
     type SkillLibraryEntry,
     type SkillVersionStatus
   } from '../skills';
@@ -18,6 +19,7 @@
     employeeSelected = false,
     assignedSkillIds = [],
     ontransition,
+    onvalidate,
     onassign,
     onnewversion
   }: {
@@ -28,6 +30,7 @@
     employeeSelected?: boolean;
     assignedSkillIds?: string[];
     ontransition?: (entry: SkillLibraryEntry, target: SkillVersionStatus) => void;
+    onvalidate?: (entry: SkillLibraryEntry) => void;
     onassign?: (entry: SkillLibraryEntry) => void;
     onnewversion?: (entry: SkillLibraryEntry) => void;
   } = $props();
@@ -81,6 +84,7 @@
       <div class="cards">
         {#each filtered as skill (entryKey(skill))}
           {@const transition = nextTransition(skill.status)}
+          {@const validation = validationSummary(skill)}
           <Card title={skill.name}>
             {#snippet badge()}
               <Badge tone={skill.status === 'published' ? 'ok' : 'default'}>
@@ -89,6 +93,13 @@
             {/snippet}
             <p>{skill.objective}</p>
             <p>Escopo: {skill.company_name} · Versão {skill.version}</p>
+            {#if validation}
+              <p class="validation" data-tone={validation.tone}>{validation.label}</p>
+            {:else if skill.status === 'draft' || skill.status === 'validated'}
+              <p class="validation" data-tone="warn">
+                Ainda sem validação: publicar exige uma validação aprovada.
+              </p>
+            {/if}
             {#if skill.required_tools.length > 0}
               <p>Ferramentas requeridas: {skill.required_tools.join(', ')}</p>
             {/if}
@@ -96,12 +107,27 @@
               <p class="steps">{manifestSteps(skill.manifest)}</p>
             {/if}
             <div class="actions">
-              {#if ontransition && transition}
+              {#if onvalidate && skill.status === 'draft'}
+                <Button
+                  onclick={() => onvalidate?.(skill)}
+                  disabled={busyId === entryKey(skill)}
+                >
+                  Validar versão
+                </Button>
+              {:else if ontransition && transition}
                 <Button
                   onclick={() => ontransition?.(skill, transition.target)}
                   disabled={busyId === entryKey(skill)}
                 >
                   {transition.label}
+                </Button>
+              {/if}
+              {#if onvalidate && skill.status === 'validated'}
+                <Button
+                  onclick={() => onvalidate?.(skill)}
+                  disabled={busyId === entryKey(skill)}
+                >
+                  Validar novamente
                 </Button>
               {/if}
               {#if onnewversion}
@@ -173,5 +199,15 @@
   .hint {
     color: var(--tina-text-muted);
     font-size: 0.85rem;
+  }
+  .validation {
+    font-size: 0.85rem;
+    color: var(--tina-text-muted);
+  }
+  .validation[data-tone='ok'] {
+    color: var(--tina-text);
+  }
+  .validation[data-tone='warn'] {
+    color: var(--tina-pink-deep);
   }
 </style>

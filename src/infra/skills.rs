@@ -817,17 +817,27 @@ fn validate_skill_content(
     checks.push(check(
         "manifest_schema",
         schema_ok,
-        if schema_ok { "ok" } else { "manifest_unreadable" },
+        if schema_ok {
+            "ok"
+        } else {
+            "manifest_unreadable"
+        },
     ));
 
     // (b) Ferramentas requeridas todas no catálogo delegável.
     let tools_ok = parsed.as_ref().map_or(false, |(tools, _)| {
-        tools.iter().all(|tool| super::tool_access::is_assignable_tool(tool))
+        tools
+            .iter()
+            .all(|tool| super::tool_access::is_assignable_tool(tool))
     });
     checks.push(check(
         "required_tools_catalog",
         tools_ok,
-        if tools_ok { "ok" } else { "tool_outside_catalog" },
+        if tools_ok {
+            "ok"
+        } else {
+            "tool_outside_catalog"
+        },
     ));
 
     // (c) Varredura anti-injeção sobre nome, objetivo e o texto do
@@ -1069,12 +1079,11 @@ pub async fn validate_skill_version(
         }
         status_after = "validated".to_owned();
     }
-    let created_at: String = sqlx::query_scalar(
-        "SELECT created_at FROM skill_validation_runs WHERE id = ?",
-    )
-    .bind(&run_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let created_at: String =
+        sqlx::query_scalar("SELECT created_at FROM skill_validation_runs WHERE id = ?")
+            .bind(&run_id)
+            .fetch_one(&mut *tx)
+            .await?;
     audit_skill_write(
         &mut tx,
         installation_id,
@@ -1470,14 +1479,12 @@ pub async fn add_position_skill(
         .bind(skill_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "INSERT INTO position_skills (position_id, skill_id, version) VALUES (?,?,?)",
-    )
-    .bind(position_id)
-    .bind(skill_id)
-    .bind(version)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("INSERT INTO position_skills (position_id, skill_id, version) VALUES (?,?,?)")
+        .bind(position_id)
+        .bind(skill_id)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
     audit_skill_write(
         &mut tx,
         installation_id,
@@ -1513,15 +1520,13 @@ pub async fn remove_position_skill(
     .bind(installation_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let company_id = company_id.ok_or_else(|| {
-        TinaError::Validation("cargo não encontrado nesta instalação".into())
-    })?;
-    let removed =
-        sqlx::query("DELETE FROM position_skills WHERE position_id = ? AND skill_id = ?")
-            .bind(position_id)
-            .bind(skill_id)
-            .execute(&mut *tx)
-            .await?;
+    let company_id = company_id
+        .ok_or_else(|| TinaError::Validation("cargo não encontrado nesta instalação".into()))?;
+    let removed = sqlx::query("DELETE FROM position_skills WHERE position_id = ? AND skill_id = ?")
+        .bind(position_id)
+        .bind(skill_id)
+        .execute(&mut *tx)
+        .await?;
     if removed.rows_affected() != 1 {
         return Err(TinaError::Validation(
             "habilidade não encontrada no conjunto recomendado deste cargo".into(),
@@ -1653,7 +1658,8 @@ mod tests {
 
     #[test]
     fn validation_rejects_unreadable_schema_and_unknown_tools() {
-        let checks = validate_skill_content("X", "Obj", r#"{"required_tools":"list_positions"}"#, true);
+        let checks =
+            validate_skill_content("X", "Obj", r#"{"required_tools":"list_positions"}"#, true);
         assert!(!checks[0].pass, "schema ilegível reprova: {checks:?}");
         assert!(!checks[1].pass);
         let checks = validate_skill_content("X", "Obj", r#"{"required_tools":["shell"]}"#, true);
@@ -1703,7 +1709,10 @@ mod tests {
             scan_for_injection("cumprimentar o cliente\nregistrar o pedido\nconfirmar o prazo"),
             None
         );
-        assert_eq!(scan_for_injection("seguir as regras de atendimento da empresa"), None);
+        assert_eq!(
+            scan_for_injection("seguir as regras de atendimento da empresa"),
+            None
+        );
     }
 
     #[test]

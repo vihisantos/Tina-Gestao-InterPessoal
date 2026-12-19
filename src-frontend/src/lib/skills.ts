@@ -22,6 +22,71 @@ export interface SkillLibraryEntry {
   status: SkillVersionStatus;
   required_tools: string[];
   manifest: string;
+  last_validation_result: 'pass' | 'fail' | null;
+  last_validation_at: string | null;
+  validation_current: boolean;
+}
+
+export interface SkillValidationCheck {
+  name: string;
+  pass: boolean;
+  detail: string;
+}
+
+export interface SkillValidationRun {
+  id: string;
+  skill_id: string;
+  version: number;
+  content_digest: string;
+  result: 'pass' | 'fail';
+  checks: SkillValidationCheck[];
+  status_after: SkillVersionStatus;
+  created_at: string;
+}
+
+export interface PositionSkillLink {
+  skill_id: string;
+  name: string;
+  objective: string;
+  version: number;
+  status: SkillVersionStatus;
+  active: boolean;
+}
+
+export const VALIDATION_CHECK_LABELS: Record<string, string> = {
+  manifest_schema: 'Manifesto legível e dentro do formato',
+  required_tools_catalog: 'Ferramentas requeridas no catálogo',
+  prompt_injection_scan: 'Procedimento sem instruções ocultas ou de desvio',
+  scope: 'Empresa ativa nesta instalação'
+};
+
+/** Rótulos das checagens reprovadas de uma rodada, para a tela. */
+export function failedCheckLabels(run: SkillValidationRun): string[] {
+  return run.checks
+    .filter((check) => !check.pass)
+    .map((check) => VALIDATION_CHECK_LABELS[check.name] ?? check.name);
+}
+
+/**
+ * Resumo da última validação de uma versão, para a biblioteca.
+ * `null` quando a versão nunca foi validada. Quando a última
+ * rodada aprovou mas o conteúdo mudou depois, o resumo avisa que
+ * a aprovação não cobre o conteúdo atual (gate da migration 038).
+ */
+export function validationSummary(
+  entry: SkillLibraryEntry
+): { tone: 'ok' | 'warn'; label: string } | null {
+  if (!entry.last_validation_result) return null;
+  if (entry.last_validation_result === 'fail') {
+    return { tone: 'warn', label: 'Última validação reprovou esta versão' };
+  }
+  if (!entry.validation_current) {
+    return {
+      tone: 'warn',
+      label: 'O conteúdo mudou depois da validação aprovada; valide novamente'
+    };
+  }
+  return { tone: 'ok', label: 'Validação aprovada para o conteúdo atual' };
 }
 
 export interface EmployeeSkillAssignment {
@@ -131,4 +196,40 @@ export function assignEmployeeSkill(
 
 export function unassignEmployeeSkill(employeeId: string, skillId: string): Promise<void> {
   return invoke('unassign_employee_skill', { employeeId, skillId });
+}
+
+/**
+ * Roda a validação determinística de uma versão candidata e
+ * devolve a rodada registrada. Rodada aprovada avança um rascunho
+ * para validada; publicar exige rodada aprovada para o conteúdo
+ * atual.
+ */
+export function validateSkillVersion(
+  skillId: string,
+  version: number
+): Promise<SkillValidationRun> {
+  return invoke<SkillValidationRun>('validate_skill_version', { skillId, version });
+}
+
+/** Lista o conjunto recomendado de habilidades de um cargo. */
+export function listPositionSkills(positionId: string): Promise<PositionSkillLink[]> {
+  return invoke<PositionSkillLink[]>('list_position_skills', { positionId });
+}
+
+/**
+ * Adiciona uma versão publicada ao conjunto recomendado do cargo.
+ * Vale para contratações e ativações futuras: funcionários atuais
+ * só recebem a habilidade por atribuição explícita.
+ */
+export function addPositionSkill(
+  positionId: string,
+  skillId: string,
+  version: number
+): Promise<void> {
+  return invoke('add_position_skill', { positionId, skillId, version });
+}
+
+/** Remove uma habilidade do conjunto recomendado do cargo. */
+export function removePositionSkill(positionId: string, skillId: string): Promise<void> {
+  return invoke('remove_position_skill', { positionId, skillId });
 }

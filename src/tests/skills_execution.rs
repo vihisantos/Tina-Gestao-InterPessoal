@@ -281,7 +281,8 @@ impl Fixture {
     }
 
     /// Cria habilidade com uma versão e a publica pelo caminho do
-    /// proprietário (draft → validated → published).
+    /// proprietário (draft → validação aprovada → published, gate
+    /// da migration 038).
     async fn publish_skill(&self, company: &str, name: &str, manifest: &str) -> (String, i64) {
         let skill_id = self
             .app
@@ -293,10 +294,12 @@ impl Fixture {
             .owner_create_skill_version(&skill_id, manifest)
             .await
             .unwrap();
-        self.app
-            .owner_transition_skill_version(&skill_id, version, "validated")
+        let run = self
+            .app
+            .owner_validate_skill_version(&skill_id, version)
             .await
             .unwrap();
+        assert_eq!(run.result, "pass", "validação do fixture: {:?}", run.checks);
         self.app
             .owner_transition_skill_version(&skill_id, version, "published")
             .await
@@ -321,6 +324,24 @@ impl Fixture {
         )
         .bind(&skill_id)
         .bind(manifest)
+        .execute(pool)
+        .await
+        .unwrap();
+        // Evidência legada: desde a 038 o banco exige rodada `pass`
+        // vigente para validar/publicar por SQL. A rodada semeada
+        // simula a publicação anterior à validação atual — o que
+        // este fixture exercita é a leitura de execução
+        // fail-closed sobre o manifesto bruto, não o gate.
+        sqlx::query(
+            "INSERT INTO skill_validation_runs \
+             (id, installation_id, company_id, skill_id, version, content_digest, result, checks_json, validator_id) \
+             VALUES (?, ?, ?, ?, 1, ?, 'pass', '[]', 'teste-legado')",
+        )
+        .bind(format!("rodada-legada-{skill_id}"))
+        .bind(INSTALLATION)
+        .bind(&self.company)
+        .bind(&skill_id)
+        .bind("a".repeat(64))
         .execute(pool)
         .await
         .unwrap();
@@ -470,11 +491,13 @@ async fn versao_candidata_nao_entra_na_execucao() {
         .owner_create_skill_version(&skill_id, r#"{"steps":["passo candidato secreto"]}"#)
         .await
         .unwrap();
-    fixture
+    let run = fixture
         .app
-        .owner_transition_skill_version(&skill_id, v2, "validated")
+        .owner_validate_skill_version(&skill_id, v2)
         .await
         .unwrap();
+    assert_eq!(run.result, "pass");
+    assert_eq!(run.status_after, "validated");
 
     // Vincular candidata é recusado na camada de uso.
     let assign_candidate = fixture
@@ -938,8 +961,9 @@ async fn camada_de_uso_respeita_sessao_e_validacoes() {
     assert!(locked.is_err());
     let denied_records: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM organizational_audit_events \
-         WHERE entity_type = 'skill' AND outcome = 'denied'",
+         WHERE entity_type = 'employee' AND entity_id = ? AND outcome = 'denied'",
     )
+    .bind(&fixture.employee)
     .fetch_one(fixture.app.database().pool())
     .await
     .unwrap();

@@ -23,6 +23,7 @@ mod performance_owner;
 mod professional_records;
 mod prontuario_owner;
 mod skill_library;
+mod skill_validation;
 mod skills_execution;
 
 mod migration_repair;

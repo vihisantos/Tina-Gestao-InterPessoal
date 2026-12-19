@@ -327,6 +327,24 @@ impl Fixture {
         .execute(pool)
         .await
         .unwrap();
+        // Evidência legada: desde a 038 o banco exige rodada `pass`
+        // vigente para validar/publicar por SQL. A rodada semeada
+        // simula a publicação anterior à validação atual — o que
+        // este fixture exercita é a leitura de execução
+        // fail-closed sobre o manifesto bruto, não o gate.
+        sqlx::query(
+            "INSERT INTO skill_validation_runs \
+             (id, installation_id, company_id, skill_id, version, content_digest, result, checks_json, validator_id) \
+             VALUES (?, ?, ?, ?, 1, ?, 'pass', '[]', 'teste-legado')",
+        )
+        .bind(format!("rodada-legada-{skill_id}"))
+        .bind(INSTALLATION)
+        .bind(&self.company)
+        .bind(&skill_id)
+        .bind("a".repeat(64))
+        .execute(pool)
+        .await
+        .unwrap();
         for status in ["validated", "published"] {
             sqlx::query("UPDATE skill_versions SET status = ? WHERE skill_id = ? AND version = 1")
                 .bind(status)
@@ -943,8 +961,9 @@ async fn camada_de_uso_respeita_sessao_e_validacoes() {
     assert!(locked.is_err());
     let denied_records: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM organizational_audit_events \
-         WHERE entity_type = 'skill' AND outcome = 'denied'",
+         WHERE entity_type = 'employee' AND entity_id = ? AND outcome = 'denied'",
     )
+    .bind(&fixture.employee)
     .fetch_one(fixture.app.database().pool())
     .await
     .unwrap();

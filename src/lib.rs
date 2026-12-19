@@ -1983,13 +1983,20 @@ impl TinaApp {
 
     /// Exige sessão desbloqueada para escrita de habilidades,
     /// registrando a tentativa negada na trilha de auditoria
-    /// (padrão de `require_owner_memory_write`).
-    async fn require_owner_skill_write(&self, entity_id: &str, action: &str) -> Result<()> {
+    /// (padrão de `require_owner_memory_write`). O `entity_type`
+    /// acompanha o `entity_id`: negação de vínculo de cargo é
+    /// registrada como cargo, não como habilidade.
+    async fn require_owner_skill_write(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        action: &str,
+    ) -> Result<()> {
         if !self.owner_access.is_unlocked()? {
             let _ = infra::audit::record_denied_owner_audit_write(
                 self.database.pool(),
                 &self.config.installation_id,
-                "skill",
+                entity_type,
                 entity_id,
                 action,
             )
@@ -2047,7 +2054,7 @@ impl TinaApp {
         name: &str,
         objective: &str,
     ) -> Result<String> {
-        self.require_owner_skill_write(company_id, "skill_create")
+        self.require_owner_skill_write("company", company_id, "skill_create")
             .await?;
         let marker = self.skill_session_marker()?;
         infra::skills::create_skill(
@@ -2067,7 +2074,7 @@ impl TinaApp {
     /// requeridas do catálogo delegável); versão em rascunho nunca
     /// entra na execução.
     pub async fn owner_create_skill_version(&self, skill_id: &str, manifest: &str) -> Result<i64> {
-        self.require_owner_skill_write(skill_id, "skill_version_create")
+        self.require_owner_skill_write("skill", skill_id, "skill_version_create")
             .await?;
         let marker = self.skill_session_marker()?;
         infra::skills::create_skill_version(
@@ -2091,7 +2098,7 @@ impl TinaApp {
         version: i64,
         target_status: &str,
     ) -> Result<()> {
-        self.require_owner_skill_write(skill_id, "skill_version_transition")
+        self.require_owner_skill_write("skill", skill_id, "skill_version_transition")
             .await?;
         let marker = self.skill_session_marker()?;
         infra::skills::transition_skill_version(
@@ -2116,7 +2123,7 @@ impl TinaApp {
         version: i64,
         justification: &str,
     ) -> Result<()> {
-        self.require_owner_skill_write(employee_id, "skill_assign")
+        self.require_owner_skill_write("employee", employee_id, "skill_assign")
             .await?;
         let marker = self.skill_session_marker()?;
         infra::skills::assign_employee_skill(
@@ -2140,7 +2147,7 @@ impl TinaApp {
         employee_id: &str,
         skill_id: &str,
     ) -> Result<()> {
-        self.require_owner_skill_write(employee_id, "skill_unassign")
+        self.require_owner_skill_write("employee", employee_id, "skill_unassign")
             .await?;
         let marker = self.skill_session_marker()?;
         infra::skills::unassign_employee_skill(
@@ -2165,7 +2172,7 @@ impl TinaApp {
         skill_id: &str,
         version: i64,
     ) -> Result<infra::skills::SkillValidationRun> {
-        self.require_owner_skill_write(skill_id, "skill_version_validate")
+        self.require_owner_skill_write("skill", skill_id, "skill_version_validate")
             .await?;
         let marker = self.skill_session_marker()?;
         infra::skills::validate_skill_version(
@@ -2206,7 +2213,7 @@ impl TinaApp {
         skill_id: &str,
         version: i64,
     ) -> Result<()> {
-        self.require_owner_skill_write(position_id, "position_skill_add")
+        self.require_owner_skill_write("position", position_id, "position_skill_add")
             .await?;
         let marker = self.skill_session_marker()?;
         infra::skills::add_position_skill(
@@ -2228,7 +2235,7 @@ impl TinaApp {
         position_id: &str,
         skill_id: &str,
     ) -> Result<()> {
-        self.require_owner_skill_write(position_id, "position_skill_remove")
+        self.require_owner_skill_write("position", position_id, "position_skill_remove")
             .await?;
         let marker = self.skill_session_marker()?;
         infra::skills::remove_position_skill(

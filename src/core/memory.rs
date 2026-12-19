@@ -420,7 +420,7 @@ pub fn is_variation_selector(c: char) -> bool {
 /// U+FE00–U+FE0C, seletor no início do texto) não tem uso
 /// legítimo neste produto e é tratado como formatação invisível
 /// colada.
-fn variation_selector_fits(base: char, selector: char) -> bool {
+pub(crate) fn variation_selector_fits(base: char, selector: char) -> bool {
     use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
     match selector {

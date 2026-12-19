@@ -14,8 +14,17 @@
 -- - a rodada só nasce para versão candidata (`draft`/`validated`) da
 --   empresa indicada, na instalação indicada — versão publicada ou
 --   descontinuada não recebe rodada nova;
--- - `checks_json` é JSON válido e minimizado (nomes de checagem,
---   resultado e códigos de detalhe; nunca o texto do procedimento);
+-- - avançar para `validated`/`published` exige evidência no banco:
+--   a rodada mais recente da versão precisa ser `pass` (existe
+--   `pass` sem `fail` posterior). SQL cru sem rodada, ou com
+--   reprovação posterior à aprovação, não avança a versão. O
+--   digest continua conferido no backend (o banco não recalcula
+--   digest): uma rodada `pass` forjada com digest errado entra,
+--   mas não publica pelo caminho do proprietário;
+-- - `content_digest` é hex minúsculo de 64 caracteres e
+--   `checks_json` é um array JSON curto e minimizado (nomes de
+--   checagem, resultado e códigos de detalhe; nunca o texto do
+--   procedimento);
 -- - a tabela é append-only: UPDATE e DELETE são rejeitados e a
 --   substituição via INSERT OR REPLACE sobre a PK é rejeitada;
 -- - cada rodada gera evento na trilha organizacional (migrations
@@ -34,9 +43,16 @@ CREATE TABLE IF NOT EXISTS skill_validation_runs (
     company_id TEXT NOT NULL,
     skill_id TEXT NOT NULL,
     version INTEGER NOT NULL CHECK (version > 0),
-    content_digest TEXT NOT NULL CHECK (length(content_digest) = 64),
+    content_digest TEXT NOT NULL CHECK (
+        length(content_digest) = 64
+        AND content_digest NOT GLOB '*[^0-9a-f]*'
+    ),
     result TEXT NOT NULL CHECK (result IN ('pass', 'fail')),
-    checks_json TEXT NOT NULL CHECK (json_valid(checks_json)),
+    checks_json TEXT NOT NULL CHECK (
+        json_valid(checks_json)
+        AND json_type(checks_json) = 'array'
+        AND length(checks_json) <= 8192
+    ),
     validator_id TEXT NOT NULL CHECK (length(trim(validator_id)) > 0),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (skill_id, version) REFERENCES skill_versions(skill_id, version)
@@ -77,6 +93,42 @@ WHEN NOT EXISTS (
      )
 BEGIN
     SELECT RAISE(ABORT, 'skill validation run scope mismatch');
+END;
+
+-- Gate de evidência no banco: as transições para `validated` e
+-- `published` (ciclo de vida da 022) exigem que a rodada mais
+-- recente da versão seja `pass` — existe um `pass` sem nenhum
+-- `fail` posterior a ele (ordem de inserção, `rowid`, a mesma que
+-- o backend usa para a rodada mais recente). Sem rodada, ou com
+-- reprovação posterior à aprovação, o UPDATE é rejeitado também
+-- por SQL cru. Descontinuar (`retired`) nunca exige evidência, e
+-- versões publicadas antes desta migration não são afetadas (o
+-- trigger só age sobre transições novas). O digest do conteúdo
+-- continua conferido no backend antes do UPDATE; o caminho
+-- normal (`validate_skill_version`) insere a rodada `pass` e
+-- avança o estado na mesma transação, então o trigger enxerga a
+-- evidência recém-registrada.
+CREATE TRIGGER IF NOT EXISTS skill_versions_require_validation_evidence
+BEFORE UPDATE OF status ON skill_versions
+WHEN NEW.status IN ('validated', 'published')
+ AND OLD.status <> NEW.status
+ AND NOT EXISTS (
+        SELECT 1
+        FROM skill_validation_runs r
+        WHERE r.skill_id = NEW.skill_id
+          AND r.version = NEW.version
+          AND r.result = 'pass'
+          AND NOT EXISTS (
+                SELECT 1
+                FROM skill_validation_runs f
+                WHERE f.skill_id = r.skill_id
+                  AND f.version = r.version
+                  AND f.result = 'fail'
+                  AND f.rowid > r.rowid
+             )
+     )
+BEGIN
+    SELECT RAISE(ABORT, 'skill version transition requires a current passing validation run');
 END;
 
 CREATE TRIGGER IF NOT EXISTS skill_validation_runs_reject_update

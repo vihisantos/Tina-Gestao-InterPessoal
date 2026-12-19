@@ -50,10 +50,36 @@ async fn semear(pool: &SqlitePool) {
     ] {
         executar(pool, sql).await;
     }
+    // Evidência de validação (038) para as versões semeadas: os
+    // contratos da 022 abaixo transitam por SQL cru e o banco
+    // exige rodada `pass` vigente para validar/publicar.
+    registrar_rodada_aprovada(pool, "s1", 1).await;
+    registrar_rodada_aprovada(pool, "s2", 1).await;
+}
+
+/// Registra uma rodada de validação aprovada (migration 038) para a
+/// versão, como evidência legada semeada por SQL: desde a 038 o
+/// banco exige rodada `pass` vigente para avançar para
+/// `validated`/`published`, inclusive nestes contratos da 022.
+async fn registrar_rodada_aprovada(pool: &SqlitePool, skill_id: &str, version: i64) {
+    sqlx::query(
+        "INSERT INTO skill_validation_runs \
+         (id, installation_id, company_id, skill_id, version, content_digest, result, checks_json, validator_id) \
+         SELECT ?, c.installation_id, s.company_id, s.id, ?, ?, 'pass', '[]', 'teste-legado' \
+         FROM skills s JOIN companies c ON c.id = s.company_id WHERE s.id = ?",
+    )
+    .bind(format!("rodada-{skill_id}-{version}-{}", uuid::Uuid::new_v4()))
+    .bind(version)
+    .bind("a".repeat(64))
+    .bind(skill_id)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// Percorre o caminho válido draft -> validated -> published.
 async fn publicar(pool: &SqlitePool, skill_id: &str, version: i64) {
+    registrar_rodada_aprovada(pool, skill_id, version).await;
     executar(
         pool,
         &format!(

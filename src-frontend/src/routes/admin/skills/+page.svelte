@@ -116,28 +116,32 @@
       companies = companyRows;
       tools = toolRows;
       if (!skillCompanyId && companyRows.length > 0) skillCompanyId = companyRows[0].id;
-      const positionRows: PositionOption[] = [];
-      for (const company of companyRows) {
-        const departments = await invoke<DepartmentDto[]>('list_departments', {
-          companyId: company.id
-        });
-        for (const department of departments) {
-          const departmentPositions = await invoke<PositionDto[]>('list_positions', {
-            departmentId: department.id
+      // Cargos de todas as empresas/departamentos em paralelo,
+      // preservando a ordem empresa → departamento → cargo.
+      const perCompany = await Promise.all(
+        companyRows.map(async (company) => {
+          const departments = await invoke<DepartmentDto[]>('list_departments', {
+            companyId: company.id
           });
-          for (const position of departmentPositions) {
-            positionRows.push({
-              id: position.id,
-              name: position.name,
-              companyId: company.id,
-              companyName: company.name,
-              departmentName: department.name,
-              active: position.status === 'active'
-            });
-          }
-        }
-      }
-      positions = positionRows;
+          const perDepartment = await Promise.all(
+            departments.map(async (department) => {
+              const departmentPositions = await invoke<PositionDto[]>('list_positions', {
+                departmentId: department.id
+              });
+              return departmentPositions.map((position) => ({
+                id: position.id,
+                name: position.name,
+                companyId: company.id,
+                companyName: company.name,
+                departmentName: department.name,
+                active: position.status === 'active'
+              }));
+            })
+          );
+          return perDepartment.flat();
+        })
+      );
+      positions = perCompany.flat();
     } catch (cause) {
       error = friendlyError(cause);
     } finally {
@@ -282,7 +286,7 @@
   function addToPosition() {
     const position = chosenPosition;
     const candidate = positionCandidates.find((entry) => entryKey(entry) === positionVersionKey);
-    if (!position || !candidate || busyId) return;
+    if (!position || !position.active || !candidate || busyId) return;
     void runAction(
       `position-add:${position.id}`,
       async () => {
@@ -509,13 +513,22 @@
         </div>
       {/if}
       <label for="position-version">Versão publicada para recomendar</label>
-      <select id="position-version" bind:value={positionVersionKey}>
+      <select
+        id="position-version"
+        bind:value={positionVersionKey}
+        disabled={!chosenPosition.active}
+      >
         <option value="">Selecione uma versão publicada</option>
         {#each positionCandidates as entry (entryKey(entry))}
           <option value={entryKey(entry)}>{entry.name} — versão {entry.version}</option>
         {/each}
       </select>
-      {#if positionCandidates.length === 0}
+      {#if !chosenPosition.active}
+        <p class="meta">
+          Este cargo está inativo: novas recomendações ficam bloqueadas até ele voltar a
+          ficar ativo. Você ainda pode ver e remover os vínculos atuais.
+        </p>
+      {:else if positionCandidates.length === 0}
         <p class="meta">
           Nenhuma versão publicada nesta empresa. Valide e publique uma versão na biblioteca
           acima para poder recomendá-la.
@@ -524,7 +537,9 @@
       <div class="actions">
         <Button
           onclick={addToPosition}
-          disabled={!positionVersionKey || busyId === `position-add:${chosenPosition.id}`}
+          disabled={!chosenPosition.active ||
+            !positionVersionKey ||
+            busyId === `position-add:${chosenPosition.id}`}
         >
           Adicionar ao cargo
         </Button>

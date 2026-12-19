@@ -597,15 +597,11 @@ impl TinaApp {
     /// e depois da leitura, como nas demais leituras `owner_*`:
     /// sessão bloqueada ou expirada durante a consulta não recebe
     /// o resumo.
-    pub async fn owner_chat_pending_summary(
-        &self,
-    ) -> Result<infra::chat::ChatPendingSummary> {
+    pub async fn owner_chat_pending_summary(&self) -> Result<infra::chat::ChatPendingSummary> {
         self.require_owner(Operation::Read)?;
-        let summary = infra::chat::pending_summary(
-            self.database.pool(),
-            &self.config.installation_id,
-        )
-        .await?;
+        let summary =
+            infra::chat::pending_summary(self.database.pool(), &self.config.installation_id)
+                .await?;
         self.require_owner(Operation::Read)?;
         Ok(summary)
     }

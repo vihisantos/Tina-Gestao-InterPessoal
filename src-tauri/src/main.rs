@@ -542,6 +542,25 @@ mod chat_run_tests {
         drop(ChatRunGuard(&run, "second"));
         assert!(run.prepare("third".into()).is_ok());
     }
+
+    #[test]
+    fn cancel_after_claim_signals_generation_and_next_run_can_start() {
+        // Cancelar com a geração já reivindicada sinaliza o receptor
+        // da geração ativa; ao fim dela, nenhuma geração fantasma
+        // fica registrada e a próxima pode começar.
+        let run = ChatRun::default();
+        run.prepare("active".into()).unwrap();
+        let receiver = run.claim("active").unwrap();
+        assert!(!*receiver.borrow());
+        run.cancel(Some("active")).unwrap();
+        assert!(*receiver.borrow());
+        // A mesma geração não pode ser reivindicada de novo.
+        assert!(run.claim("active").is_err());
+        drop(ChatRunGuard(&run, "active"));
+        run.prepare("next".into()).unwrap();
+        let next_receiver = run.claim("next").unwrap();
+        assert!(!*next_receiver.borrow());
+    }
 }
 
 fn main() {

@@ -281,7 +281,8 @@ impl Fixture {
     }
 
     /// Cria habilidade com uma versão e a publica pelo caminho do
-    /// proprietário (draft → validated → published).
+    /// proprietário (draft → validação aprovada → published, gate
+    /// da migration 038).
     async fn publish_skill(&self, company: &str, name: &str, manifest: &str) -> (String, i64) {
         let skill_id = self
             .app
@@ -293,10 +294,12 @@ impl Fixture {
             .owner_create_skill_version(&skill_id, manifest)
             .await
             .unwrap();
-        self.app
-            .owner_transition_skill_version(&skill_id, version, "validated")
+        let run = self
+            .app
+            .owner_validate_skill_version(&skill_id, version)
             .await
             .unwrap();
+        assert_eq!(run.result, "pass", "validação do fixture: {:?}", run.checks);
         self.app
             .owner_transition_skill_version(&skill_id, version, "published")
             .await
@@ -470,11 +473,13 @@ async fn versao_candidata_nao_entra_na_execucao() {
         .owner_create_skill_version(&skill_id, r#"{"steps":["passo candidato secreto"]}"#)
         .await
         .unwrap();
-    fixture
+    let run = fixture
         .app
-        .owner_transition_skill_version(&skill_id, v2, "validated")
+        .owner_validate_skill_version(&skill_id, v2)
         .await
         .unwrap();
+    assert_eq!(run.result, "pass");
+    assert_eq!(run.status_after, "validated");
 
     // Vincular candidata é recusado na camada de uso.
     let assign_candidate = fixture

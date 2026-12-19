@@ -13,7 +13,9 @@
 
 use serde::Deserialize;
 use tauri::State;
-use tina::infra::skills::{EmployeeSkillAssignment, SkillLibraryEntry};
+use tina::infra::skills::{
+    EmployeeSkillAssignment, PositionSkillLink, SkillLibraryEntry, SkillValidationRun,
+};
 use tina::{TinaApp, TinaError};
 
 /// Converte um erro do backend em mensagem segura para a UI
@@ -93,8 +95,26 @@ pub async fn create_skill_version(
         .map_err(user_facing_error)
 }
 
-/// Avança o ciclo de vida de uma versão: validar, publicar ou
-/// descontinuar. Transições inválidas são recusadas no backend.
+/// Roda a validação determinística de uma versão candidata e
+/// registra a rodada (migration 038). Rodada aprovada avança um
+/// rascunho para validada; rodada reprovada bloqueia a publicação.
+/// Devolve a rodada com as checagens executadas.
+#[tauri::command]
+pub async fn validate_skill_version(
+    state: State<'_, TinaApp>,
+    skill_id: String,
+    version: i64,
+) -> Result<SkillValidationRun, String> {
+    state
+        .owner_validate_skill_version(&skill_id, version)
+        .await
+        .map_err(user_facing_error)
+}
+
+/// Avança o ciclo de vida de uma versão: publicar ou descontinuar.
+/// Publicar exige rodada de validação aprovada para o conteúdo
+/// atual (gate da 038); transições inválidas são recusadas no
+/// backend.
 #[tauri::command]
 pub async fn transition_skill_version(
     state: State<'_, TinaApp>,
@@ -133,6 +153,47 @@ pub async fn unassign_employee_skill(
 ) -> Result<(), String> {
     state
         .owner_unassign_employee_skill(&employee_id, &skill_id)
+        .await
+        .map_err(user_facing_error)
+}
+
+/// Lista o conjunto recomendado de habilidades de um cargo.
+#[tauri::command]
+pub async fn list_position_skills(
+    state: State<'_, TinaApp>,
+    position_id: String,
+) -> Result<Vec<PositionSkillLink>, String> {
+    state
+        .owner_list_position_skills(&position_id)
+        .await
+        .map_err(user_facing_error)
+}
+
+/// Adiciona uma versão publicada ao conjunto recomendado de um
+/// cargo. Vale para contratações futuras; funcionários atuais só
+/// recebem a habilidade por atribuição explícita.
+#[tauri::command]
+pub async fn add_position_skill(
+    state: State<'_, TinaApp>,
+    position_id: String,
+    skill_id: String,
+    version: i64,
+) -> Result<(), String> {
+    state
+        .owner_add_position_skill(&position_id, &skill_id, version)
+        .await
+        .map_err(user_facing_error)
+}
+
+/// Remove uma habilidade do conjunto recomendado de um cargo.
+#[tauri::command]
+pub async fn remove_position_skill(
+    state: State<'_, TinaApp>,
+    position_id: String,
+    skill_id: String,
+) -> Result<(), String> {
+    state
+        .owner_remove_position_skill(&position_id, &skill_id)
         .await
         .map_err(user_facing_error)
 }

@@ -2154,6 +2154,94 @@ impl TinaApp {
         .await
     }
 
+    /// Roda a validação determinística de uma versão candidata de
+    /// habilidade e registra a rodada (migration 038). Rodada
+    /// aprovada sobre um rascunho avança a versão para validada;
+    /// rodada reprovada bloqueia a publicação pelo gate. Rodar de
+    /// novo sobre o mesmo conteúdo produz o mesmo resultado
+    /// (replay).
+    pub async fn owner_validate_skill_version(
+        &self,
+        skill_id: &str,
+        version: i64,
+    ) -> Result<infra::skills::SkillValidationRun> {
+        self.require_owner_skill_write(skill_id, "skill_version_validate")
+            .await?;
+        let marker = self.skill_session_marker()?;
+        infra::skills::validate_skill_version(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            skill_id,
+            version,
+            &|| self.assert_plan_session(marker),
+        )
+        .await
+    }
+
+    /// Lista o conjunto recomendado de habilidades de um cargo.
+    /// Somente leitura.
+    pub async fn owner_list_position_skills(
+        &self,
+        position_id: &str,
+    ) -> Result<Vec<infra::skills::PositionSkillLink>> {
+        self.require_owner(Operation::Read)?;
+        let entries = infra::skills::list_position_skills(
+            self.database.pool(),
+            &self.config.installation_id,
+            position_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(entries)
+    }
+
+    /// Adiciona uma versão publicada ao conjunto recomendado de um
+    /// cargo. Vale para contratações e ativações futuras:
+    /// funcionários atuais só recebem a habilidade por atribuição
+    /// explícita.
+    pub async fn owner_add_position_skill(
+        &self,
+        position_id: &str,
+        skill_id: &str,
+        version: i64,
+    ) -> Result<()> {
+        self.require_owner_skill_write(position_id, "position_skill_add")
+            .await?;
+        let marker = self.skill_session_marker()?;
+        infra::skills::add_position_skill(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            position_id,
+            skill_id,
+            version,
+            &|| self.assert_plan_session(marker),
+        )
+        .await
+    }
+
+    /// Remove uma habilidade do conjunto recomendado de um cargo,
+    /// sem tocar vínculos já materializados em funcionários.
+    pub async fn owner_remove_position_skill(
+        &self,
+        position_id: &str,
+        skill_id: &str,
+    ) -> Result<()> {
+        self.require_owner_skill_write(position_id, "position_skill_remove")
+            .await?;
+        let marker = self.skill_session_marker()?;
+        infra::skills::remove_position_skill(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            position_id,
+            skill_id,
+            &|| self.assert_plan_session(marker),
+        )
+        .await
+    }
+
     /// Porta de sessão para os commands IPC de escrita de
     /// avaliações: a sessão é conferida (com negação auditada)
     /// antes da validação dos valores recebidos, para uma entrada

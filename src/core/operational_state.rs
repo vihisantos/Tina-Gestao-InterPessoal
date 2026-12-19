@@ -407,6 +407,11 @@ pub struct OperationalRecoveryReport {
     /// desligados): a recuperação nunca desbloqueia quem estava
     /// suspenso.
     pub kept_blocked_employee_ids: Vec<String>,
+    /// Funcionários mantidos em `awaiting_approval` porque têm uma
+    /// revisão de execução pendente (issue #158): a recuperação nunca
+    /// entrega nem apaga um resultado retido — a revisão continua
+    /// decidível após o reinício.
+    pub preserved_review_employee_ids: Vec<String>,
 }
 
 #[cfg(test)]

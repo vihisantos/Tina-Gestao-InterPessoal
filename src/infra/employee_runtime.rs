@@ -120,6 +120,20 @@ pub struct EmployeeRun {
     pub memories_total: usize,
 }
 
+/// Desfecho de uma execução experimental (issue #158).
+#[derive(Debug)]
+pub enum EmployeeRunOutcome {
+    /// Resultado entregue ao proprietário.
+    Delivered(EmployeeRun),
+    /// Resultado retido aguardando a revisão do responsável: a
+    /// resposta só é entregue após a aprovação na tela de
+    /// supervisão.
+    AwaitingReview {
+        /// Revisão pendente criada para esta execução.
+        review_id: String,
+    },
+}
+
 /// Confere as ferramentas requeridas pelas habilidades vigentes.
 ///
 /// Habilidade é orientação, não autorização (#39): se o procedimento
@@ -460,19 +474,25 @@ where
         .bind(employee).bind(&app.config.owner_uuid)
         .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms,"skills":skill_refs,"skills_truncated":skills_truncated,"skills_total":skills_total,"memories":memory_refs,"memories_truncated":memories_truncated,"memories_total":memories_total}).to_string())
         .execute(pool).await?;
+    let run = EmployeeRun {
+        answer: answer.clone(),
+        model: model.clone(),
+        tool: used.clone(),
+        inference_ms,
+        skills: skill_refs.clone(),
+        skills_truncated,
+        skills_total,
+        memories: memory_refs.clone(),
+        memories_truncated,
+        memories_total,
+    };
+    // Conteúdo entregável da revisão (issue #158): o resultado
+    // completo serializado, retido de forma durável quando a
+    // execução exige revisão e entregue na aprovação.
+    let retained_content = serde_json::to_value(&run).ok();
     Ok(super::agent_execution::WorkOutput {
-        value: EmployeeRun {
-            answer: answer.clone(),
-            model: model.clone(),
-            tool: used.clone(),
-            inference_ms,
-            skills: skill_refs.clone(),
-            skills_truncated,
-            skills_total,
-            memories: memory_refs.clone(),
-            memories_truncated,
-            memories_total,
-        },
+        value: run,
+        retained_content,
         // O payload posterior entra no digest minimizado do evento
         // assinado: ids + versões das habilidades exibidas, ids +
         // versões + categorias das memórias exibidas, as flags de
@@ -502,13 +522,36 @@ impl crate::TinaApp {
     /// Funcionário suspenso, sem credencial ou sem perfil aprovado
     /// não executa nada — a recusa fica registrada.
     pub async fn owner_run_employee(&self, employee: &str, task: &str) -> Result<EmployeeRun> {
+        match self
+            .owner_run_employee_with_review(employee, task, false)
+            .await?
+        {
+            EmployeeRunOutcome::Delivered(run) => Ok(run),
+            EmployeeRunOutcome::AwaitingReview { .. } => Err(TinaError::Other(
+                "execução sem revisão retornou aguardando revisão".into(),
+            )),
+        }
+    }
+
+    /// Executa uma tarefa experimental podendo exigir a revisão do
+    /// responsável antes da entrega (issue #158).
+    ///
+    /// Com `require_review`, o resultado bem-sucedido fica retido e
+    /// o retorno é apenas o recibo de aguardando revisão — a
+    /// resposta é entregue na aprovação, na tela de supervisão.
+    pub async fn owner_run_employee_with_review(
+        &self,
+        employee: &str,
+        task: &str,
+        require_review: bool,
+    ) -> Result<EmployeeRunOutcome> {
         self.require_owner(Operation::Write)?;
         if task.trim().is_empty() || task.len() > 4000 {
             return Err(TinaError::Validation("tarefa vazia ou extensa".into()));
         }
         #[cfg(not(windows))]
         {
-            let _ = employee;
+            let _ = (employee, require_review);
             return Err(TinaError::Inference("cofre NVIDIA requer Windows".into()));
         }
         #[cfg(windows)]
@@ -545,9 +588,10 @@ impl crate::TinaApp {
                     super::nvidia_evaluation::complete(&client, &key, payload).await
                 }
             };
-            self.run_employee_with(
+            self.run_employee_with_review(
                 employee,
                 task,
+                require_review,
                 &super::agent_execution::VaultAuditRecorder,
                 complete,
             )
@@ -566,14 +610,41 @@ impl crate::TinaApp {
         employee: &str,
         task: &str,
         recorder: &dyn super::agent_execution::AuditEventRecorder,
-        mut complete: F,
+        complete: F,
     ) -> Result<EmployeeRun>
     where
         F: FnMut(Value) -> Fut,
         Fut: std::future::Future<Output = Result<(Value, u64)>>,
     {
+        match self
+            .run_employee_with_review(employee, task, false, recorder, complete)
+            .await?
+        {
+            EmployeeRunOutcome::Delivered(run) => Ok(run),
+            EmployeeRunOutcome::AwaitingReview { .. } => Err(TinaError::Other(
+                "execução sem revisão retornou aguardando revisão".into(),
+            )),
+        }
+    }
+
+    /// Núcleo com o gate de revisão do responsável (issue #158):
+    /// com `require_review`, o sucesso retorna o recibo de
+    /// aguardando revisão e a resposta fica retida até a decisão.
+    pub(crate) async fn run_employee_with_review<F, Fut>(
+        &self,
+        employee: &str,
+        task: &str,
+        require_review: bool,
+        recorder: &dyn super::agent_execution::AuditEventRecorder,
+        mut complete: F,
+    ) -> Result<EmployeeRunOutcome>
+    where
+        F: FnMut(Value) -> Fut,
+        Fut: std::future::Future<Output = Result<(Value, u64)>>,
+    {
         use super::agent_execution::{
-            execute_employee_work, record_execution_denial, ExecutionRequest, WorkOutput,
+            execute_employee_work, record_execution_denial, ExecutionOutcome, ExecutionRequest,
+            WorkOutput,
         };
 
         let marker = self.owner_access.session_marker()?;
@@ -621,6 +692,7 @@ impl crate::TinaApp {
                     model_id: "sem-modelo-aprovado".into(),
                     model_version: "0".into(),
                     payload_before: Some(json!({"task": task})),
+                    require_review,
                 };
                 record_execution_denial(
                     pool,
@@ -647,9 +719,10 @@ impl crate::TinaApp {
             model_id: model.clone(),
             model_version: profile.revision.to_string(),
             payload_before: Some(json!({"task": task})),
+            require_review,
         };
 
-        let (run, _receipt) = execute_employee_work(
+        let outcome = execute_employee_work(
             pool,
             installation,
             owner_id,
@@ -659,6 +732,11 @@ impl crate::TinaApp {
             run_work(self, employee, task, &profile, marker, &mut complete),
         )
         .await?;
-        Ok(run)
+        Ok(match outcome {
+            ExecutionOutcome::Delivered { value, .. } => EmployeeRunOutcome::Delivered(value),
+            ExecutionOutcome::AwaitingReview { review_id, .. } => {
+                EmployeeRunOutcome::AwaitingReview { review_id }
+            }
+        })
     }
 }

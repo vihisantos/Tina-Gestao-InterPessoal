@@ -458,6 +458,122 @@ export function shortId(value: string | null): string {
   return value.length > 12 ? `${value.slice(0, 8)}…` : value;
 }
 
+/**
+ * Revisão de execução ativa (issue #158): resultado retido
+ * aguardando a decisão do responsável. O conteúdo é o resultado da
+ * execução, exibido ao proprietário para ele decidir sabendo o que
+ * aprova.
+ */
+export type ExecutionReview = {
+  reviewId: string;
+  employeeId: string;
+  taskId: string;
+  delegationId: string | null;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  modelId: string;
+  content: unknown;
+  state: 'pending' | 'deciding';
+  createdAt: string;
+};
+
+/** Resultado de uma decisão de revisão: conteúdo só na aprovação. */
+export type ReviewDecision = {
+  reviewId: string;
+  state: 'approved' | 'rejected';
+  auditEventId: string | null;
+  deliveredContent: unknown;
+};
+
+/** Linha da fila de aprovação do Comando Central. */
+export type SupervisionQueueEntry = {
+  employeeId: string;
+  employeeName: string;
+  companyName: string;
+  stateSince: string;
+  reviewId: string | null;
+  reviewAction: string | null;
+};
+
+/** Quadro de supervisão do Comando Central (issue #158). */
+export type SupervisionCentralMetrics = {
+  available: number;
+  working: number;
+  awaitingApproval: number;
+  suspended: number;
+  terminated: number;
+  totalEmployees: number;
+  pendingReviews: number;
+  queue: SupervisionQueueEntry[];
+};
+
+/** Revisão ativa do funcionário indexada por funcionário. */
+export function reviewByEmployee(
+  reviews: ExecutionReview[]
+): Map<string, ExecutionReview> {
+  return new Map(reviews.map((review) => [review.employeeId, review]));
+}
+
+/**
+ * Texto do conteúdo retido para exibição ao proprietário: a
+ * resposta da execução quando houver (`answer`), senão o JSON
+ * formatado. Nunca inventa texto: conteúdo ilegível vira JSON.
+ */
+export function reviewContentText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (content && typeof content === 'object') {
+    const answer = (content as { answer?: unknown }).answer;
+    if (typeof answer === 'string' && answer.trim()) return answer;
+  }
+  try {
+    return JSON.stringify(content, null, 2) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** Pares rótulo/valor do quadro de supervisão do Comando Central. */
+export function supervisionCentralSummary(
+  metrics: SupervisionCentralMetrics
+): { label: string; value: number }[] {
+  return [
+    { label: 'Disponíveis', value: metrics.available },
+    { label: 'Trabalhando', value: metrics.working },
+    { label: 'Aguardando aprovação', value: metrics.awaitingApproval },
+    { label: 'Suspensos', value: metrics.suspended },
+    { label: 'Desligados', value: metrics.terminated },
+    { label: 'Resultados aguardando revisão', value: metrics.pendingReviews }
+  ];
+}
+
+/** Revisões ativas da empresa, da mais antiga à mais nova. */
+export function listCompanyExecutionReviews(
+  companyId: string
+): Promise<ExecutionReview[]> {
+  return invoke<ExecutionReview[]>('list_company_execution_reviews', { companyId });
+}
+
+/**
+ * Decide uma revisão pendente: aprovação entrega o conteúdo retido
+ * (devolvido em `deliveredContent`); recusa não devolve conteúdo.
+ */
+export function decideExecutionReview(
+  reviewId: string,
+  approve: boolean,
+  reason: string
+): Promise<ReviewDecision> {
+  return invoke<ReviewDecision>('decide_execution_review', {
+    reviewId,
+    request: { approve, reason }
+  });
+}
+
+/** Quadro de supervisão da instalação para o Comando Central. */
+export function supervisionCentralMetrics(): Promise<SupervisionCentralMetrics> {
+  return invoke<SupervisionCentralMetrics>('supervision_central_metrics');
+}
+
 /** Empresas da instalação, pelo command já existente. */
 export function listCompanies(): Promise<CompanyOption[]> {
   return invoke<CompanyOption[]>('list_companies');

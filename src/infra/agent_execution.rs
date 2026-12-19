@@ -24,11 +24,16 @@
 //!    funcionário for bloqueado durante a execução — suspenso,
 //!    desligado, inativo ou aguardando aprovação do responsável —
 //!    o resultado é descartado e a falha é registrada: trabalho de
-//!    funcionário bloqueado nunca é aceito como executado, e
-//!    resultado aguardando aprovação só é entregue após a decisão
-//!    do responsável (fluxo de aprovação é follow-up da #61; até
-//!    lá, o descarte com registro é o comportamento seguro).
-//! 4. **Evento de auditoria assinado (#56)**: sucesso registra
+//!    funcionário bloqueado nunca é aceito como executado.
+//! 4. **Gate de revisão do responsável (#158)**: com
+//!    `require_review`, o trabalho bem-sucedido transiciona
+//!    `working` → `awaiting_approval` e o conteúdo entregável fica
+//!    retido de forma durável (`employee_execution_reviews`), sem
+//!    evento `executed` e sem entrega ao chamador — o retorno é um
+//!    recibo de aguardando revisão. A decisão do responsável
+//!    ([`crate::infra::execution_review`]) grava o evento assinado
+//!    e só então entrega (aprovação) ou descarta (recusa).
+//! 5. **Evento de auditoria assinado (#56)**: sucesso registra
 //!    `executed`; bloqueio por estado ou permissão registra
 //!    `denied`; falha de execução registra `failed` — sempre com
 //!    solicitante, delegante, revisor (responsável resolvido),
@@ -401,6 +406,14 @@ pub struct ExecutionRequest {
     pub model_version: String,
     /// Payload anterior à execução (minimizado antes do digest).
     pub payload_before: Option<Value>,
+    /// Exige revisão do responsável antes da entrega (issue #158).
+    ///
+    /// Com `true`, o trabalho bem-sucedido termina em
+    /// `awaiting_approval` com o conteúdo retido de forma durável,
+    /// sem evento `executed` e sem entrega ao chamador. O padrão
+    /// (`false`) mantém o comportamento atual: entrega imediata com
+    /// evento `executed`.
+    pub require_review: bool,
 }
 
 /// Resultado do trabalho executado, com o payload posterior para o
@@ -410,6 +423,35 @@ pub struct WorkOutput<T> {
     pub value: T,
     /// Payload posterior à execução (minimizado antes do digest).
     pub payload_after: Option<Value>,
+    /// Conteúdo entregável retido quando a execução exige revisão
+    /// (issue #158): o JSON que a decisão de aprovação entrega ao
+    /// responsável. Obrigatório com `require_review` — sem ele, o
+    /// gateway reprova a execução em vez de reter um resultado que
+    /// não poderia ser entregue depois. Sem revisão, é ignorado.
+    pub retained_content: Option<Value>,
+}
+
+/// Desfecho de uma execução auditada.
+#[derive(Debug)]
+pub enum ExecutionOutcome<T> {
+    /// Trabalho entregue ao chamador, com o evento `executed`
+    /// gravado.
+    Delivered {
+        /// Valor produzido pelo trabalho.
+        value: T,
+        /// Recibo da execução auditada.
+        receipt: ExecutionReceipt,
+    },
+    /// Trabalho bem-sucedido aguardando a revisão do responsável
+    /// (issue #158): nenhum evento `executed` foi gravado e o
+    /// conteúdo retido só é entregue após a aprovação.
+    AwaitingReview {
+        /// Revisão pendente criada para esta execução.
+        review_id: String,
+        /// Responsável resolvido pela cadeia de supervisão; `None`
+        /// significa responsabilidade do proprietário.
+        responsible_employee_id: Option<String>,
+    },
 }
 
 /// Recibo de uma execução auditada.
@@ -468,6 +510,28 @@ fn build_input(
     reason: Option<&str>,
     payload_after: Option<&Value>,
 ) -> AuditEventInput {
+    build_input_with_digest(
+        request,
+        reviewer_id,
+        outcome,
+        reason,
+        minimized_digest(request.payload_before.as_ref(), payload_after),
+    )
+}
+
+/// Monta o evento assinado com um digest de payload já calculado.
+///
+/// A decisão de revisão (issue #158) usa o digest gravado na
+/// retenção: o evento da decisão carrega exatamente o digest
+/// antes/depois da execução original, sem depender de payloads em
+/// memória após um reinício.
+pub(crate) fn build_input_with_digest(
+    request: &ExecutionRequest,
+    reviewer_id: &str,
+    outcome: &str,
+    reason: Option<&str>,
+    payload_digest: [u8; 32],
+) -> AuditEventInput {
     AuditEventInput {
         task_id: request.task_id.clone(),
         requester_id: request.requester_id.clone(),
@@ -481,8 +545,27 @@ fn build_input(
         model_id: request.model_id.clone(),
         model_version: request.model_version.clone(),
         occurred_at: now_utc(),
-        payload_digest: minimized_digest(request.payload_before.as_ref(), payload_after),
+        payload_digest,
     }
+}
+
+/// Digest em hex minúsculo, o formato persistido nas revisões.
+pub(crate) fn digest_hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Recupera um digest persistido em hex; formato inválido é
+/// rejeitado (a entrega nunca confia num digest ilegível).
+pub(crate) fn digest_from_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for (index, pair) in hex.as_bytes().chunks(2).enumerate() {
+        let text = std::str::from_utf8(pair).ok()?;
+        digest[index] = u8::from_str_radix(text, 16).ok()?;
+    }
+    Some(digest)
 }
 
 /// Registra na trilha organizacional um desfecho que não pôde ser
@@ -495,7 +578,7 @@ fn build_input(
 /// `denied` — a execução não foi aceita nem entregue — e preserva
 /// o resultado assinado pretendido (`denied`/`failed`/`executed`)
 /// em `signed_outcome` nos metadados, sem migration nova.
-async fn record_execution_organizational(
+pub(crate) async fn record_execution_organizational(
     pool: &SqlitePool,
     installation_id: &str,
     employee_id: &str,
@@ -538,7 +621,7 @@ async fn record_execution_organizational(
 /// `failed` falhar — sem este fallback, nenhum rastro restaria.
 /// A falha nunca converte o desfecho em permissão.
 #[allow(clippy::too_many_arguments)]
-async fn record_outcome_with_fallback(
+pub(crate) async fn record_outcome_with_fallback(
     pool: &SqlitePool,
     installation_id: &str,
     employee_id: &str,
@@ -550,7 +633,39 @@ async fn record_outcome_with_fallback(
     payload_after: Option<&Value>,
     recorder: &dyn AuditEventRecorder,
 ) -> Result<SignedAuditEvent> {
-    let input = build_input(request, reviewer_id, outcome, reason, payload_after);
+    let digest = minimized_digest(request.payload_before.as_ref(), payload_after);
+    record_outcome_with_digest(
+        pool,
+        installation_id,
+        employee_id,
+        credential_id,
+        request,
+        reviewer_id,
+        outcome,
+        reason,
+        digest,
+        recorder,
+    )
+    .await
+}
+
+/// Como [`record_outcome_with_fallback`], com o digest de payload já
+/// calculado — a decisão de revisão (issue #158) grava o evento com
+/// o digest persistido na retenção.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_outcome_with_digest(
+    pool: &SqlitePool,
+    installation_id: &str,
+    employee_id: &str,
+    credential_id: &str,
+    request: &ExecutionRequest,
+    reviewer_id: &str,
+    outcome: &str,
+    reason: Option<&str>,
+    payload_digest: [u8; 32],
+    recorder: &dyn AuditEventRecorder,
+) -> Result<SignedAuditEvent> {
+    let input = build_input_with_digest(request, reviewer_id, outcome, reason, payload_digest);
     match recorder
         .record(pool, installation_id, credential_id, input)
         .await
@@ -667,6 +782,11 @@ pub async fn record_execution_denial(
 /// da transição para `working` — funcionário bloqueado não executa
 /// nada e a recusa fica registrada. O futuro `work` é preguiçoso:
 /// criá-lo não executa efeito algum antes do gate.
+///
+/// Com `request.require_review` (issue #158), o sucesso retorna
+/// [`ExecutionOutcome::AwaitingReview`]: o funcionário fica em
+/// `awaiting_approval`, o conteúdo retido é persistido e nenhum
+/// evento `executed` é gravado até a decisão do responsável.
 pub async fn execute_employee_work<T, Fut>(
     pool: &SqlitePool,
     installation_id: &str,
@@ -675,7 +795,7 @@ pub async fn execute_employee_work<T, Fut>(
     request: ExecutionRequest,
     recorder: &dyn AuditEventRecorder,
     work: Fut,
-) -> Result<(T, ExecutionReceipt)>
+) -> Result<ExecutionOutcome<T>>
 where
     Fut: Future<Output = Result<WorkOutput<T>>>,
 {
@@ -821,6 +941,107 @@ where
     };
 
     match outcome {
+        Ok(output) if !blocked_during && request.require_review => {
+            // Gate de revisão (issue #158): transição para
+            // `awaiting_approval` e retenção durável do conteúdo na
+            // mesma transação — ou os dois pousam, ou nenhum. Sem
+            // conteúdo retido entregável, a execução é reprovada
+            // (fail-closed): reter um resultado que a aprovação não
+            // poderia entregar seria uma entrega vazia.
+            let retained = match output.retained_content.clone() {
+                Some(content) => content,
+                None => {
+                    let error = TinaError::Validation(
+                        "execução com revisão exige conteúdo retido entregável".into(),
+                    );
+                    if let Ok(snapshot) = &after {
+                        if snapshot.state == OperationalState::Working {
+                            let _ = service
+                                .transition(
+                                    employee_id,
+                                    &company_id,
+                                    OperationalState::Available,
+                                    TransitionOrigin::Executor,
+                                    &format!("Execução encerrada com falha: {}", request.action),
+                                    Some(employee_id),
+                                    request.delegation_id.as_deref(),
+                                )
+                                .await;
+                        }
+                    }
+                    let _ = record_outcome_with_fallback(
+                        pool,
+                        installation_id,
+                        employee_id,
+                        credential_id,
+                        &request,
+                        &reviewer_id,
+                        "failed",
+                        Some(&error.to_string()),
+                        output.payload_after.as_ref(),
+                        recorder,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+            let review_id = match crate::infra::execution_review::retain_for_review(
+                pool,
+                installation_id,
+                &company_id,
+                employee_id,
+                &request,
+                &retained,
+                output.payload_after.as_ref(),
+            )
+            .await
+            {
+                Ok(review_id) => review_id,
+                Err(error) => {
+                    // Retenção falhou: nada foi entregue e nenhum
+                    // evento `executed` existe. Encerra a execução
+                    // como falha registrada, sem deixar o funcionário
+                    // preso em `working` por esta execução.
+                    if let Ok(snapshot) = service.current_state(employee_id, &company_id).await {
+                        if snapshot.state == OperationalState::Working {
+                            let _ = service
+                                .transition(
+                                    employee_id,
+                                    &company_id,
+                                    OperationalState::Available,
+                                    TransitionOrigin::Executor,
+                                    &format!("Execução encerrada com falha: {}", request.action),
+                                    Some(employee_id),
+                                    request.delegation_id.as_deref(),
+                                )
+                                .await;
+                        }
+                    }
+                    let _ = record_outcome_with_fallback(
+                        pool,
+                        installation_id,
+                        employee_id,
+                        credential_id,
+                        &request,
+                        &reviewer_id,
+                        "failed",
+                        Some(&format!(
+                            "retenção para revisão falhou; resultado não entregue: {error}"
+                        )),
+                        output.payload_after.as_ref(),
+                        recorder,
+                    )
+                    .await;
+                    return Err(TinaError::Other(format!(
+                        "trabalho executado, mas a retenção para revisão falhou; resultado não entregue: {error}"
+                    )));
+                }
+            };
+            Ok(ExecutionOutcome::AwaitingReview {
+                review_id,
+                responsible_employee_id: responsibility.responsible_employee_id,
+            })
+        }
         Ok(output) if !blocked_during => {
             if let Ok(snapshot) = &after {
                 if snapshot.state == OperationalState::Working {
@@ -879,14 +1100,14 @@ where
                     "trabalho executado, mas o evento de auditoria não foi gravado; resultado retido: {error}"
                 ))
             })?;
-            Ok((
-                output.value,
-                ExecutionReceipt {
+            Ok(ExecutionOutcome::Delivered {
+                value: output.value,
+                receipt: ExecutionReceipt {
                     event_id: event.id,
                     outcome: "executed".into(),
                     responsible_employee_id: responsibility.responsible_employee_id,
                 },
-            ))
+            })
         }
         Ok(_) => {
             let state_label = after

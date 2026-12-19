@@ -8,26 +8,34 @@ import {
   auditResourceLabel,
   canTransition,
   currentDelegationLink,
+  decideExecutionReview,
   employeeOperationalHistory,
   employeeResponsibility,
   hasVisibleContent,
   isValidTransitionReason,
   listAgentAuditEvents,
+  listCompanyExecutionReviews,
   listCompanyOperationalStates,
   presenceRows,
   presenceTone,
   responsibleLabel,
+  reviewByEmployee,
+  reviewContentText,
   supervisionActions,
+  supervisionCentralMetrics,
+  supervisionCentralSummary,
   transitionActorLabel,
   transitionEmployeeState,
   transitionResponsibleLabel,
   verificationMessage,
   verifyAgentAuditHistory,
   type AuditEventRecord,
+  type ExecutionReview,
   type OperationalSnapshot,
   type OperationalState,
   type OperationalTransition,
-  type Responsibility
+  type Responsibility,
+  type SupervisionCentralMetrics
 } from '../src/lib/supervision';
 import type { EmployeeDirectoryEntry } from '../src/lib/personnel';
 
@@ -390,5 +398,81 @@ describe('commands de auditoria', () => {
     expect(invokeMock).toHaveBeenCalledWith('verify_agent_audit_history', {
       employeeId: 'emp-1'
     });
+  });
+});
+
+describe('revisão de execução (issue #158)', () => {
+  function review(overrides: Partial<ExecutionReview>): ExecutionReview {
+    return {
+      reviewId: 'rev-1',
+      employeeId: 'emp-1',
+      taskId: 'task-1',
+      delegationId: null,
+      action: 'experimental_run',
+      resourceType: 'employee',
+      resourceId: 'emp-1',
+      modelId: 'nvidia/modelo',
+      content: { answer: 'Relatório pronto.' },
+      state: 'pending',
+      createdAt: '2026-12-18 10:00:00',
+      ...overrides
+    };
+  }
+
+  it('indexa revisões ativas por funcionário', () => {
+    const byEmployee = reviewByEmployee([
+      review({}),
+      review({ reviewId: 'rev-2', employeeId: 'emp-2' })
+    ]);
+    expect(byEmployee.get('emp-1')?.reviewId).toBe('rev-1');
+    expect(byEmployee.get('emp-2')?.reviewId).toBe('rev-2');
+    expect(byEmployee.get('emp-3')).toBeUndefined();
+  });
+
+  it('exibe a resposta retida e cai para JSON sem inventar texto', () => {
+    expect(reviewContentText({ answer: 'Relatório pronto.' })).toBe('Relatório pronto.');
+    expect(reviewContentText('texto direto')).toBe('texto direto');
+    expect(reviewContentText({ itens: [1, 2] })).toContain('"itens"');
+    expect(reviewContentText({ answer: '   ' })).toContain('answer');
+  });
+
+  it('resume o quadro de supervisão do Comando Central', () => {
+    const metrics: SupervisionCentralMetrics = {
+      available: 3,
+      working: 1,
+      awaitingApproval: 2,
+      suspended: 1,
+      terminated: 1,
+      totalEmployees: 8,
+      pendingReviews: 2,
+      queue: []
+    };
+    expect(supervisionCentralSummary(metrics)).toEqual([
+      { label: 'Disponíveis', value: 3 },
+      { label: 'Trabalhando', value: 1 },
+      { label: 'Aguardando aprovação', value: 2 },
+      { label: 'Suspensos', value: 1 },
+      { label: 'Desligados', value: 1 },
+      { label: 'Resultados aguardando revisão', value: 2 }
+    ]);
+  });
+
+  it('decide e lista revisões pelos commands próprios', async () => {
+    await listCompanyExecutionReviews('comp-1');
+    expect(invokeMock).toHaveBeenCalledWith('list_company_execution_reviews', {
+      companyId: 'comp-1'
+    });
+    await decideExecutionReview('rev-1', true, 'Revisei e está de acordo');
+    expect(invokeMock).toHaveBeenCalledWith('decide_execution_review', {
+      reviewId: 'rev-1',
+      request: { approve: true, reason: 'Revisei e está de acordo' }
+    });
+    await decideExecutionReview('rev-1', false, 'Faltou a fonte dos números');
+    expect(invokeMock).toHaveBeenCalledWith('decide_execution_review', {
+      reviewId: 'rev-1',
+      request: { approve: false, reason: 'Faltou a fonte dos números' }
+    });
+    await supervisionCentralMetrics();
+    expect(invokeMock).toHaveBeenCalledWith('supervision_central_metrics');
   });
 });

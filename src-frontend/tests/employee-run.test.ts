@@ -33,7 +33,7 @@ beforeEach(() => {
   invokeMock.mockReset();
   invokeMock.mockImplementation((command: string) => {
     if (command === 'chat_approve_agent_model') return Promise.resolve(profile);
-    if (command === 'run_employee') return Promise.resolve(runResult);
+    if (command === 'run_employee') return Promise.resolve({ status: 'delivered', run: runResult });
     return Promise.resolve(undefined);
   });
 });
@@ -77,7 +77,8 @@ describe('EmployeeRun', () => {
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith('run_employee', {
         employeeId: 'emp-1',
-        task: 'Liste os cargos'
+        task: 'Liste os cargos',
+        requireReview: false
       })
     );
     await waitFor(() => expect(view.getByText(/Modelo: nvidia\/modelo-aprovado/)).toBeTruthy());
@@ -102,10 +103,13 @@ describe('EmployeeRun', () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === 'run_employee') {
         return Promise.resolve({
-          ...runResult,
-          memories: [{ memory_id: 'mem-1', version: 2, category: 'preference' }],
-          memories_truncated: true,
-          memories_total: 21
+          status: 'delivered',
+          run: {
+            ...runResult,
+            memories: [{ memory_id: 'mem-1', version: 2, category: 'preference' }],
+            memories_truncated: true,
+            memories_total: 21
+          }
         });
       }
       return Promise.resolve(undefined);
@@ -118,6 +122,31 @@ describe('EmployeeRun', () => {
       expect(view.getByText(/Memórias utilizadas: Preferência \(versão 2\)/)).toBeTruthy()
     );
     expect(view.getByText(/o modelo viu 1 de 21 memórias vigentes/)).toBeTruthy();
+  });
+
+  it('com revisão exigida, mostra o recibo de aguardando revisão sem a resposta', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'run_employee') {
+        return Promise.resolve({ status: 'awaitingReview', reviewId: 'rev-1' });
+      }
+      return Promise.resolve(undefined);
+    });
+    const view = render(EmployeeRun, props());
+    await fireEvent.input(view.getByLabelText('Instrução'), { target: { value: 'Prepare o relatório' } });
+    await fireEvent.click(view.getByLabelText(/Exigir revisão do responsável/));
+    await fireEvent.click(view.getByRole('button', { name: 'Executar tarefa' }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('run_employee', {
+        employeeId: 'emp-1',
+        task: 'Prepare o relatório',
+        requireReview: true
+      })
+    );
+    await waitFor(() =>
+      expect(view.getByText(/Resultado aguardando revisão/)).toBeTruthy()
+    );
+    expect(view.queryByText(/Cargos listados/)).toBeNull();
   });
 
   it('não envia aprovação sem o contexto organizacional completo', async () => {

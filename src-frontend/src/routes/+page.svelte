@@ -18,6 +18,13 @@
     performanceCentralMetrics,
     type PerformanceCentralMetrics
   } from '$lib/performance';
+  import {
+    STATE_LABELS,
+    formatInstant,
+    supervisionCentralMetrics,
+    supervisionCentralSummary,
+    type SupervisionCentralMetrics
+  } from '$lib/supervision';
 
   type BootstrapInfo = {
     version: string;
@@ -72,14 +79,24 @@
   let centralLoading = $state(false);
   let centralError = $state('');
 
+  // Comando Central: quadro de supervisão da equipe (issue #158).
+  let supervisionMetrics = $state<SupervisionCentralMetrics | null>(null);
+  let supervisionError = $state('');
+
   async function loadCentral() {
     if (!ownerStatus?.unlocked || centralLoading) return;
     centralLoading = true;
     centralError = '';
+    supervisionError = '';
     try {
       centralMetrics = await performanceCentralMetrics();
     } catch (cause) {
       centralError = String(cause);
+    }
+    try {
+      supervisionMetrics = await supervisionCentralMetrics();
+    } catch (cause) {
+      supervisionError = String(cause);
     } finally {
       centralLoading = false;
     }
@@ -302,6 +319,7 @@
     cancelling = false; retryMessageId = ''; runId = ''; renaming = false; renameDraft = '';
     chatError = ''; info = null; ownerPassword = ''; ownerConfirm = ''; pendingSend = null;
     centralMetrics = null; centralLoading = false; centralError = '';
+    supervisionMetrics = null; supervisionError = '';
     view = 'chat';
   }
 
@@ -661,6 +679,54 @@
               {/if}
               <p class="detail">
                 <a class="central-link" href="/admin/performance">Abrir avaliações profissionais</a>
+              </p>
+            {/if}
+          </Card>
+          <Card title="Supervisão da equipe">
+            {#snippet badge()}
+              <Badge tone={supervisionMetrics && supervisionMetrics.pendingReviews > 0 ? 'ok' : 'default'}>
+                {supervisionMetrics ? `${supervisionMetrics.pendingReviews} resultado(s) aguardando revisão` : '…'}
+              </Badge>
+            {/snippet}
+            <p class="detail">
+              Presença operacional da equipe e fila aguardando aprovação, derivadas dos
+              registros reais de estado. Resultados retidos só são entregues após a sua
+              decisão na tela de supervisão.
+            </p>
+            {#if centralLoading}
+              <p class="detail">Carregando supervisão…</p>
+            {:else if supervisionError}
+              <p class="error" role="alert">Não foi possível carregar a supervisão: {supervisionError}</p>
+              <Button onclick={() => void loadCentral()}>Tentar novamente</Button>
+            {:else if supervisionMetrics}
+              <div class="central-metrics">
+                {#each supervisionCentralSummary(supervisionMetrics) as item (item.label)}
+                  <div class="central-metric">
+                    <span class="central-value">{item.value}</span>
+                    <span class="central-label">{item.label}</span>
+                  </div>
+                {/each}
+              </div>
+              {#if supervisionMetrics.queue.length === 0}
+                <p class="detail">Ninguém aguardando aprovação agora.</p>
+              {:else}
+                <ul class="central-employees">
+                  {#each supervisionMetrics.queue as entry (entry.employeeId)}
+                    <li>
+                      <span class="central-employee-name">{entry.employeeName}</span>
+                      <span class="central-employee-meta">{entry.companyName}</span>
+                      <span class="central-employee-meta">
+                        {STATE_LABELS.awaiting_approval} desde {formatInstant(entry.stateSince)}
+                        {#if entry.reviewId}
+                          · resultado aguardando revisão
+                        {/if}
+                      </span>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+              <p class="detail">
+                <a class="central-link" href="/admin/supervision">Abrir supervisão e estados</a>
               </p>
             {/if}
           </Card>

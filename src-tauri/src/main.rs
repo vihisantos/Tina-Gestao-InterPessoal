@@ -151,6 +151,19 @@ fn chat_delete_key(app: State<'_, TinaApp>) -> Result<(), String> {
     app.owner_delete_nvidia_key().map_err(|e| e.to_string())
 }
 
+/// Resumo de pendências reais da abertura do chat (issue #21):
+/// contagens das filas aguardando o proprietário, com sessão e
+/// instalação resolvidas no backend. Nenhum conteúdo retido de
+/// revisão atravessa este IPC.
+#[tauri::command]
+async fn chat_pending_summary(
+    app: State<'_, TinaApp>,
+) -> Result<tina::infra::chat::ChatPendingSummary, String> {
+    app.owner_chat_pending_summary()
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn chat_limits(app: State<'_, TinaApp>) -> Result<tina::infra::chat::ChatLimits, String> {
     app.require_owner(tina::core::authorization::Operation::Read)
@@ -569,6 +582,7 @@ fn main() {
             chat_cancel_proposal,
             chat_cancel,
             chat_limits,
+            chat_pending_summary,
             chat_approve_agent_model,
             chat_employee_approved_model,
             chat_open_link,

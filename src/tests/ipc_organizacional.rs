@@ -579,3 +579,300 @@ async fn cancelamento_e_resumo_de_propostas_sanitizam_erros() {
     drop(app);
     cleanup_test_db(&path_str);
 }
+
+// ---------------------------------------------------------------------------
+// Correção do finding C da reauditoria da PR #168
+// ---------------------------------------------------------------------------
+
+/// Finding C: escritas de funcionário não atravessam a instalação.
+/// Com uma segunda instalação real no mesmo banco, cada escrita de
+/// funcionário com alvo, cargo ou superior estrangeiro falha com
+/// exatamente a mesma mensagem IPC do caso inexistente e não altera
+/// o registro estrangeiro; as escritas legítimas na própria
+/// instalação seguem funcionando.
+#[tokio::test]
+async fn escritas_de_funcionario_nao_atravessam_instalacao() {
+    use crate::core::employee::EmployeeStatus;
+    use crate::infra::{
+        CompanyRepository, DepartmentRepository, EmployeeRepository, InstallationRepository,
+        PositionRepository,
+    };
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-ipc-org-escrita-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let app = crate::TinaApp::initialize_at(&path, "ipc-escrita-inst-1", "owner-escrita-1")
+        .await
+        .expect("initialize app");
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    // Instalação 1 (a da sessão): cadeia própria pelo caminho do dono.
+    let comp1 = app
+        .owner_create_company("Empresa Escrita 1")
+        .await
+        .expect("comp1");
+    let dept1 = app
+        .owner_create_department(&comp1.id, "E1", "Dept Escrita 1", None)
+        .await
+        .expect("dept1");
+    let pos1 = app
+        .owner_create_position(&dept1.id, "Cargo Escrita 1", 1, 100, None)
+        .await
+        .expect("pos1");
+    let pos1b = app
+        .owner_create_position(&dept1.id, "Cargo Escrita 1B", 2, 200, None)
+        .await
+        .expect("pos1b");
+    let sup1 = app
+        .owner_create_employee(&pos1.id, "Superior Escrita 1", None, None)
+        .await
+        .expect("sup1");
+    let emp1 = app
+        .owner_create_employee(&pos1.id, "Funcionário Escrita 1", Some("Resp 1"), None)
+        .await
+        .expect("emp1");
+
+    // Instalação 2 real no mesmo banco, com cadeia completa, criada
+    // pelos repositórios (fora da sessão da instalação 1).
+    let (inst2_id, comp2_id, pos2_id, emp2_id) = {
+        let db = app
+            .owner_database(Operation::Write)
+            .expect("owner database");
+        let pool = db.pool();
+        let inst2 = InstallationRepository::new(pool)
+            .create("Instalação Escrita 2", "owner-escrita-2")
+            .await
+            .expect("inst2");
+        let comp2 = CompanyRepository::new(pool)
+            .create(&inst2.id, "Empresa Escrita 2")
+            .await
+            .expect("comp2");
+        let dept2 = DepartmentRepository::new(pool)
+            .create(&comp2.id, "E2", "Dept Escrita 2", None)
+            .await
+            .expect("dept2");
+        let pos2 = PositionRepository::new(pool)
+            .create(&dept2.id, "Cargo Escrita 2", 1, 100, None)
+            .await
+            .expect("pos2");
+        let emp2 = EmployeeRepository::new(pool)
+            .create(&pos2.id, "Funcionário Escrita 2", Some("Resp 2"), None)
+            .await
+            .expect("emp2");
+        (inst2.id, comp2.id, pos2.id, emp2.id)
+    };
+    assert_ne!(inst2_id, "ipc-escrita-inst-1");
+
+    let inexistente = "registro-inexistente";
+
+    // Criação com cargo estrangeiro == cargo inexistente.
+    let create_foreign_pos = app
+        .owner_create_employee(&pos2_id, "Invasor", None, None)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let create_missing_pos = app
+        .owner_create_employee(inexistente, "Invasor", None, None)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(create_foreign_pos, create_missing_pos);
+    assert_sem_detalhe_interno(&create_foreign_pos);
+
+    // Criação com superior estrangeiro == superior inexistente.
+    let create_foreign_sup = app
+        .owner_create_employee(&pos1.id, "Invasor", None, Some(&emp2_id))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let create_missing_sup = app
+        .owner_create_employee(&pos1.id, "Invasor", None, Some(inexistente))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(create_foreign_sup, create_missing_sup);
+    assert_sem_detalhe_interno(&create_foreign_sup);
+
+    // Atualizar dados: estrangeiro == inexistente.
+    let info_foreign = app
+        .owner_update_employee_info(&emp2_id, "X", Some("Invadido"))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let info_missing = app
+        .owner_update_employee_info(inexistente, "X", Some("Invadido"))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(info_foreign, info_missing);
+    assert_eq!(info_foreign, "Funcionário não encontrado");
+
+    // Atualizar responsabilidades: estrangeiro == inexistente.
+    let resp_foreign = app
+        .owner_update_employee_responsibilities(&emp2_id, Some("Invadido"))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let resp_missing = app
+        .owner_update_employee_responsibilities(inexistente, Some("Invadido"))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(resp_foreign, resp_missing);
+
+    // Desativar: estrangeiro == inexistente.
+    let deact_foreign = app
+        .owner_deactivate_employee(&emp2_id)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let deact_missing = app
+        .owner_deactivate_employee(inexistente)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(deact_foreign, deact_missing);
+
+    // Reativar: desativa o estrangeiro pela via do repositório e
+    // tenta reativá-lo pela sessão da instalação 1.
+    {
+        let db = app
+            .owner_database(Operation::Write)
+            .expect("owner database");
+        EmployeeRepository::new(db.pool())
+            .deactivate(&emp2_id, &comp2_id)
+            .await
+            .expect("deactivate foreign via repo");
+    }
+    let react_foreign = app
+        .owner_reactivate_employee(&emp2_id)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let react_missing = app
+        .owner_reactivate_employee(inexistente)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(react_foreign, react_missing);
+    {
+        let db = app
+            .owner_database(Operation::Write)
+            .expect("owner database");
+        let emp2 = EmployeeRepository::new(db.pool())
+            .find_by_id(&emp2_id)
+            .await
+            .expect("emp2 still exists");
+        assert_eq!(emp2.status, EmployeeStatus::Inactive);
+        EmployeeRepository::new(db.pool())
+            .reactivate(&emp2_id, &comp2_id)
+            .await
+            .expect("reactivate foreign via repo");
+    }
+
+    // Trocar cargo: funcionário estrangeiro == inexistente, e cargo
+    // estrangeiro == cargo inexistente para funcionário próprio.
+    let pos_foreign_emp = app
+        .owner_change_employee_position(&emp2_id, &pos1.id, None)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let pos_missing_emp = app
+        .owner_change_employee_position(inexistente, &pos1.id, None)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(pos_foreign_emp, pos_missing_emp);
+
+    let pos_foreign_pos = app
+        .owner_change_employee_position(&emp1.id, &pos2_id, None)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let pos_missing_pos = app
+        .owner_change_employee_position(&emp1.id, inexistente, None)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(pos_foreign_pos, pos_missing_pos);
+
+    // Trocar superior: funcionário estrangeiro == inexistente, e
+    // superior estrangeiro == superior inexistente.
+    let sup_foreign_emp = app
+        .owner_update_employee_supervisor(&emp2_id, Some(&sup1.id))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let sup_missing_emp = app
+        .owner_update_employee_supervisor(inexistente, Some(&sup1.id))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(sup_foreign_emp, sup_missing_emp);
+
+    let sup_foreign_sup = app
+        .owner_update_employee_supervisor(&emp1.id, Some(&emp2_id))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let sup_missing_sup = app
+        .owner_update_employee_supervisor(&emp1.id, Some(inexistente))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(sup_foreign_sup, sup_missing_sup);
+
+    // Nenhuma tentativa alterou o registro estrangeiro nem criou
+    // funcionário na empresa da instalação 2.
+    {
+        let db = app
+            .owner_database(Operation::Write)
+            .expect("owner database");
+        let repo = EmployeeRepository::new(db.pool());
+        let emp2 = repo.find_by_id(&emp2_id).await.expect("emp2 final");
+        assert_eq!(emp2.name, "Funcionário Escrita 2");
+        assert_eq!(emp2.responsibilities.as_deref(), Some("Resp 2"));
+        assert_eq!(emp2.supervisor_id, None);
+        assert_eq!(emp2.position_id, pos2_id);
+        assert_eq!(emp2.status, EmployeeStatus::Active);
+        let comp2_employees = repo
+            .list_by_company(&comp2_id, true)
+            .await
+            .expect("list comp2 employees");
+        assert_eq!(comp2_employees.len(), 1);
+    }
+
+    // Escritas legítimas na própria instalação seguem funcionando:
+    // criar com superior próprio, atualizar, trocar cargo e
+    // superior, desativar e reativar.
+    let emp1b = app
+        .owner_create_employee(&pos1.id, "Funcionário Escrita 1B", None, Some(&sup1.id))
+        .await
+        .expect("create own with supervisor");
+    assert_eq!(emp1b.supervisor_id.as_deref(), Some(sup1.id.as_str()));
+    app.owner_update_employee_info(&emp1.id, "Funcionário Escrita 1 Editado", Some("Resp 1B"))
+        .await
+        .expect("update own info");
+    app.owner_update_employee_responsibilities(&emp1.id, Some("Resp 1C"))
+        .await
+        .expect("update own responsibilities");
+    app.owner_change_employee_position(&emp1.id, &pos1b.id, None)
+        .await
+        .expect("change own position");
+    app.owner_update_employee_supervisor(&emp1.id, Some(&sup1.id))
+        .await
+        .expect("update own supervisor");
+    app.owner_deactivate_employee(&emp1.id)
+        .await
+        .expect("deactivate own");
+    app.owner_reactivate_employee(&emp1.id)
+        .await
+        .expect("reactivate own");
+
+    drop(app);
+    cleanup_test_db(&path_str);
+}

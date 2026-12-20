@@ -1573,10 +1573,11 @@ impl TinaApp {
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
             JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
+            WHERE e.id = ? AND c.status = 'active' AND c.installation_id = ?
             "#,
         )
         .bind(employee_id)
+        .bind(installation_id)
         .fetch_optional(self.database.pool())
         .await?;
 
@@ -1637,10 +1638,11 @@ impl TinaApp {
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
             JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
+            WHERE e.id = ? AND c.status = 'active' AND c.installation_id = ?
             "#,
         )
         .bind(employee_id)
+        .bind(installation_id)
         .fetch_optional(self.database.pool())
         .await?;
 
@@ -1677,10 +1679,11 @@ impl TinaApp {
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
             JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
+            WHERE e.id = ? AND c.status = 'active' AND c.installation_id = ?
             "#,
         )
         .bind(employee_id)
+        .bind(installation_id)
         .fetch_optional(self.database.pool())
         .await?;
 
@@ -1712,10 +1715,11 @@ impl TinaApp {
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
             JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
+            WHERE e.id = ? AND c.status = 'active' AND c.installation_id = ?
             "#,
         )
         .bind(employee_id)
+        .bind(installation_id)
         .fetch_optional(self.database.pool())
         .await?;
 
@@ -1763,10 +1767,11 @@ impl TinaApp {
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
             JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ? AND c.status = 'active'
+            WHERE e.id = ? AND c.status = 'active' AND c.installation_id = ?
             "#,
         )
         .bind(employee_id)
+        .bind(&installation_id)
         .fetch_optional(self.database.pool())
         .await?;
 
@@ -1799,10 +1804,11 @@ impl TinaApp {
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
             JOIN companies c ON d.company_id = c.id
-            WHERE e.id = ?
+            WHERE e.id = ? AND c.installation_id = ?
             "#,
         )
         .bind(employee_id)
+        .bind(installation_id)
         .fetch_optional(self.database.pool())
         .await?;
 

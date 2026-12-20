@@ -488,27 +488,347 @@ fn normalize_text(text: &str) -> String {
         .collect()
 }
 
-/// Coleta os termos de um conjunto que aparecem no texto normalizado.
+/// Sufixos de flexão/derivação aceitos depois de um radical.
 ///
-/// Frases casam como trecho do texto; prefixos casam no início de uma
-/// palavra (token alfanumérico), para "imagina" não contar como "imagem".
-fn matched_terms(normalized: &str, phrases: &[&str], prefixes: &[&str]) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    for phrase in phrases {
-        if normalized.contains(phrase) {
-            found.push((*phrase).to_string());
+/// O casamento por radical é controlado: um token só conta quando é o
+/// radical exato ou o radical seguido de um destes sufixos (plural,
+/// gênero, formas verbais e derivações conhecidas em pt-BR/en). Sem
+/// isso, prefixo solto gerava falsos positivos como "fotossíntese"
+/// contando como "foto" (auditoria da PR #166, F1).
+const STEM_SUFFIXES: &[&str] = &[
+    "s",
+    "m",
+    "ns",
+    "mente",
+    "izar",
+    "izando",
+    "izacao",
+    "izado",
+    "izada",
+    "izados",
+    "izadas",
+    "grafia",
+    "grafias",
+    "grafar",
+    "grafico",
+    "grafica",
+    "graficos",
+    "graficas",
+    "grafo",
+    "grafos",
+    "grafando",
+    "grafado",
+    "grafada",
+    "ar",
+    "acao",
+    "acoes",
+    "ado",
+    "ada",
+    "ados",
+    "adas",
+    "ando",
+    "a",
+    "am",
+    "ou",
+    "amento",
+    "amentos",
+    "o",
+    "os",
+    "as",
+    "ista",
+    "istas",
+    "ia",
+    "ias",
+    "ico",
+    "ica",
+    "icos",
+    "icas",
+    "icamente",
+    "cao",
+    "coes",
+    "r",
+    "do",
+    "da",
+    "ndo",
+    "amente",
+    "al",
+    "ais",
+    "ao",
+    "oes",
+    "ativo",
+    "ativa",
+    "ativos",
+    "ativas",
+    "idade",
+    "idades",
+    "e",
+    "es",
+    "er",
+    "ido",
+    "ida",
+    "endo",
+    "em",
+    "ens",
+    "dor",
+    "dora",
+    "dores",
+    "ador",
+    "adora",
+    "ing",
+    "ers",
+    "ed",
+    "graphy",
+    "graphic",
+    "graphics",
+    "processing",
+    "analysis",
+    "analyzer",
+    "analyser",
+    "capture",
+    "reader",
+    "scanner",
+    "scan",
+    "view",
+    "viewer",
+    "ize",
+    "ise",
+    "ization",
+    "isation",
+    "detect",
+    "detection",
+    "recognition",
+];
+
+/// Um token casa com um radical quando é o radical exato ou o radical
+/// seguido de sufixo de flexão/derivação conhecido. Radicais curtos
+/// (menos de 3 letras, como o "de" das frases) só casam exatos.
+fn token_matches_stem(token: &str, stem: &str) -> bool {
+    if token == stem {
+        return true;
+    }
+    if stem.chars().count() < 3 {
+        return false;
+    }
+    token
+        .strip_prefix(stem)
+        .is_some_and(|suffix| STEM_SUFFIXES.contains(&suffix))
+}
+
+/// Tokens de negação em pt-BR (texto já normalizado, sem acentos).
+const NEGATION_TOKENS: &[&str] = &[
+    "nao", "nem", "sem", "nunca", "jamais", "nenhum", "nenhuma", "nenhuns", "nenhumas", "nada",
+    "tampouco",
+];
+
+/// Conectivos de contraste: encerram o alcance de uma negação anterior
+/// ("não é texto, mas imagem" — o termo depois do contraste é positivo).
+const CONTRAST_TOKENS: &[&str] = &["mas", "porem", "contudo", "todavia", "entretanto"];
+
+/// Tokens que podem ligar termos coordenados sob a mesma negação
+/// ("não analisar imagens e fotos" nega os dois termos).
+const COORDINATION_TOKENS: &[&str] = &[
+    "e", "nem", "ou", "o", "a", "os", "as", "um", "uma", "uns", "umas", "de", "do", "da", "dos",
+    "das",
+];
+
+/// Divide o texto normalizado em segmentos de tokens por cláusula
+/// (pontuação de frase e conectivos de contraste), para a janela de
+/// negação não atravessar cláusulas.
+fn token_segments(normalized: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    for clause in normalized.split(|c: char| matches!(c, '.' | ';' | ':' | '!' | '?' | '\n' | '\r'))
+    {
+        let mut current: Vec<String> = Vec::new();
+        for token in clause
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|token| !token.is_empty())
+        {
+            if CONTRAST_TOKENS.contains(&token) {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+            current.push(token.to_string());
+        }
+        if !current.is_empty() {
+            segments.push(current);
         }
     }
-    let tokens: Vec<&str> = normalized
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .collect();
+    segments
+}
+
+struct TermOccurrence {
+    term: String,
+    segment: usize,
+    start: usize,
+    end: usize,
+    negated: bool,
+}
+
+/// Coleta os termos de um conjunto que aparecem no texto normalizado
+/// como sinal positivo.
+///
+/// Frases casam como sequência de tokens (cada token da frase casa com
+/// o token do texto pelo radical controlado); prefixos casam pelo
+/// radical controlado, para "imagina" não contar como "imagem" e
+/// "fotossíntese" não contar como "foto". Uma ocorrência precedida de
+/// negação na mesma cláusula (janela de até 3 tokens, ou coordenação
+/// com um termo já negado) não conta como sinal positivo: "não
+/// analisar imagens nem fotos" não indica necessidade visual.
+fn matched_terms(normalized: &str, phrases: &[&str], prefixes: &[&str]) -> Vec<String> {
+    let segments = token_segments(normalized);
+    let mut occurrences: Vec<TermOccurrence> = Vec::new();
+
+    for phrase in phrases {
+        let phrase_tokens: Vec<&str> = phrase.split_whitespace().collect();
+        if phrase_tokens.is_empty() {
+            continue;
+        }
+        for (segment_index, segment) in segments.iter().enumerate() {
+            if segment.len() < phrase_tokens.len() {
+                continue;
+            }
+            for start in 0..=segment.len() - phrase_tokens.len() {
+                let matches = phrase_tokens
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, phrase_token)| {
+                        token_matches_stem(&segment[start + offset], phrase_token)
+                    });
+                if matches {
+                    occurrences.push(TermOccurrence {
+                        term: (*phrase).to_string(),
+                        segment: segment_index,
+                        start,
+                        end: start + phrase_tokens.len(),
+                        negated: false,
+                    });
+                }
+            }
+        }
+    }
     for prefix in prefixes {
-        if tokens.iter().any(|token| token.starts_with(prefix)) {
-            found.push((*prefix).to_string());
+        for (segment_index, segment) in segments.iter().enumerate() {
+            for (start, token) in segment.iter().enumerate() {
+                if token_matches_stem(token, prefix) {
+                    occurrences.push(TermOccurrence {
+                        term: (*prefix).to_string(),
+                        segment: segment_index,
+                        start,
+                        end: start + 1,
+                        negated: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // Janela de negação: negação até 3 tokens antes da ocorrência, na
+    // mesma cláusula, anula o sinal positivo dessa ocorrência.
+    for occurrence in &mut occurrences {
+        let segment = &segments[occurrence.segment];
+        let window_start = occurrence.start.saturating_sub(3);
+        occurrence.negated = segment[window_start..occurrence.start]
+            .iter()
+            .any(|token| NEGATION_TOKENS.contains(&token.as_str()));
+    }
+    // Coordenação: termo ligado por conjunção a um termo já negado na
+    // mesma cláusula herda a negação ("imagens e fotos" sob o mesmo
+    // "não", mesmo fora da janela de 3 tokens).
+    loop {
+        let mut changed = false;
+        for index in 0..occurrences.len() {
+            if occurrences[index].negated {
+                continue;
+            }
+            let segment_index = occurrences[index].segment;
+            let start = occurrences[index].start;
+            let coordinated = occurrences.iter().any(|other| {
+                other.negated && other.segment == segment_index && other.end <= start && {
+                    let between = &segments[segment_index][other.end..start];
+                    between
+                        .iter()
+                        .any(|token| matches!(token.as_str(), "e" | "nem" | "ou"))
+                        && between
+                            .iter()
+                            .all(|token| COORDINATION_TOKENS.contains(&token.as_str()))
+                }
+            });
+            if coordinated {
+                occurrences[index].negated = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut found: Vec<String> = Vec::new();
+    for term in phrases.iter().chain(prefixes.iter()) {
+        if occurrences
+            .iter()
+            .any(|occurrence| !occurrence.negated && occurrence.term == *term)
+        {
+            found.push((*term).to_string());
         }
     }
     found
+}
+
+/// Tokens de um nome de ferramenta: separa por não alfanuméricos,
+/// camelCase e fronteiras letra/dígito, normalizados. Assim
+/// "read_screenshot" e "imageAnalysis" expõem o token visual, mas
+/// "reimage_disk" não casa com "image" por substring solta.
+fn tool_name_tokens(tool: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for chunk in tool
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|chunk| !chunk.is_empty())
+    {
+        let chars: Vec<char> = chunk.chars().collect();
+        let mut start = 0;
+        for index in 1..chars.len() {
+            let previous = chars[index - 1];
+            let current = chars[index];
+            let next_is_lowercase = chars.get(index + 1).is_some_and(|c| c.is_lowercase());
+            let boundary = (previous.is_lowercase() && current.is_uppercase())
+                || (previous.is_uppercase() && current.is_uppercase() && next_is_lowercase)
+                || (previous.is_alphabetic() && current.is_numeric())
+                || (previous.is_numeric() && current.is_alphabetic());
+            if boundary {
+                tokens.push(normalize_text(
+                    &chars[start..index].iter().collect::<String>(),
+                ));
+                start = index;
+            }
+        }
+        tokens.push(normalize_text(&chars[start..].iter().collect::<String>()));
+    }
+    tokens
+}
+
+/// Indício visual no nome da ferramenta, com fronteira de token: o
+/// hint precisa casar um token inteiro do nome (ou radical controlado
+/// dele), nunca uma substring dentro de outro identificador.
+fn tool_has_visual_hint(tool: &str) -> bool {
+    const VISUAL_TOOL_HINTS: &[&str] = &[
+        "image",
+        "vision",
+        "photo",
+        "ocr",
+        "screenshot",
+        "camera",
+        "visual",
+        "imagem",
+        "foto",
+    ];
+    tool_name_tokens(tool).iter().any(|token| {
+        VISUAL_TOOL_HINTS
+            .iter()
+            .any(|hint| token_matches_stem(token, hint))
+    })
 }
 
 /// Recomenda um modelo NVIDIA do catálogo local a partir de sinais
@@ -540,22 +860,7 @@ pub fn recommend_agent_model(signals: &ModelRecommendationSignals) -> ModelRecom
 
     let visual_tools: Vec<String> = tools
         .iter()
-        .filter(|tool| {
-            let normalized = normalize_text(tool);
-            [
-                "image",
-                "vision",
-                "photo",
-                "ocr",
-                "screenshot",
-                "camera",
-                "visual",
-                "imagem",
-                "foto",
-            ]
-            .iter()
-            .any(|hint| normalized.contains(hint))
-        })
+        .filter(|tool| tool_has_visual_hint(tool))
         .cloned()
         .collect();
 
@@ -762,13 +1067,24 @@ pub fn recommend_agent_model(signals: &ModelRecommendationSignals) -> ModelRecom
             false,
             "",
         )
-    } else if !operational_terms.is_empty() || (!tools.is_empty() && has_text) {
+    } else if !operational_terms.is_empty() {
         (
             "nvidia/nemotron-3.5-lightning-30b-a3b",
             "operacional-padrao",
             "Os sinais indicam rotina operacional padrão, compatível com o modelo intermediário do catálogo.",
             false,
             "",
+        )
+    } else if !tools.is_empty() && has_text {
+        // Texto e ferramentas existem, mas nenhum termo de tier foi
+        // detectado: o modelo conservador é o mesmo, sem declarar
+        // confiança nem afirmar rotina operacional não detectada (F2).
+        (
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "operacional-padrao",
+            "Há texto cadastrado e ferramentas ativas, mas nenhum sinal fechou outro tier (sem termo operacional detectado), então a recomendação conservadora é o modelo intermediário padrão do catálogo.",
+            true,
+            "Há incerteza nesta recomendação: as responsabilidades e a descrição do cargo não trazem termos que fechem um tier específico; vale revisar os sinais antes de aprovar.",
         )
     } else {
         (
@@ -1065,5 +1381,258 @@ mod recommendation_tests {
             recommendation.recommended_model_id,
             "nvidia/nemotron-3.5-super-vl-120b-a12b"
         );
+    }
+
+    #[test]
+    fn negacao_na_mesma_clausula_nao_conta_como_sinal_visual() {
+        // Sonda F1 da auditoria: o texto diz o oposto de necessidade
+        // visual; a recomendação não pode afirmar VL com confiança.
+        for responsibilities in [
+            "Não analisar imagens nem fotos; apenas texto",
+            "Trabalhar sem imagens, apenas com texto",
+            "Nunca analisar fotos de documentos",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn negacao_coordenada_cobre_a_lista_e_clausula_positiva_continua_valendo() {
+        // "e fotos" está fora da janela de 3 tokens do "não", mas a
+        // coordenação mantém os dois termos sob a mesma negação.
+        let negated = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("Não analisar imagens e fotos de documentos"),
+            &[],
+        ));
+        assert_ne!(
+            negated.recommended_model_id,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+
+        // Negação em cláusula anterior não bloqueia o positivo depois
+        // da pontuação.
+        let positive = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("Não analisar vídeos; analisar imagens de documentos"),
+            &[],
+        ));
+        assert_eq!(
+            positive.recommended_model_id,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+        assert!(!positive.uncertain);
+    }
+
+    #[test]
+    fn negacao_de_complexidade_nao_recomenda_maior_porte() {
+        // Sonda F1: "não complexas" casava o radical "complex".
+        let negated = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("tarefas não complexas de rotina"),
+            &[],
+        ));
+        assert_eq!(
+            negated.recommended_model_id,
+            "nvidia/nemotron-3.5-lightning-30b-a3b"
+        );
+        assert!(!negated
+            .signals_used
+            .iter()
+            .any(|signal| signal.contains("complexidade detectados")));
+
+        // O correspondente positivo continua recomendando o maior porte.
+        let positive = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("tarefas complexas de rotina"),
+            &[],
+        ));
+        assert_eq!(
+            positive.recommended_model_id,
+            "nvidia/nemotron-3-ultra-550b-a55b"
+        );
+    }
+
+    #[test]
+    fn fotossintese_nao_conta_como_foto_mas_fotografia_conta() {
+        // Sonda F1: o prefixo solto "foto" casava "fotossíntese".
+        let negated = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("estudar fotossíntese das plantas"),
+            &[],
+        ));
+        assert_ne!(
+            negated.recommended_model_id,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+        assert!(negated.uncertain);
+
+        let positive = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("fotografar produtos e organizar fotografias do catálogo"),
+            &[],
+        ));
+        assert_eq!(
+            positive.recommended_model_id,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+    }
+
+    #[test]
+    fn ferramenta_com_substring_nao_conta_como_visual_mas_token_visual_conta() {
+        // Sonda F1: "reimage_disk" casava a substring "image".
+        let negated = recommend_agent_model(&signals(
+            2,
+            1,
+            Some("Cargo de conferência"),
+            Some("Conferir registros recebidos"),
+            &["reimage_disk"],
+        ));
+        assert_ne!(
+            negated.recommended_model_id,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+        assert!(!negated
+            .signals_used
+            .iter()
+            .any(|signal| signal.contains("indício visual")));
+
+        for tool in ["process_image", "imageAnalysis", "read_screenshot"] {
+            let positive = recommend_agent_model(&signals(
+                2,
+                1,
+                Some("Cargo de conferência"),
+                Some("Conferir registros recebidos"),
+                &[tool],
+            ));
+            assert_eq!(
+                positive.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "ferramenta: {tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn texto_neutro_com_ferramenta_declara_incerteza() {
+        // F2: sem termo de tier detectado, o padrão conservador sai
+        // com incerteza declarada, sem afirmar rotina operacional.
+        let recommendation = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("cuidar do jardim"),
+            &["list_positions"],
+        ));
+        assert_eq!(
+            recommendation.recommended_model_id,
+            "nvidia/nemotron-3.5-lightning-30b-a3b"
+        );
+        assert!(recommendation.uncertain);
+        assert!(recommendation.justification.contains("incerteza"));
+        assert!(!recommendation
+            .justification
+            .contains("indicam rotina operacional padrão"));
+    }
+
+    #[test]
+    fn fronteira_de_autoridade_dois_para_tres() {
+        let text = Some("Cuidar das tarefas do setor");
+        let authority_two = recommend_agent_model(&signals(2, 2, None, text, &[]));
+        assert_eq!(
+            authority_two.recommended_model_id,
+            "nvidia/nemotron-3.5-lightning-30b-a3b"
+        );
+        assert!(authority_two.uncertain);
+
+        let authority_three = recommend_agent_model(&signals(2, 3, None, text, &[]));
+        assert_eq!(
+            authority_three.recommended_model_id,
+            "nvidia/nemotron-3-ultra-550b-a55b"
+        );
+        assert!(!authority_three.uncertain);
+    }
+
+    #[test]
+    fn fronteira_de_ferramentas_quatro_para_cinco() {
+        let text = Some("Cuidar das tarefas do setor");
+        let four_tools = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            text,
+            &["a_tool", "b_tool", "c_tool", "d_tool"],
+        ));
+        assert_eq!(
+            four_tools.recommended_model_id,
+            "nvidia/nemotron-3.5-lightning-30b-a3b"
+        );
+
+        let five_tools = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            text,
+            &["a_tool", "b_tool", "c_tool", "d_tool", "e_tool"],
+        ));
+        assert_eq!(
+            five_tools.recommended_model_id,
+            "nvidia/nemotron-3-ultra-550b-a55b"
+        );
+        assert!(!five_tools.uncertain);
+    }
+
+    #[test]
+    fn fronteira_do_leve_duas_para_tres_ferramentas() {
+        let text = Some("Triagem simples de mensagens");
+        let two_tools = recommend_agent_model(&signals(
+            3,
+            1,
+            None,
+            text,
+            &["list_positions", "list_departments"],
+        ));
+        assert_eq!(
+            two_tools.recommended_model_id,
+            "nvidia/nemotron-3.5-bolt-e4b"
+        );
+        assert_eq!(two_tools.tier, "leve");
+
+        let three_tools = recommend_agent_model(&signals(
+            3,
+            1,
+            None,
+            text,
+            &["list_positions", "list_departments", "list_companies"],
+        ));
+        assert_eq!(
+            three_tools.recommended_model_id,
+            "nvidia/nemotron-3.5-lightning-30b-a3b"
+        );
+        assert_ne!(three_tools.tier, "leve");
     }
 }

@@ -697,3 +697,244 @@ async fn expired_session_during_active_stream_interrupts_and_does_not_persist() 
     drop(app);
     let _ = std::fs::remove_file(path);
 }
+
+/// Mensagem de usuário mínima para as sondas de transporte.
+fn probe_user_message(content: &str) -> chat::ChatMessage {
+    chat::ChatMessage {
+        id: String::new(),
+        role: "user".into(),
+        content: content.into(),
+        created_at: String::new(),
+        tool_call_id: None,
+        tool_calls_json: None,
+    }
+}
+
+/// Servidor SSE rápido que conclui com `stop` e `[DONE]`.
+async fn spawn_complete_sse_server(answer: &str) -> (String, tokio::task::JoinHandle<usize>) {
+    let delta = serde_json::json!({"choices":[{"delta":{"content": answer}}]}).to_string();
+    spawn_sse_server(vec![
+        (
+            std::time::Duration::from_millis(0),
+            format!("data: {delta}\n\n"),
+        ),
+        (
+            std::time::Duration::from_millis(0),
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+        ),
+        (
+            std::time::Duration::from_millis(0),
+            "data: [DONE]\n\n".to_string(),
+        ),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn cancel_during_active_stream_aborts_without_completion_and_retry_completes_once() {
+    // Sonda de integração (issue #21): cancelar no meio do stream
+    // aborta a geração sem produzir resposta concluível — nenhuma
+    // geração fantasma pode ser persistida a partir do parcial — e
+    // a nova tentativa conclui exatamente uma vez.
+    let (base, server) = spawn_sse_server(vec![
+        (
+            std::time::Duration::from_millis(0),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"parcial\"}}]}\n\n".to_string(),
+        ),
+        (
+            std::time::Duration::from_millis(800),
+            "data: {\"choices\":[{\"delta\":{\"content\":\" tardio\"}}]}\n\n".to_string(),
+        ),
+        (
+            std::time::Duration::from_millis(0),
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+        ),
+        (
+            std::time::Duration::from_millis(0),
+            "data: [DONE]\n\n".to_string(),
+        ),
+    ])
+    .await;
+    let messages = vec![probe_user_message("Pergunta da sonda de cancelamento")];
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let mut emitted = String::new();
+    let err = chat::stream_nvidia_from_base(
+        &base,
+        "test-key",
+        "model",
+        &messages,
+        16,
+        std::time::Duration::from_secs(5),
+        cancel_rx,
+        |delta| {
+            emitted.push_str(delta);
+            // Cancela assim que o primeiro fragmento chega: o
+            // cancelamento acontece com o stream ativo.
+            let _ = cancel_tx.send(true);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("cancel"),
+        "erro inesperado: {err}"
+    );
+    assert_eq!(emitted, "parcial");
+    let _ = server.await.unwrap();
+
+    // Nova tentativa sobre o mesmo histórico: conclui uma única
+    // vez, com a resposta completa — o parcial cancelado não
+    // reaparece nem duplica fragmentos.
+    let (retry_base, retry_server) = spawn_complete_sse_server("resposta completa").await;
+    let (_tx, retry_rx) = tokio::sync::watch::channel(false);
+    let mut retry_emitted = String::new();
+    let answer = chat::stream_nvidia_from_base(
+        &retry_base,
+        "test-key",
+        "model",
+        &messages,
+        16,
+        std::time::Duration::from_secs(5),
+        retry_rx,
+        |delta| {
+            retry_emitted.push_str(delta);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer, "resposta completa");
+    assert_eq!(retry_emitted, answer);
+    assert!(!answer.contains("parcial"));
+    let _ = retry_server.await.unwrap();
+}
+
+#[tokio::test]
+async fn timeout_during_active_stream_aborts_without_completion_and_retry_completes_once() {
+    // Sonda de integração (issue #21): timeout no meio do stream
+    // aborta sem resposta concluível; a nova tentativa conclui
+    // exatamente uma vez. Complementa a sonda de timeout no nível
+    // do proprietário (`timeout_during_active_stream_cancels_...`),
+    // que depende do cofre Windows para o caminho completo.
+    let (base, server) = spawn_sse_server(vec![
+        (
+            std::time::Duration::from_millis(0),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"começo\"}}]}\n\n".to_string(),
+        ),
+        (
+            std::time::Duration::from_millis(400),
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+        ),
+        (
+            std::time::Duration::from_millis(0),
+            "data: [DONE]\n\n".to_string(),
+        ),
+    ])
+    .await;
+    let messages = vec![probe_user_message("Pergunta da sonda de timeout")];
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let mut emitted = String::new();
+    let err = chat::stream_nvidia_from_base(
+        &base,
+        "test-key",
+        "model",
+        &messages,
+        16,
+        std::time::Duration::from_millis(80),
+        rx,
+        |delta| {
+            emitted.push_str(delta);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("falha") || msg.contains("tempo") || msg.contains("timeout"),
+        "erro inesperado: {msg}"
+    );
+    assert_eq!(emitted, "começo");
+    assert!(server.await.unwrap() >= 1);
+
+    let (retry_base, retry_server) = spawn_complete_sse_server("resposta após timeout").await;
+    let (_tx, retry_rx) = tokio::sync::watch::channel(false);
+    let answer = chat::stream_nvidia_from_base(
+        &retry_base,
+        "test-key",
+        "model",
+        &messages,
+        16,
+        std::time::Duration::from_secs(5),
+        retry_rx,
+        |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer, "resposta após timeout");
+    let _ = retry_server.await.unwrap();
+}
+
+#[tokio::test]
+async fn locked_session_blocks_history_send_and_pending_summary_after_lock() {
+    // Sonda (issue #21): depois do bloqueio, a sessão não lê
+    // histórico, não envia, não gera e não recebe o resumo de
+    // pendências — e nada novo é persistido.
+    let path = std::env::temp_dir().join(format!(
+        "tina-chat-locked-after-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let app = crate::TinaApp::initialize_at(
+        &path,
+        "chat-locked-after-installation",
+        "chat-locked-after-owner",
+    )
+    .await
+    .unwrap();
+    app.unlock_owner_for_test().unwrap();
+    let session = app
+        .owner_create_chat("Sessão que será bloqueada")
+        .await
+        .unwrap();
+    app.owner_append_chat_message(&session.id, "Mensagem antes do bloqueio")
+        .await
+        .unwrap();
+    assert_eq!(app.owner_chat_messages(&session.id).await.unwrap().len(), 1);
+
+    app.lock_owner().unwrap();
+    assert!(!app.owner_unlocked().unwrap());
+
+    assert!(app.owner_chat_messages(&session.id).await.is_err());
+    assert!(app.owner_list_chats().await.is_err());
+    assert!(app
+        .owner_append_chat_with_id(
+            &session.id,
+            &uuid::Uuid::new_v4().to_string(),
+            "mensagem após o bloqueio",
+        )
+        .await
+        .is_err());
+    assert!(app.owner_chat_pending_summary().await.is_err());
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    assert!(app
+        .owner_generate_chat(&session.id, rx, |_| Ok(()))
+        .await
+        .is_err());
+
+    // O histórico persistido continua só com a mensagem original:
+    // nenhuma tentativa bloqueada gravou ou duplicou mensagem.
+    let history = chat::list_messages(
+        app.database().pool(),
+        "chat-locked-after-installation",
+        &session.id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].role, "user");
+    assert_eq!(history[0].content, "Mensagem antes do bloqueio");
+
+    drop(app);
+    let _ = std::fs::remove_file(path);
+}

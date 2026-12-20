@@ -39,6 +39,214 @@ pub struct ChatLimits {
     pub max_user_message_bytes: usize,
 }
 
+/// Resumo honesto das atividades reais aguardando o proprietário,
+/// exibido na abertura do chat (issue #21).
+///
+/// Só contagens atravessam o IPC: nenhum conteúdo retido de revisão,
+/// texto de proposta, memória ou avaliação é exposto aqui. Cada
+/// contagem usa a mesma semântica da tela canônica da sua fila
+/// (supervisão, avaliações, memória, propostas e planos do chat),
+/// sempre com escopo da instalação autenticada. As categorias são
+/// disjuntas por construção — funcionário em `awaiting_approval` com
+/// revisão ativa conta só na fila de revisões — para o total nunca
+/// contar a mesma pendência duas vezes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatPendingSummary {
+    /// Soma das categorias abaixo (filas de decisão disjuntas).
+    pub total: i64,
+    /// Revisões de execução aguardando decisão, com resultado retido
+    /// (issue #158; mesma contagem de `pending_reviews` da supervisão).
+    pub execution_reviews_pending: i64,
+    /// Funcionários em `awaiting_approval` sem revisão ativa:
+    /// aguardam a decisão operacional do proprietário.
+    pub employees_awaiting_approval: i64,
+    /// Funcionários suspensos, aguardando decisão de reintegração ou
+    /// desligamento.
+    pub employees_suspended: i64,
+    /// Propostas do chat aguardando decisão nas cinco famílias
+    /// (departamento, organização, cargo, acesso a ferramentas e
+    /// minuta de contrato), em todas as conversas da instalação.
+    pub chat_proposals_pending: i64,
+    /// Planos de ferramentas aguardando autorização do proprietário.
+    pub chat_plans_awaiting_authorization: i64,
+    /// Rascunhos de avaliação profissional aguardando revisão
+    /// (mesma contagem de `drafts_pending` do Comando Central).
+    pub performance_drafts_pending: i64,
+    /// Memórias profissionais candidatas aguardando revisão
+    /// supervisionada, visíveis na fila de revisão da memória.
+    pub memory_candidates_pending: i64,
+}
+
+impl ChatPendingSummary {
+    /// Monta o resumo a partir das contagens por fila, derivando o
+    /// total como a soma das categorias disjuntas.
+    fn from_counts(
+        execution_reviews_pending: i64,
+        employees_awaiting_approval: i64,
+        employees_suspended: i64,
+        chat_proposals_pending: i64,
+        chat_plans_awaiting_authorization: i64,
+        performance_drafts_pending: i64,
+        memory_candidates_pending: i64,
+    ) -> Self {
+        let total = execution_reviews_pending
+            + employees_awaiting_approval
+            + employees_suspended
+            + chat_proposals_pending
+            + chat_plans_awaiting_authorization
+            + performance_drafts_pending
+            + memory_candidates_pending;
+        Self {
+            total,
+            execution_reviews_pending,
+            employees_awaiting_approval,
+            employees_suspended,
+            chat_proposals_pending,
+            chat_plans_awaiting_authorization,
+            performance_drafts_pending,
+            memory_candidates_pending,
+        }
+    }
+}
+
+/// Conta as pendências reais da instalação numa única leitura
+/// consistente. Nenhuma fonte é inventada: instalação sem registros
+/// devolve todas as contagens em zero.
+pub(crate) async fn pending_summary(
+    pool: &SqlitePool,
+    installation: &str,
+) -> Result<ChatPendingSummary> {
+    let mut tx = pool.begin().await?;
+
+    let execution_reviews_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM employee_execution_reviews \
+         WHERE installation_id = ? AND state IN ('pending', 'deciding')",
+    )
+    .bind(installation)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    // Presença operacional pela cadeia real cargo → departamento →
+    // empresa → instalação, como no quadro de supervisão. Quem tem
+    // revisão ativa já conta na fila de revisões; aqui entram só os
+    // demais aguardando aprovação.
+    let employees_awaiting_approval: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM employee_current_operational_state ev \
+         JOIN employees e ON e.id = ev.employee_id \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies c ON c.id = d.company_id \
+         WHERE c.installation_id = ? AND ev.state = 'awaiting_approval' \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM employee_execution_reviews r \
+             WHERE r.employee_id = e.id AND r.installation_id = ? \
+               AND r.state IN ('pending', 'deciding'))",
+    )
+    .bind(installation)
+    .bind(installation)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let employees_suspended: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM employee_current_operational_state ev \
+         JOIN employees e ON e.id = ev.employee_id \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies c ON c.id = d.company_id \
+         WHERE c.installation_id = ? AND ev.state = 'suspended'",
+    )
+    .bind(installation)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    // Mesma definição de proposta ativa de `chat_tools::pending`:
+    // `lifecycle_status = 'pending'` sem mensagem de resultado. A
+    // contagem soma as cinco famílias em todas as conversas; cada
+    // família mantém no máximo uma ativa por conversa e a decisão da
+    // mais recente expõe a seguinte.
+    let chat_proposals_pending: i64 = sqlx::query_scalar(
+        "SELECT \
+           (SELECT COUNT(*) FROM chat_department_proposals \
+             WHERE installation_id = ? AND lifecycle_status = 'pending' \
+               AND result_message_id IS NULL) \
+         + (SELECT COUNT(*) FROM chat_organization_proposals \
+             WHERE installation_id = ? AND lifecycle_status = 'pending' \
+               AND result_message_id IS NULL) \
+         + (SELECT COUNT(*) FROM chat_position_proposals \
+             WHERE installation_id = ? AND lifecycle_status = 'pending' \
+               AND result_message_id IS NULL) \
+         + (SELECT COUNT(*) FROM chat_tool_access_proposals \
+             WHERE installation_id = ? AND lifecycle_status = 'pending' \
+               AND result_message_id IS NULL) \
+         + (SELECT COUNT(*) FROM chat_contract_drafts \
+             WHERE installation_id = ? AND lifecycle_status = 'pending' \
+               AND result_message_id IS NULL)",
+    )
+    .bind(installation)
+    .bind(installation)
+    .bind(installation)
+    .bind(installation)
+    .bind(installation)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    // Só `awaiting_authorization` aceita decisão do proprietário
+    // (`authorize_plan`); planos autorizados ou em execução não são
+    // pendência de decisão.
+    let chat_plans_awaiting_authorization: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_tool_plans \
+         WHERE installation_id = ? AND state = 'awaiting_authorization'",
+    )
+    .bind(installation)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    // Mesma semântica de `installation_metrics`: rascunhos da
+    // instalação pela cadeia atual do funcionário.
+    let performance_drafts_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM performance_reviews r \
+         JOIN employees e ON e.id = r.employee_id \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies c ON c.id = d.company_id \
+         WHERE r.installation_id = ? AND c.installation_id = ? \
+           AND r.status = 'draft'",
+    )
+    .bind(installation)
+    .bind(installation)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    // Mesma visibilidade da fila de revisão da memória
+    // (`list_pending_review`): candidatas da empresa atual do
+    // funcionário, na instalação autenticada.
+    let memory_candidates_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM employee_memory_entries m \
+         JOIN employees e ON e.id = m.employee_id \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies c ON c.id = d.company_id \
+         WHERE m.installation_id = ? AND c.installation_id = ? \
+           AND m.company_id = c.id AND m.status = 'candidate'",
+    )
+    .bind(installation)
+    .bind(installation)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(ChatPendingSummary::from_counts(
+        execution_reviews_pending,
+        employees_awaiting_approval,
+        employees_suspended,
+        chat_proposals_pending,
+        chat_plans_awaiting_authorization,
+        performance_drafts_pending,
+        memory_candidates_pending,
+    ))
+}
+
 /// Mensagem persistida, sem tokens de autenticação.
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct ChatMessage {
@@ -299,6 +507,29 @@ pub fn nvidia_endpoint(base_url: &str) -> Result<String> {
         return Ok(format!("{base}/chat/completions"));
     }
     Err(TinaError::Other("endpoint NVIDIA não autorizado".into()))
+}
+
+#[cfg(test)]
+mod pending_summary_tests {
+    use super::*;
+
+    #[test]
+    fn total_is_the_sum_of_disjoint_queues_and_zero_stays_zero() {
+        let empty = ChatPendingSummary::from_counts(0, 0, 0, 0, 0, 0, 0);
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty, ChatPendingSummary::default());
+
+        let summary = ChatPendingSummary::from_counts(2, 1, 3, 4, 1, 5, 6);
+        assert_eq!(summary.total, 22);
+        assert_eq!(summary.execution_reviews_pending, 2);
+        assert_eq!(summary.memory_candidates_pending, 6);
+
+        // O payload IPC carrega só contagens: nenhum campo de conteúdo.
+        let payload = serde_json::to_value(&summary).unwrap();
+        let object = payload.as_object().unwrap();
+        assert_eq!(object.len(), 8);
+        assert!(object.values().all(|value| value.is_i64()));
+    }
 }
 
 #[cfg(test)]

@@ -13,6 +13,8 @@
   import OrganizationDirectory from '$lib/components/OrganizationDirectory.svelte';
   import ToolsDirectory from '$lib/components/ToolsDirectory.svelte';
   import ToolPlanCard from '$lib/components/ToolPlanCard.svelte';
+  import PendingSummary from '$lib/components/PendingSummary.svelte';
+  import { chatPendingSummary, type ChatPendingSummary } from '$lib/chat/pending';
   import {
     OUTCOME_LABELS,
     performanceCentralMetrics,
@@ -113,6 +115,38 @@
       : 'Olá! Eu sou a Tina. Como posso ajudar você hoje?';
   });
 
+  // Resumo proativo de pendências reais da abertura do chat (#21):
+  // carregado uma vez por sessão desbloqueada e atualizado só após
+  // eventos que mudam as filas (decisão de proposta/plano, nova
+  // geração) — remontar a tela ou trocar de conversa não duplica a
+  // consulta nem o resumo.
+  let pendingSummary = $state<ChatPendingSummary | null>(null);
+  let pendingLoading = $state(false);
+  let pendingError = $state('');
+  let pendingLoaded = false;
+
+  async function loadPending(force = false) {
+    if (!ownerStatus?.unlocked || pendingLoading) return;
+    if (pendingLoaded && !force) return;
+    const epoch = ownerEpoch;
+    pendingLoading = true;
+    try {
+      const summary = await chatPendingSummary();
+      if (epoch !== ownerEpoch || !ownerStatus?.unlocked) return;
+      pendingSummary = summary;
+      pendingLoaded = true;
+      pendingError = '';
+    } catch (cause) {
+      if (epoch === ownerEpoch && ownerStatus?.unlocked) pendingError = String(cause);
+    } finally {
+      if (epoch === ownerEpoch) pendingLoading = false;
+    }
+  }
+
+  function refreshPending() {
+    void loadPending(true);
+  }
+
   async function loadChat() {
     if (chatBusy || chatLoading || !ownerStatus?.unlocked) return;
     const epoch = ++chatEpoch;
@@ -135,6 +169,7 @@
       partial = '';
       retryMessageId = '';
       chatError = '';
+      void loadPending();
     } catch (cause) { if (epoch === chatEpoch) chatError = String(cause); }
     finally { if (epoch === chatEpoch) chatLoading = false; }
   }
@@ -207,6 +242,9 @@
       if (epoch === chatEpoch) {
         messages = [...messages.filter((m) => m.id !== answer.id), answer];
         chatError = '';
+        // A geração pode ter criado proposta ou plano: as filas de
+        // pendências mudaram.
+        refreshPending();
       }
     } catch (cause) {
       if (epoch !== chatEpoch) return;
@@ -320,6 +358,7 @@
     chatError = ''; info = null; ownerPassword = ''; ownerConfirm = ''; pendingSend = null;
     centralMetrics = null; centralLoading = false; centralError = '';
     supervisionMetrics = null; supervisionError = '';
+    pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
     view = 'chat';
   }
 
@@ -591,12 +630,13 @@
               <button type="submit" disabled={chatLoading || chatBusy || !apiKey.trim()}>Salvar no cofre Windows</button>
             </form>
           {/if}
+          <PendingSummary summary={pendingSummary} loading={pendingLoading} error={pendingError} onRetry={refreshPending} />
           {#key selected}
             <ChatHistory {messages} {partial} loading={chatLoading} {generating} {cancelling} greeting={initialGreeting} />
           {/key}
           {#if selected}
-            <ToolPlanCard sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; }} />
-            <DepartmentProposal sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; }} />
+            <ToolPlanCard sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} />
+            <DepartmentProposal sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} />
           {/if}
           {#if chatError}<p role="alert" class="error">{chatError}</p>{/if}
           {#if retryAvailable && !chatBusy}

@@ -55,7 +55,7 @@ pub async fn list_departments(
 ) -> Result<Vec<DepartmentDto>, String> {
     let db = state
         .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("departamentos"))?;
     let dept_repo = db.departments();
     let company_repo = db.companies();
     let installation_id = get_installation_id(&state);
@@ -64,7 +64,7 @@ pub async fn list_departments(
     if !company_repo
         .belongs_to_installation(&company_id, &installation_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.ipc_message("departamentos"))?
     {
         return Err("Empresa não pertence à instalação atual".to_string());
     }
@@ -72,7 +72,7 @@ pub async fn list_departments(
     let depts = dept_repo
         .list_by_company(&company_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("departamentos"))?;
 
     Ok(depts.into_iter().map(DepartmentDto::from).collect())
 }
@@ -85,21 +85,21 @@ pub async fn get_department(
 ) -> Result<DepartmentDto, String> {
     let db = state
         .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("departamentos"))?;
     let dept_repo = db.departments();
     let installation_id = get_installation_id(&state);
 
     let dept = dept_repo
         .find_by_id(&department_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("departamentos"))?;
 
     // Verificar se pertence à instalação (via cadeia empresa → departamento)
     let company_repo = db.companies();
     let companies = company_repo
         .list_by_installation(&installation_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.ipc_message("departamentos"))?
         .into_iter()
         .map(|c| c.id)
         .collect::<Vec<_>>();
@@ -109,7 +109,7 @@ pub async fn get_department(
         if dept_repo
             .belongs_to_company(&department_id, &company_id)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.ipc_message("departamentos"))?
         {
             found = true;
             break;
@@ -117,7 +117,7 @@ pub async fn get_department(
     }
 
     if !found {
-        return Err("Departamento não pertence à instalação atual".to_string());
+        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
     }
 
     Ok(DepartmentDto::from(dept))
@@ -137,7 +137,7 @@ pub async fn create_department(
             request.description.as_deref(),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("departamentos"))?;
 
     Ok(DepartmentDto::from(dept))
 }
@@ -156,7 +156,7 @@ pub async fn update_department(
             request.description.as_deref(),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("departamentos"))
 }
 
 /// Archiva um departamento (não pode ter cargos ativos) - com auditoria de autoria transacional
@@ -168,5 +168,5 @@ pub async fn archive_department(
     state
         .owner_archive_department(&department_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("departamentos"))
 }

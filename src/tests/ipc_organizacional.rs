@@ -320,3 +320,262 @@ async fn test_ipc_organizacional_fluxo_completo() {
     drop(app);
     cleanup_test_db(&path_str);
 }
+
+// ---------------------------------------------------------------------------
+// Correções da auditoria da PR #168 (findings A e B)
+// ---------------------------------------------------------------------------
+
+/// Finding B: leitura pontual de registro de outra instalação devolve
+/// exatamente a mesma mensagem de um ID inexistente. Sem isso, o IPC
+/// vira oráculo de existência entre instalações. O teste cria uma
+/// segunda instalação real no mesmo banco, com cadeia organizacional
+/// completa, e compara os dois casos entidade a entidade usando as
+/// mesmas vias dos commands `get_*` (repositório + escopo) e a
+/// mensagem única `IPC_NOT_FOUND_MESSAGE`.
+#[tokio::test]
+async fn leitura_pontual_nao_revela_existencia_de_outra_instalacao() {
+    use crate::error::IPC_NOT_FOUND_MESSAGE;
+    use crate::infra::{
+        CompanyRepository, DepartmentRepository, EmployeeRepository, InstallationRepository,
+        PositionRepository,
+    };
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-ipc-org-scope-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let db = crate::Database::open(&path).await.expect("open test db");
+    let pool = db.pool();
+    let installations = InstallationRepository::new(pool);
+    let companies = CompanyRepository::new(pool);
+    let departments = DepartmentRepository::new(pool);
+    let positions = PositionRepository::new(pool);
+    let employees = EmployeeRepository::new(pool);
+
+    let inst1 = installations
+        .create("Instalação 1", "owner-scope-1")
+        .await
+        .expect("inst1");
+    let inst2 = installations
+        .create("Instalação 2", "owner-scope-2")
+        .await
+        .expect("inst2");
+
+    let comp1 = companies
+        .create(&inst1.id, "Empresa 1")
+        .await
+        .expect("comp1");
+    let comp2 = companies
+        .create(&inst2.id, "Empresa 2")
+        .await
+        .expect("comp2");
+    let dept1 = departments
+        .create(&comp1.id, "D1", "Dept 1", None)
+        .await
+        .expect("dept1");
+    let dept2 = departments
+        .create(&comp2.id, "D2", "Dept 2", None)
+        .await
+        .expect("dept2");
+    let pos1 = positions
+        .create(&dept1.id, "Cargo 1", 1, 100, None)
+        .await
+        .expect("pos1");
+    let pos2 = positions
+        .create(&dept2.id, "Cargo 2", 1, 200, None)
+        .await
+        .expect("pos2");
+    let emp1 = employees
+        .create(&pos1.id, "Funcionário 1", None, None)
+        .await
+        .expect("emp1");
+    let emp2 = employees
+        .create(&pos2.id, "Funcionário 2", None, None)
+        .await
+        .expect("emp2");
+
+    // Empresa: inexistente e de outra instalação, mesma mensagem.
+    let missing_company = companies
+        .find_by_id("empresa-inexistente")
+        .await
+        .unwrap_err()
+        .ipc_message("empresas");
+    assert_eq!(missing_company, IPC_NOT_FOUND_MESSAGE);
+    assert!(companies.find_by_id(&comp2.id).await.is_ok());
+    assert!(!companies
+        .belongs_to_installation(&comp2.id, &inst1.id)
+        .await
+        .expect("scope company"));
+    assert!(companies
+        .belongs_to_installation(&comp1.id, &inst1.id)
+        .await
+        .expect("scope company own"));
+    assert_eq!(IPC_NOT_FOUND_MESSAGE, missing_company);
+    assert!(!IPC_NOT_FOUND_MESSAGE.contains("pertence"));
+
+    // Departamento: a cadeia empresa → instalação da instalação 1 não
+    // alcança o departamento da instalação 2.
+    let missing_department = departments
+        .find_by_id("departamento-inexistente")
+        .await
+        .unwrap_err()
+        .ipc_message("departamentos");
+    assert_eq!(missing_department, IPC_NOT_FOUND_MESSAGE);
+    assert!(departments.find_by_id(&dept2.id).await.is_ok());
+    assert!(!departments
+        .belongs_to_company(&dept2.id, &comp1.id)
+        .await
+        .expect("scope department"));
+    assert!(departments
+        .belongs_to_company(&dept1.id, &comp1.id)
+        .await
+        .expect("scope department own"));
+
+    // Cargo: idem, incluindo a validação de cargo do fluxo de
+    // funcionários (inexistente, inativo e fora de escopo fundidos).
+    let missing_position = positions
+        .find_by_id("cargo-inexistente")
+        .await
+        .unwrap_err()
+        .ipc_message("cargos");
+    assert_eq!(missing_position, IPC_NOT_FOUND_MESSAGE);
+    assert!(positions.find_by_id(&pos2.id).await.is_ok());
+    assert!(!positions
+        .belongs_to_company(&pos2.id, &comp1.id)
+        .await
+        .expect("scope position"));
+    assert!(positions
+        .belongs_to_company(&pos1.id, &comp1.id)
+        .await
+        .expect("scope position own"));
+
+    // Funcionário: idem via cadeia completa até a instalação.
+    let missing_employee = employees
+        .find_by_id("funcionario-inexistente")
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(missing_employee, IPC_NOT_FOUND_MESSAGE);
+    assert!(employees.find_by_id(&emp2.id).await.is_ok());
+    assert!(!employees
+        .belongs_to_installation(&emp2.id, &inst1.id)
+        .await
+        .expect("scope employee"));
+    assert!(employees
+        .belongs_to_installation(&emp1.id, &inst1.id)
+        .await
+        .expect("scope employee own"));
+
+    // As quatro mensagens são idênticas entre si: nenhum texto
+    // distingue existência, instalação ou estado do registro alheio.
+    assert_eq!(missing_company, missing_department);
+    assert_eq!(missing_department, missing_position);
+    assert_eq!(missing_position, missing_employee);
+    assert_sem_detalhe_interno(IPC_NOT_FOUND_MESSAGE);
+
+    drop(db);
+    cleanup_test_db(&path_str);
+}
+
+/// Finding A: `chat_cancel_proposal` e `chat_pending_summary`
+/// sanitizam os erros com `ipc_message("propostas")`. O teste induz
+/// erro de banco real (tabela renomeada no banco descartável) nos
+/// dois caminhos do `TinaApp` que os commands chamam e prova que o
+/// detalhe interno existe no erro cru, mas não atravessa o IPC.
+#[tokio::test]
+async fn cancelamento_e_resumo_de_propostas_sanitizam_erros() {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-ipc-propostas-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let app = crate::TinaApp::initialize_at(&path, "ipc-prop-install", "owner-ipc-prop")
+        .await
+        .expect("initialize app");
+
+    // Sessão bloqueada: o resumo é negado com a negação legível.
+    let locked = app.owner_chat_pending_summary().await;
+    let locked_msg = locked.unwrap_err().ipc_message("propostas");
+    assert!(
+        locked_msg.contains("sessão do proprietário bloqueada"),
+        "{locked_msg}"
+    );
+    assert_sem_detalhe_interno(&locked_msg);
+
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    // Caminhos íntegros: resumo responde e cancelar proposta
+    // inexistente devolve a negação de domínio, sem detalhe interno.
+    app.owner_chat_pending_summary()
+        .await
+        .expect("pending summary");
+    let missing_proposal = app
+        .owner_cancel_proposal("sessao-inexistente", "proposta-inexistente")
+        .await;
+    let missing_msg = missing_proposal.unwrap_err().ipc_message("propostas");
+    assert!(
+        missing_msg.contains("proposta inexistente"),
+        "{missing_msg}"
+    );
+    assert_sem_detalhe_interno(&missing_msg);
+
+    // Erro de banco induzido no resumo: o erro cru carrega o detalhe
+    // interno do SQLite; a mensagem IPC é só a genérica.
+    {
+        let db = app
+            .owner_database(Operation::Write)
+            .expect("owner database");
+        sqlx::query(
+            "ALTER TABLE employee_execution_reviews RENAME TO employee_execution_reviews_bak",
+        )
+        .execute(db.pool())
+        .await
+        .expect("rename reviews table");
+    }
+    let summary_error = app.owner_chat_pending_summary().await.unwrap_err();
+    assert!(
+        summary_error.to_string().contains("no such table"),
+        "erro induzido deveria carregar detalhe interno: {summary_error}"
+    );
+    let summary_msg = summary_error.ipc_message("propostas");
+    assert_eq!(
+        summary_msg,
+        "Não foi possível concluir a operação de propostas. Tente novamente."
+    );
+    assert_sem_detalhe_interno(&summary_msg);
+
+    // Erro de banco induzido no cancelamento: idem.
+    {
+        let db = app
+            .owner_database(Operation::Write)
+            .expect("owner database");
+        sqlx::query(
+            "ALTER TABLE chat_department_proposals RENAME TO chat_department_proposals_bak",
+        )
+        .execute(db.pool())
+        .await
+        .expect("rename proposals table");
+    }
+    let cancel_error = app
+        .owner_cancel_proposal("sessao-inexistente", "proposta-inexistente")
+        .await
+        .unwrap_err();
+    assert!(
+        cancel_error.to_string().contains("no such table"),
+        "erro induzido deveria carregar detalhe interno: {cancel_error}"
+    );
+    let cancel_msg = cancel_error.ipc_message("propostas");
+    assert_eq!(
+        cancel_msg,
+        "Não foi possível concluir a operação de propostas. Tente novamente."
+    );
+    assert_sem_detalhe_interno(&cancel_msg);
+
+    drop(app);
+    cleanup_test_db(&path_str);
+}

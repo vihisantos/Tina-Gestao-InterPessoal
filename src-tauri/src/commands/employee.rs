@@ -128,7 +128,7 @@ pub async fn get_employee(
         .await
         .map_err(|e| e.ipc_message("funcionários"))?
     {
-        return Err("Funcionário não pertence à instalação atual".to_string());
+        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
     }
 
     Ok(EmployeeDto::from(employee))
@@ -309,11 +309,11 @@ async fn get_position_company_and_validate(
     .await
     .map_err(|e| tina::TinaError::Database(e).ipc_message("funcionários"))?;
 
-    let (company_id, inst_id) = row
-        .ok_or_else(|| "Cargo não encontrado, inativo, ou não pertence à instalação".to_string())?;
+    let (company_id, inst_id) =
+        row.ok_or_else(|| tina::error::IPC_NOT_FOUND_MESSAGE.to_string())?;
 
     if inst_id != installation_id {
-        return Err("Cargo não pertence à instalação atual".to_string());
+        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
     }
 
     Ok(PositionCompanyInfo { company_id })
@@ -376,5 +376,5 @@ async fn get_employee_company_id(
     .await
     .map_err(|e| tina::TinaError::Database(e).ipc_message("funcionários"))?;
 
-    row.ok_or_else(|| "Funcionário não encontrado ou não pertence à instalação atual".to_string())
+    row.ok_or_else(|| tina::error::IPC_NOT_FOUND_MESSAGE.to_string())
 }

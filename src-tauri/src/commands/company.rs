@@ -81,7 +81,7 @@ pub async fn get_company(
         .await
         .map_err(|e| e.ipc_message("empresas"))?
     {
-        return Err("Empresa não pertence à instalação atual".to_string());
+        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
     }
 
     Ok(CompanyDto::from(company))

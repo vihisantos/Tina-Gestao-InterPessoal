@@ -136,7 +136,7 @@ pub async fn get_position(
     }
 
     if !found {
-        return Err("Cargo não pertence à instalação atual".to_string());
+        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
     }
 
     Ok(PositionDto::from(pos))

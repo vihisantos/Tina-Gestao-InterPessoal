@@ -173,7 +173,7 @@ async fn chat_pending_summary(
 ) -> Result<tina::infra::chat::ChatPendingSummary, String> {
     app.owner_chat_pending_summary()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("propostas"))
 }
 
 #[tauri::command]
@@ -462,7 +462,7 @@ async fn chat_cancel_proposal(
 ) -> Result<tina::infra::chat::ChatMessage, String> {
     app.owner_cancel_proposal(&session_id, &proposal_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("propostas"))
 }
 
 #[tauri::command]

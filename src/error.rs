@@ -81,6 +81,13 @@ pub enum TinaError {
 /// Alias de resultado usado pelo núcleo da Tina.
 pub type Result<T> = std::result::Result<T, TinaError>;
 
+/// Mensagem única das leituras pontuais escopadas quando o registro
+/// não existe **ou** não pertence à instalação atual. Os dois casos
+/// devolvem exatamente o mesmo texto: distinguir "não encontrado" de
+/// "fora de escopo" viraria um oráculo de existência de registros de
+/// outra instalação (issue #9).
+pub const IPC_NOT_FOUND_MESSAGE: &str = "O registro solicitado não foi encontrado.";
+
 impl TinaError {
     /// Mensagem segura para atravessar a fronteira IPC (Tauri → frontend).
     ///
@@ -101,9 +108,7 @@ impl TinaError {
         let generic =
             || format!("Não foi possível concluir a operação de {operation}. Tente novamente.");
         match self {
-            TinaError::Database(sqlx::Error::RowNotFound) => {
-                "O registro solicitado não foi encontrado.".to_string()
-            }
+            TinaError::Database(sqlx::Error::RowNotFound) => IPC_NOT_FOUND_MESSAGE.to_string(),
             TinaError::Database(_)
             | TinaError::Migration(_)
             | TinaError::MigrationChecksumConflict(_)

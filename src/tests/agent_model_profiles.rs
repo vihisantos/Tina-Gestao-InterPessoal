@@ -1149,13 +1149,9 @@ async fn tina_app_recommendation_is_suggestion_only_and_scoped_to_installation()
         "tina-agent-profile-recommend-{}.db",
         uuid::Uuid::new_v4()
     ));
-    let app = crate::TinaApp::initialize_at(
-        &path,
-        "app-recommend-install",
-        "app-recommend-owner",
-    )
-    .await
-    .unwrap();
+    let app = crate::TinaApp::initialize_at(&path, "app-recommend-install", "app-recommend-owner")
+        .await
+        .unwrap();
     let pool = app.database().pool();
 
     // Funcionário sem sinais cadastrados (cargo padrão, sem descrição,

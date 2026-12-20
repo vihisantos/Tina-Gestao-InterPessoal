@@ -543,7 +543,14 @@ pub fn recommend_agent_model(signals: &ModelRecommendationSignals) -> ModelRecom
         .filter(|tool| {
             let normalized = normalize_text(tool);
             [
-                "image", "vision", "photo", "ocr", "screenshot", "camera", "visual", "imagem",
+                "image",
+                "vision",
+                "photo",
+                "ocr",
+                "screenshot",
+                "camera",
+                "visual",
+                "imagem",
                 "foto",
             ]
             .iter()
@@ -564,7 +571,14 @@ pub fn recommend_agent_model(signals: &ModelRecommendationSignals) -> ModelRecom
             "reconhecimento de imagem",
         ],
         &[
-            "image", "foto", "visual", "ocr", "screenshot", "camera", "digitaliz", "escane",
+            "image",
+            "foto",
+            "visual",
+            "ocr",
+            "screenshot",
+            "camera",
+            "digitaliz",
+            "escane",
             "desenh",
         ],
     );
@@ -589,8 +603,15 @@ pub fn recommend_agent_model(signals: &ModelRecommendationSignals) -> ModelRecom
             "analise financeira",
         ],
         &[
-            "estrateg", "negocia", "juridic", "arquitetur", "lideranc", "coordena", "auditori",
-            "investigac", "complex",
+            "estrateg",
+            "negocia",
+            "juridic",
+            "arquitetur",
+            "lideranc",
+            "coordena",
+            "auditori",
+            "investigac",
+            "complex",
         ],
     );
     let operational_terms = matched_terms(
@@ -608,8 +629,18 @@ pub fn recommend_agent_model(signals: &ModelRecommendationSignals) -> ModelRecom
             "gestao de tarefas",
         ],
         &[
-            "atendiment", "suporte", "organiz", "registr", "atualiz", "acompanh", "relatorio",
-            "process", "respond", "elabor", "cadastr", "rotina",
+            "atendiment",
+            "suporte",
+            "organiz",
+            "registr",
+            "atualiz",
+            "acompanh",
+            "relatorio",
+            "process",
+            "respond",
+            "elabor",
+            "cadastr",
+            "rotina",
         ],
     );
     let simple_terms = matched_terms(
@@ -626,7 +657,14 @@ pub fn recommend_agent_model(signals: &ModelRecommendationSignals) -> ModelRecom
             "consultas simples",
         ],
         &[
-            "triag", "lembret", "classific", "simples", "repetitiv", "rapida", "rapido", "agend",
+            "triag",
+            "lembret",
+            "classific",
+            "simples",
+            "repetitiv",
+            "rapida",
+            "rapido",
+            "agend",
         ],
     );
 
@@ -915,8 +953,7 @@ mod recommendation_tests {
         ] {
             let recommendation = recommend_agent_model(&case);
             assert_eq!(
-                recommendation.recommended_model_id,
-                "nvidia/nemotron-3-ultra-550b-a55b",
+                recommendation.recommended_model_id, "nvidia/nemotron-3-ultra-550b-a55b",
                 "sinais: {case:?}"
             );
             assert_eq!(recommendation.tier, "raciocinio-complexo");

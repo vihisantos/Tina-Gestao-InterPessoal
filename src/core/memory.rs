@@ -468,10 +468,12 @@ fn has_dual_presentation(base: char) -> bool {
 /// VS15/nada (correção do F1 da auditoria da PR #171).
 ///
 /// As faixas são a classe `Emoji=YES` com
-/// `Emoji_Presentation=NO` fora do BMP, derivadas do
-/// `emoji-data.txt` do Unicode 16.0 cruzadas com as
-/// sequências de `emoji-variation-sequences.txt` (UTS#51),
-/// incluindo U+1F6D0, sondado na auditoria da PR #171.
+/// `Emoji_Presentation=NO` fora do BMP (97 bases), derivadas
+/// do `emoji-data.txt` do Unicode 16.0 cruzadas com as
+/// sequências de `emoji-variation-sequences.txt` (UTS#51).
+/// U+1F6D0 fica fora: é `Emoji_Presentation=YES` e não tem
+/// sequência de apresentação padronizada (R1 da reauditoria
+/// da PR #171).
 /// Declaradas por faixas explícitas porque a
 /// `unicode-properties` 0.1.5 não expõe a propriedade
 /// `Emoji_Presentation`. Bases astrais de apresentação
@@ -519,7 +521,7 @@ fn has_astral_text_presentation(base: char) -> bool {
             | '\u{1F5F3}'
             | '\u{1F5FA}'
             | '\u{1F6CB}'
-            | '\u{1F6CD}'..='\u{1F6D0}'
+            | '\u{1F6CD}'..='\u{1F6CF}'
             | '\u{1F6E0}'..='\u{1F6E5}'
             | '\u{1F6E9}'
             | '\u{1F6F0}'
@@ -1253,8 +1255,10 @@ mod input_tests {
         // F1 da auditoria da PR #171: bases astrais de
         // apresentação texto padrão têm sequência VS16
         // padronizada (UTS#51) — o VS16 muda o glifo e fica;
-        // o VS15 nelas não muda o glifo e sai. As 34 bases
-        // sondadas na auditoria, por faixa:
+        // o VS15 nelas não muda o glifo e sai. As 33 bases
+        // sondadas na auditoria (a lista original incluía
+        // U+1F6D0 por engano; ver o negativo do R1 abaixo),
+        // por faixa:
         let sondadas_na_auditoria = [
             '\u{1F3F3}',
             '\u{1F441}',
@@ -1279,7 +1283,6 @@ mod input_tests {
             '\u{1F5FA}',
             '\u{1F6CE}',
             '\u{1F6CF}',
-            '\u{1F6D0}',
             '\u{1F6E0}',
             '\u{1F6E1}',
             '\u{1F6E2}',
@@ -1291,7 +1294,7 @@ mod input_tests {
             '\u{1F6F3}',
             '\u{1F5E8}',
         ];
-        assert_eq!(sondadas_na_auditoria.len(), 34);
+        assert_eq!(sondadas_na_auditoria.len(), 33);
         // Demais bases da mesma classe (Emoji=YES com
         // Emoji_Presentation=NO fora do BMP, emoji-data.txt
         // do Unicode 16.0): também preservam o VS16.
@@ -1361,12 +1364,17 @@ mod input_tests {
         }
         // Negativos: astral de apresentação emoji padrão segue
         // sem VS15/VS16, e o canal ternário BMP segue fechado.
+        // U+1F6D0 entra aqui pelo R1 da reauditoria da PR #171:
+        // é `Emoji_Presentation=YES` sem sequência de
+        // apresentação padronizada, então perde VS15 e VS16
+        // como os demais desta lista.
         for emoji_padrao in [
             '\u{1F600}',
             '\u{1F525}',
             '\u{1F308}',
             '\u{1F4BB}',
             '\u{1F680}',
+            '\u{1F6D0}',
         ] {
             assert!(!has_astral_text_presentation(emoji_padrao));
             for selector in ['\u{FE0E}', '\u{FE0F}'] {
@@ -1377,6 +1385,13 @@ mod input_tests {
                 );
             }
         }
+        // A classe declarada soma 97 bases (R1): nenhuma a
+        // mais, nenhuma a menos.
+        let total_classe = (0x1_0000u32..=0x1_FFFF)
+            .filter_map(char::from_u32)
+            .filter(|base| has_astral_text_presentation(*base))
+            .count();
+        assert_eq!(total_classe, 97);
         assert_eq!(strip_invisible_formatting("$\u{FE0F}$\u{FE0E}$"), "$$$");
         assert_eq!(strip_invisible_formatting("\u{2605}\u{FE0F}"), "\u{2605}");
     }

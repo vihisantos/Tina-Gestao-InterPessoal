@@ -2172,11 +2172,15 @@ mod tests {
         }
         // Negativos: VS15 após base astral de texto padrão,
         // VS16 após astral de apresentação emoji padrão e o
-        // canal ternário BMP continuam evasivos.
+        // canal ternário BMP continuam evasivos. U+1F6D0 com
+        // VS16 entra pelo R1 da reauditoria da PR #171: sem
+        // sequência de apresentação padronizada, o seletor
+        // não muda o glifo e o pareamento é evasivo.
         for evasivo in [
             "usar o computador \u{1F5A5}\u{FE0E} do laboratório",
             "confirmar com \u{1F600}\u{FE0F} o pedido",
             "confirmar o valor $\u{FE0E} do pedido",
+            "visitar o local \u{1F6D0}\u{FE0F} amanhã",
         ] {
             assert_eq!(
                 scan_for_injection(evasivo),

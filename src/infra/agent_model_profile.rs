@@ -641,15 +641,6 @@ const FUNCTION_TOKENS: &[&str] = &[
     "esta", "esse", "essa", "isso", "isto",
 ];
 
-/// Preposições que abrem um adjunto antes do verbo principal
-/// ("não em nenhuma circunstância, analisa imagens", mesmo sem a
-/// vírgula de abertura do inciso).
-const ADJUNCT_START_TOKENS: &[&str] = &[
-    "em", "no", "na", "nos", "nas", "de", "do", "da", "dos", "das", "por", "pelo", "pela", "pelos",
-    "pelas", "para", "pra", "ao", "aos", "com", "sob", "sobre", "durante", "apos", "antes",
-    "entre", "desde", "ate", "exceto", "salvo", "quando",
-];
-
 /// Formas do verbo ser/estar que a heurística de sufixo não cobre.
 const COPULA_TOKENS: &[&str] = &[
     "sao", "serao", "foi", "foram", "era", "eram", "esta", "estao", "seja", "sejam", "ser",
@@ -661,29 +652,29 @@ const SUBJUNCTIVE_COPULA_TOKENS: &[&str] = &[
     "seja", "sejam", "esteja", "estejam", "for", "forem", "fosse", "fossem",
 ];
 
-/// Aberturas concessivas de inciso ("qualquer que seja…", "dada a
-/// natureza…", "apesar de tudo", "embora necessário"): lista fechada
-/// curta, usada pela regra posicional de inciso para não depender
-/// do sufixo da palavra de abertura.
+/// Aberturas concessivas de classe fechada ("apesar", "embora",
+/// "ainda"): palavras funcionais invariáveis que a heurística de
+/// sufixo marcaria como verbo. Não decidem mais o inciso — quem
+/// decide é o teste de predicado finito completo —; só impedem que
+/// uma palavra funcional concessiva seja tomada como cabeça verbal
+/// ("apesar de tudo" não é "cuida de fotos").
 const CONCESSIVE_OPENING_TOKENS: &[&str] = &[
     "qualquer", "seja", "sejam", "dada", "dado", "dadas", "dados", "vista", "visto", "vistas",
     "vistos", "conforme", "segundo", "mediante", "obstante", "veja", "olha", "apesar", "embora",
     "ainda", "acima", "via", "venha", "haja", "aconteca",
 ];
 
-/// Marcadores de subordinação: cláusula entre vírgulas contendo um
-/// deles é subordinada (inciso), não predicado retomado ("venha o
-/// que vier", "toda vez que…", "doa a quem doer").
+/// Marcadores de subordinação: nunca são complemento nominal de um
+/// predicado ("trabalha onde necessário" não governa "onde" como
+/// objeto).
 const SUBORDINATE_MARKER_TOKENS: &[&str] = &["que", "quem", "onde"];
-
-/// Marcadores quantificadores que mantêm uma cláusula seguinte como
-/// inciso mesmo com abertura de sufixo verbal ("forma alguma").
-const QUANTIFIER_MARKER_TOKENS: &[&str] = &[
-    "alguma", "algum", "nenhuma", "nenhum", "qualquer", "nem", "nunca", "jamais",
-];
 
 /// Particípios irregulares frequentes em texto de cargo, para a
 /// negação posposta elíptica ("imagens não abertas neste cargo").
+/// A lista cobre as famílias irregulares plausíveis em descrição de
+/// cargo; `is_participle_like` ainda fecha a classe por morfologia
+/// (terminações -to/-so de particípio), para a próxima flexão fora
+/// da lista não reabrir a inversão (F7-residual3 da reauditoria 5).
 const IRREGULAR_PARTICIPLE_TOKENS: &[&str] = &[
     "aceita",
     "aceito",
@@ -755,6 +746,82 @@ const IRREGULAR_PARTICIPLE_TOKENS: &[&str] = &[
     "impresso",
     "impressas",
     "impressos",
+    "anexa",
+    "anexo",
+    "anexas",
+    "anexos",
+    "suspensa",
+    "suspenso",
+    "suspensas",
+    "suspensos",
+    "oculta",
+    "oculto",
+    "ocultas",
+    "ocultos",
+    "omissa",
+    "omisso",
+    "omissas",
+    "omissos",
+    "dispersa",
+    "disperso",
+    "dispersas",
+    "dispersos",
+    "manifesta",
+    "manifesto",
+    "manifestas",
+    "manifestos",
+    "expulsa",
+    "expulso",
+    "expulsas",
+    "expulsos",
+    "enxuta",
+    "enxuto",
+    "enxutas",
+    "enxutos",
+    "isenta",
+    "isento",
+    "isentas",
+    "isentos",
+    "rota",
+    "roto",
+    "rotas",
+    "rotos",
+];
+
+/// Demonstrativos em pt-BR, classe fechada da gramática: as bases
+/// (esse/este/aquele e neutros) e as contrações com "de" e "em"
+/// ("dessa", "nessa", "naquela"...). Reconhecer o paradigma inteiro
+/// por morfologia — base, "d"+base e "n"+base — impede que um
+/// demonstrativo contraído pareça verbo finito pelo sufixo "a"
+/// (F1-residual7 da reauditoria 5).
+fn is_demonstrative_token(token: &str) -> bool {
+    const BASES: &[&str] = &[
+        "esse", "essa", "esses", "essas", "este", "esta", "estes", "estas", "aquele", "aquela",
+        "aqueles", "aquelas", "isso", "isto", "aquilo",
+    ];
+    BASES.contains(&token)
+        || token
+            .strip_prefix('d')
+            .is_some_and(|base| BASES.contains(&base))
+        || token
+            .strip_prefix('n')
+            .is_some_and(|base| BASES.contains(&base))
+}
+
+/// Preposições "nuas" que governam complemento verbal ("trabalha
+/// com textos", "cuida de fotos"). Contrações com artigo ("da",
+/// "no") ficam fora de propósito: em "apesar da situação" e "dada a
+/// urgência" a preposição contraída pertence ao sintagma nominal do
+/// inciso, não a um predicado retomado.
+const BARE_PREPOSITION_TOKENS: &[&str] = &[
+    "com", "de", "em", "por", "para", "pra", "sobre", "sob", "entre", "apos", "antes", "durante",
+    "desde", "ate",
+];
+
+/// Pronomes indefinidos/neutros: não são objeto nominal de predicado
+/// ("apesar de tudo" não é "cuida de fotos").
+const PRONOUN_TOKENS: &[&str] = &[
+    "tudo", "algo", "nada", "alguem", "ninguem", "quem", "que", "onde", "qual", "quais",
 ];
 
 /// Segmento de tokens de uma cláusula, com a posição das vírgulas:
@@ -871,45 +938,197 @@ fn is_verb_like(token: &str) -> bool {
 /// ("imagens não analisadas neste cargo") e para excluir particípios
 /// da noção de verbo finito estrito. Não entra em `is_verb_like`
 /// para não afrouxar a quebra de predicado.
+///
+/// Forma estreita (lista de irregulares + terminações regulares
+/// -ada/-ado/-ida/-ido): é a usada para excluir cabeças de
+/// predicado e substantivos de conteúdo, onde uma terminação
+/// -to/-so genérica capturaria verbos e substantivos comuns
+/// ("analisa", "textos", "documentos"). As terminações regulares
+/// exigem radical de pelo menos 4 letras: verbos no presente como
+/// "cuida" e "duvida" terminam em -ida sem serem particípio.
 fn is_participle_like(token: &str) -> bool {
     IRREGULAR_PARTICIPLE_TOKENS.contains(&token)
-        || (token.chars().count() >= 5
+        || (token.chars().count() >= 7
             && ["ada", "ado", "adas", "ados", "ida", "ido", "idas", "idos"]
                 .iter()
                 .any(|suffix| token.ends_with(suffix)))
 }
 
-/// Abertura de predicado principal, usada só para decidir inciso ×
-/// predicado retomado na regra posicional de `inciso_spans`: token
-/// verbal pela heurística (finito ou infinitivo, como "trabalha",
-/// "organiza" e "analisar"), mas não gerúndio, particípio, cópula
-/// subjuntiva nem abertura concessiva. "qualquer", "seja" e "dada"
-/// não abrem predicado; "analisar imagens" abre.
-fn is_predicate_verb_opening(token: &str) -> bool {
-    is_verb_like(token)
-        && !is_gerund_like(token)
-        && !is_participle_like(token)
-        && !SUBJUNCTIVE_COPULA_TOKENS.contains(&token)
-        && !CONCESSIVE_OPENING_TOKENS.contains(&token)
-}
-
-/// Token que bloqueia a folga do cluster da primeira ocorrência:
-/// conjunção, negação, contraste, cópula ou verbo forte em
-/// -ou/-am/-em. Modificador comum não bloqueia: advérbios ("bem",
-/// "também", "muito") e adjetivos/substantivos em "a" ("máxima",
-/// "natureza", "alta") são modificadores do sintagma, não
-/// predicado; bloquear por eles invertia a negação
-/// (F1-residual6 da reauditoria 4).
-fn is_cluster_blocker(token: &str) -> bool {
-    CONJUNCTION_TOKENS.contains(&token)
-        || NEGATION_TOKENS.contains(&token)
-        || CONTRAST_TOKENS.contains(&token)
-        || COPULA_TOKENS.contains(&token)
+/// Particípio na posição posposta ("imagens não ___ neste cargo"):
+/// além da forma estreita, a morfologia fecha a classe dos
+/// irregulares em -to/-so ("suspensas", "ocultas", "manifestas",
+/// F7-residual3 da reauditoria 5). Só vale nessa posição, onde o
+/// token depois de "não/nunca/jamais" e do sujeito não pode ser
+/// verbo finito nem substantivo comum em fraseado gramatical, e
+/// errar a mais nega junto (direção segura), com a guarda de
+/// objeto colado preservando "analisa imagens não tratadas".
+fn is_participle_like_postposed(token: &str) -> bool {
+    is_participle_like(token)
         || (token.chars().count() >= 5
-            && token != "tambem"
-            && ["ou", "am", "em"]
+            && ["to", "ta", "tos", "tas", "so", "sa", "sos", "sas"]
                 .iter()
                 .any(|suffix| token.ends_with(suffix)))
+}
+
+/// Adjetivo pela terminação derivacional comum ("geral",
+/// "necessário", "comercial"): não é objeto nominal de predicado.
+/// Em "regra geral" o segundo token é adjetivo do sintagma nominal
+/// do inciso, não complemento de um verbo (F1-residual7).
+fn is_adjective_like(token: &str) -> bool {
+    [
+        "al", "ais", "vel", "veis", "oso", "osa", "osos", "osas", "ico", "ica", "icos", "icas",
+        "ivo", "iva", "ivos", "ivas", "io", "ios",
+    ]
+    .iter()
+    .any(|suffix| token.ends_with(suffix))
+}
+
+/// Substantivo de conteúdo capaz de ser complemento governado por
+/// um verbo: não é token funcional, pronome, demonstrativo,
+/// marcador de subordinação, adjetivo, particípio nem token de
+/// sufixo verbal. "textos", "documentos" e "relatórios" são;
+/// "geral", "forma" (sufixo verbal), "tudo" e "urgência" depois de
+/// artigo não fecham predicado sozinhos.
+fn is_content_noun(token: &str) -> bool {
+    !FUNCTION_TOKENS.contains(&token)
+        && !NEGATION_TOKENS.contains(&token)
+        && !CONTRAST_TOKENS.contains(&token)
+        && !PRONOUN_TOKENS.contains(&token)
+        && !SUBORDINATE_MARKER_TOKENS.contains(&token)
+        && !is_demonstrative_token(token)
+        && !is_adjective_like(token)
+        && !is_participle_like(token)
+        && !is_verb_like(token)
+}
+
+/// A cláusula `[start, end)` contém um predicado finito completo —
+/// cabeça verbal finita governando um complemento dentro da própria
+/// cláusula? É o teste estrutural que separa predicado retomado de
+/// inciso entre vírgulas sem depender do sufixo da palavra de
+/// abertura (F1-residual7 da reauditoria 5):
+///
+/// - cabeça: token verbal finito ou infinitivo em início de
+///   cláusula, mas não gerúndio, cópula subjuntiva, demonstrativo
+///   nem abertura concessiva de classe fechada. Particípio não é
+///   excluído pela forma: o particípio absoluto de inciso vem com
+///   artigo ("dada a natureza", "suspensa a reunião") e o artigo
+///   já quebra o complemento governado, enquanto verbos finitos
+///   em -ida ("cuida", "convida") governam objeto nu. Infinitivo
+///   depois de preposição ("ao analisar relatórios") é adjunto,
+///   não cabeça;
+/// - complemento governado: ocorrência de termo sinal como objeto
+///   da cabeça ("organiza documentos"), substantivo de conteúdo
+///   colado ("analisa textos") ou preposição nua + substantivo de
+///   conteúdo ("trabalha com textos").
+///
+/// "regra geral", "dessa forma", "nessa hipótese", "data a
+/// urgência" e "agora" não têm cabeça com complemento: são inciso
+/// por construção, qualquer que seja o sufixo da abertura. Uma
+/// relativa dentro da cláusula ("revisa relatórios que chegam")
+/// não desfaz o predicado: a cabeça já governou o objeto antes do
+/// "que" (F8 da reauditoria 5).
+fn clause_has_finite_predicate_head(
+    segments: &[TokenSegment],
+    occurrences: &[TermOccurrence],
+    segment_index: usize,
+    start: usize,
+    end: usize,
+) -> bool {
+    let segment = &segments[segment_index];
+    (start..end).any(|head| {
+        let token = segment.tokens[head].as_str();
+        if !is_verb_like(token)
+            || is_gerund_like(token)
+            || SUBJUNCTIVE_COPULA_TOKENS.contains(&token)
+            || CONCESSIVE_OPENING_TOKENS.contains(&token)
+            || is_demonstrative_token(token)
+        {
+            return false;
+        }
+        // Infinitivo só é cabeça em início de cláusula ("analisar
+        // imagens"); depois de preposição é adjunto ("ao analisar
+        // relatórios", "por analisar imagens").
+        let infinitive = ["ar", "er", "ir"]
+            .iter()
+            .any(|suffix| token.ends_with(suffix));
+        if infinitive && head > start {
+            return false;
+        }
+        // Complemento 1: ocorrência de termo sinal governada pela
+        // cabeça — objeto depois dela ou frase que a inclui com o
+        // objeto ("organizar documentos").
+        let governs_occurrence = occurrences.iter().any(|occurrence| {
+            occurrence.segment == segment_index
+                && occurrence.start >= head
+                && occurrence.start < end
+                && occurrence.end > head + 1
+        });
+        if governs_occurrence {
+            return true;
+        }
+        // Complemento 2: objeto direto colado ("analisa textos").
+        // Artigo no caminho não conta ("data a urgência" é sintagma
+        // nominal de inciso, não predicado).
+        if head + 1 < end && is_content_noun(&segment.tokens[head + 1]) {
+            return true;
+        }
+        // Complemento 3: preposição nua + substantivo de conteúdo
+        // ("trabalha com textos", "cuida de fotos"), pulando
+        // artigos entre a preposição e o substantivo.
+        if head + 1 < end && BARE_PREPOSITION_TOKENS.contains(&segment.tokens[head + 1].as_str()) {
+            return (head + 2..end)
+                .find(|index| !FUNCTION_TOKENS.contains(&segment.tokens[*index].as_str()))
+                .is_some_and(|index| is_content_noun(&segment.tokens[index]));
+        }
+        false
+    })
+}
+
+/// O caminho entre o fim do cluster e a próxima ocorrência está
+/// bloqueado para a extensão do cluster? Bloqueia: conjunção,
+/// negação, contraste, cópula ou verbo finito genuíno fora de
+/// relativa. Não bloqueia: modificador comum — substantivo ou
+/// adjetivo em -em ("de origem comercial", "de margem alta", "de
+/// equipe jovem") é modificador do sintagma, e cópula/verbo dentro
+/// de relativa restritiva sem vírgula ("negociações que são
+/// complexas", "que demandam análise complexa") modifica o
+/// sintagma negado, não abre predicação nova (F1-residual8 da
+/// reauditoria 5). Verbo finito genuíno aqui é só morfologia
+/// inequívoca (-ou, -am, -aram/-eram/-iram, -iu): o sufixo -em
+/// sozinho nunca bloqueia, porque substantivos comerciais em -em
+/// são modificadores e um verbo finito real em caminho de
+/// modificador sem relativa nem vírgula não é fraseado gramatical;
+/// predicação separada de verdade já é limitada por vírgula,
+/// conjunção, negação e quebra de predicado (o fim do escopo).
+fn cluster_path_blocked(segment: &TokenSegment, from: usize, to: usize) -> bool {
+    let mut in_relative = false;
+    for token in &segment.tokens[from..to] {
+        let token = token.as_str();
+        if token == "que" {
+            in_relative = true;
+            continue;
+        }
+        if CONJUNCTION_TOKENS.contains(&token)
+            || NEGATION_TOKENS.contains(&token)
+            || CONTRAST_TOKENS.contains(&token)
+        {
+            return true;
+        }
+        if in_relative {
+            continue;
+        }
+        if COPULA_TOKENS.contains(&token) {
+            return true;
+        }
+        if token.chars().count() >= 5
+            && ["ou", "am", "aram", "eram", "iram", "iu"]
+                .iter()
+                .any(|suffix| token.ends_with(suffix))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Gerúndio ("analisando"): abre adjunto adverbial, não predicado
@@ -932,22 +1151,28 @@ struct TermOccurrence {
 /// Intervalos `[inicio, fim)` dos incisos entre vírgulas que abrem
 /// antes de qualquer consumo desde `guard_from`, até o token `q`.
 ///
-/// Regra posicional (redesenho da reauditoria 3 da PR #166): a
-/// primeira cláusula entre vírgulas após a negação, sem consumo
-/// prévio, é inciso por posição, qualquer que seja a palavra de
-/// abertura ("qualquer que seja…", "seja qual for…", "dada a
-/// natureza…", "circunstância alguma"), exceto quando abre com
-/// verbo finito estrito sem marcador quantificador ("Não, trabalha
-/// com textos, analisa imagens": "trabalha" é o predicado retomado
-/// e consome). Cláusulas seguintes só são inciso se não abrirem com
-/// finito estrito ou se contiverem marcador quantificador ("forma
-/// alguma" como segundo inciso). Depois que um verbo ou termo
-/// consumiu o escopo fora de inciso, a vírgula seguinte abre
-/// predicado ou lista, não inciso. Sem a vírgula de abertura, um
-/// adjunto preposicional, de gerúndio, concessivo, de particípio ou
-/// de cópula subjuntiva antes do verbo principal recebe o mesmo
-/// tratamento ("Não qualquer que seja a situação, analisa
-/// imagens").
+/// Regra posicional estrutural (redesenho da reauditoria 5 da PR
+/// #166): a cláusula entre vírgulas após a negação, sem consumo
+/// prévio, é inciso por posição — qualquer que seja a palavra de
+/// abertura ("regra geral", "dessa forma", "nessa hipótese", "data
+/// a urgência", "qualquer que seja…") — salvo se contiver um
+/// predicado finito completo, cabeça verbal governando um
+/// complemento dentro da cláusula ("trabalha com textos",
+/// "organiza documentos", "revisa relatórios que chegam"): nesse
+/// caso é o predicado retomado e consome o escopo. A decisão não
+/// depende mais do sufixo da palavra de abertura, que classificava
+/// demonstrativos e adverbiais em "a" como verbo e invertia a
+/// negação (F1-residual7). Cláusulas seguintes passam pelo mesmo
+/// teste, preservando o predicado retomado depois de um inciso
+/// ("Não, em hipótese alguma, organiza documentos, analisa
+/// imagens"). Depois que um verbo ou termo consumiu o escopo fora
+/// de inciso, a vírgula seguinte abre predicado ou lista, não
+/// inciso. Sem a vírgula de abertura, o texto antes da vírgula de
+/// fechamento recebe o mesmo tratamento quando também não contém
+/// predicado finito completo ("Não regra geral, analisa imagens",
+/// "Não qualquer que seja a situação, analisa imagens"); com
+/// predicado completo, consome ("Não trabalha com textos, analisa
+/// imagens", "não se trabalha com textos, analisa imagens").
 ///
 /// Tokens dentro de um inciso não contam como consumo para a quebra
 /// de predicado: substantivos de inciso como "circunstância",
@@ -972,20 +1197,24 @@ fn inciso_spans(
     loop {
         // Próxima vírgula de abertura antes de `q`.
         let Some(open) = (cursor..q).find(|index| segment.comma_before[*index]) else {
-            // Sem vírgula de abertura, um adjunto antes do verbo
-            // principal também não consome o escopo. Pronome como
-            // "se" não abre adjunto: "não se trabalha com textos,
-            // analisa imagens" mantém o predicado como consumo.
-            if spans.is_empty() && cursor < q {
-                let first = segment.tokens[cursor].as_str();
-                if ADJUNCT_START_TOKENS.contains(&first)
-                    || is_gerund_like(first)
-                    || CONCESSIVE_OPENING_TOKENS.contains(&first)
-                    || is_participle_like(first)
-                    || SUBJUNCTIVE_COPULA_TOKENS.contains(&first)
-                {
-                    spans.push((cursor, q));
-                }
+            // Sem vírgula de abertura: o trecho até a vírgula de
+            // fechamento em `q` é adjunto (não consome) quando não
+            // contém predicado finito completo. Sem vírgula de
+            // fechamento (`q` é o fim do segmento) o trecho é a
+            // região do predicado principal e nunca vira inciso.
+            if spans.is_empty()
+                && cursor < q
+                && q < segment.tokens.len()
+                && segment.comma_before[q]
+                && !clause_has_finite_predicate_head(
+                    segments,
+                    occurrences,
+                    segment_index,
+                    cursor,
+                    q,
+                )
+            {
+                spans.push((cursor, q));
             }
             break;
         };
@@ -1007,21 +1236,9 @@ fn inciso_spans(
         let close = (open + 1..=q)
             .find(|index| *index < segment.tokens.len() && segment.comma_before[*index])
             .unwrap_or(q);
-        // Predicado retomado não é inciso: abertura com verbo de
-        // predicado sem marcador quantificador nem de subordinação
-        // na cláusula ("trabalha com textos", "organiza
-        // documentos", "analisar imagens") consome o escopo em vez
-        // de abrir inciso. Cláusula subordinada ("venha o que
-        // vier", "toda vez que…") é inciso mesmo com abertura de
-        // sufixo verbal.
-        let open_token = segment.tokens[open].as_str();
-        let has_quantifier = segment.tokens[open..close]
-            .iter()
-            .any(|token| QUANTIFIER_MARKER_TOKENS.contains(&token.as_str()));
-        let has_subordinate_marker = segment.tokens[open..close]
-            .iter()
-            .any(|token| SUBORDINATE_MARKER_TOKENS.contains(&token.as_str()));
-        if is_predicate_verb_opening(open_token) && !has_quantifier && !has_subordinate_marker {
+        // Predicado retomado não é inciso: cláusula com predicado
+        // finito completo consome o escopo em vez de abrir inciso.
+        if clause_has_finite_predicate_head(segments, occurrences, segment_index, open, close) {
             break;
         }
         spans.push((open, close));
@@ -1224,11 +1441,12 @@ fn matched_terms_by_set(normalized: &str, sets: &[(&[&str], &[&str])]) -> Vec<Ve
                 continue;
             }
             // O verbo da posposta pode ser particípio elíptico
-            // ("imagens não analisadas neste cargo", F7).
+            // ("imagens não analisadas neste cargo", F7), incluindo
+            // irregulares em -to/-so pela morfologia da posição.
             let verb_follows = segment
                 .tokens
                 .get(j + 1)
-                .is_some_and(|next| is_verb_like(next) || is_participle_like(next));
+                .is_some_and(|next| is_verb_like(next) || is_participle_like_postposed(next));
             if !verb_follows {
                 continue;
             }
@@ -1288,14 +1506,19 @@ fn matched_terms_by_set(normalized: &str, sets: &[(&[&str], &[&str])]) -> Vec<Ve
                 .map(|occurrence| occurrence.start)
                 .min();
             // Fim do cluster da primeira ocorrência: ocorrências
-            // sobrepostas, adjacentes ou separadas por até 5 tokens
-            // modificadores sem bloqueador nem vírgula fazem parte
-            // do mesmo sintagma e compartilham a negação
-            // ("negociações complexas", "negociações muito
-            // complexas", "negociações de alta complexidade").
-            // Ampliar a folga erra na direção segura (falso
-            // negativo com incerteza), não afirmando ultra contra
-            // o texto.
+            // sobrepostas, adjacentes ou separadas por modificadores
+            // sem bloqueador nem vírgula fazem parte do mesmo
+            // sintagma e compartilham a negação ("negociações
+            // complexas", "negociações de origem comercial muito
+            // complexas", "negociações que são complexas"). Sem teto
+            // numérico de folga dentro do escopo: o teto de 5 tokens
+            // invertia com modificadores de 6–7 tokens
+            // (F1-residual8 da reauditoria 5). O limite é estrutural
+            // — vírgula, conjunção, negação, contraste, cópula/verbo
+            // finito fora de relativa e o fim do escopo (quebra de
+            // predicado) — e estender demais só nega junto (falso
+            // negativo com incerteza), nunca afirma ultra contra o
+            // texto.
             let first_end_max = first_start.and_then(|start| {
                 let mut cluster_end = occurrences
                     .iter()
@@ -1310,14 +1533,14 @@ fn matched_terms_by_set(normalized: &str, sets: &[(&[&str], &[&str])]) -> Vec<Ve
                         .filter(|occurrence| {
                             occurrence.segment == segment_index
                                 && occurrence.start >= start
-                                && occurrence.start <= cluster_end + 5
                                 && occurrence.start < scope_end
                                 && (occurrence.start <= cluster_end
-                                    || (!segment.tokens[cluster_end..occurrence.start]
-                                        .iter()
-                                        .any(|token| is_cluster_blocker(token))
-                                        && !(cluster_end + 1..=occurrence.start)
-                                            .any(|index| segment.comma_before[index])))
+                                    || (!cluster_path_blocked(
+                                        segment,
+                                        cluster_end,
+                                        occurrence.start,
+                                    ) && !(cluster_end + 1..=occurrence.start)
+                                        .any(|index| segment.comma_before[index])))
                         })
                         .map(|occurrence| occurrence.end)
                         .max()
@@ -2452,6 +2675,157 @@ mod recommendation_tests {
                 "responsabilidades: {responsibilities}"
             );
             assert_ne!(recommendation.tier, "visao");
+        }
+    }
+
+    #[test]
+    fn negacao_com_inciso_demonstrativo_e_adverbial_nao_recomenda_vl() {
+        // F1-residual7 (reauditoria 5 da PR #166): inciso com
+        // abertura demonstrativa/adverbial em "a" fora das listas
+        // era classificado como predicado pelo sufixo e invertia a
+        // negação. A regra posicional estrutural trata a cláusula
+        // sem predicado finito completo como inciso, qualquer que
+        // seja a abertura — paradigma inteiro, não palavras soltas.
+        for responsibilities in [
+            "Não, regra geral, analisa imagens",
+            "Não regra geral, analisa imagens",
+            "Não, dessa forma, analisa imagens",
+            "Não, desta forma, analisa imagens",
+            "Não, dessa maneira, analisa imagens",
+            "Não, dessa vez, analisa imagens",
+            "Não, desta vez, analisa imagens",
+            "Não dessa forma, analisa imagens",
+            "Não, nessa hipótese, analisa imagens",
+            "Não, nessa época, analisa imagens",
+            "Não, nesta situação, analisa imagens",
+            "Não, naquela situação, analisa imagens",
+            "Não, daquela forma, analisa imagens",
+            "Não, nessas hipóteses, analisa imagens",
+            "Não, naquelas situações, analisa imagens",
+            "Não, data a urgência, analisa imagens",
+            "Não, agora, analisa imagens",
+            "Não, porventura necessário, analisa imagens",
+            "Não, em nenhuma circunstância, dessa forma, analisa imagens",
+            "Não, em regra geral, analisa imagens",
+            "Não, de outra forma, analisa imagens",
+            "Não, a essa altura, analisa imagens",
+            "Não, salvo melhor juízo, analisa imagens",
+            "Não, quando solicitado, analisa imagens",
+            "Não, onde necessário, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn negacao_com_modificador_em_em_e_relativa_nao_recomenda_maior_porte() {
+        // F1-residual8 (reauditoria 5): substantivo/adjetivo em -em,
+        // relativa com cópula/verbo finito e modificador longo
+        // escapavam do cluster e invertiam a negação.
+        for responsibilities in [
+            "Não conduz negociações de origem comercial muito complexas",
+            "Não conduz negociações de origem internacional muito complexas",
+            "Não conduz negociações de margem alta muito complexas",
+            "Não conduz negociações de equipe jovem complexas",
+            "Não conduz negociações de ordem pública muito complexas",
+            "Não conduz negociações que são complexas",
+            "Não conduz negociações que demandam análise complexa",
+            "Não conduz negociações que exigem análise complexa",
+            "Não conduz negociações que envolvem decisões complexas",
+            "Não conduz negociações com clientes internacionais de grande porte muito complexas",
+            "Não conduz negociações com clientes internacionais de grande porte complexas",
+            "Não conduz negociações com empresas nacionais e internacionais de grande porte muito complexas",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3-ultra-550b-a55b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("complexidade detectados")),
+                "sinal de complexidade não pode ser declarado: {responsibilities}"
+            );
+        }
+
+        // Positivos correspondentes: sem negação, o mesmo
+        // modificador casa e recomenda o maior porte.
+        for responsibilities in [
+            "Conduz negociações de origem comercial muito complexas",
+            "Conduz negociações que são complexas",
+            "Conduz negociações com clientes internacionais de grande porte muito complexas",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3-ultra-550b-a55b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(!recommendation.uncertain);
+        }
+    }
+
+    #[test]
+    fn negacao_posposta_com_participio_irregular3_nao_recomenda_vl() {
+        // F7-residual3 (reauditoria 5): particípios irregulares em
+        // -to/-so fora da lista estendida.
+        for responsibilities in [
+            "Imagens não anexas neste cargo",
+            "Imagens não suspensas neste cargo",
+            "Fotos não ocultas nas atribuições",
+            "Imagens não omissas neste cargo",
+            "Fotos não dispersas nas atribuições",
+            "Imagens não manifestas neste cargo",
+            "Imagens não isentas neste cargo",
+            "Fotos não enxutas nas atribuições",
+            "Imagens não são anexas neste cargo",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+        }
+    }
+
+    #[test]
+    fn predicado_retomado_com_relativa_continua_casando() {
+        // F8 (reauditoria 5): relativa dentro do predicado retomado
+        // não pode transformar a cláusula em inciso; a cabeça já
+        // governou o complemento antes do "que".
+        for responsibilities in [
+            "Não, organiza documentos, analisa imagens",
+            "Não, trabalha com textos que chegam, analisa imagens",
+            "Não, organiza documentos que chegam, analisa imagens",
+            "Não, revisa relatórios que chegam, analisa imagens",
+            "Não, analisa textos que chegam, revisa imagens",
+            "Não, qualquer que seja o caso, revisa relatórios que chegam, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(!recommendation.uncertain);
         }
     }
 

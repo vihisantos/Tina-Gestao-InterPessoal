@@ -1,9 +1,9 @@
 # Modelo de Autoridade — Tina Platform
 
-**Status:** Especificação | **Fase:** 2 — Fundação Organizacional  
+**Status:** Implementado | **Fase:** 2 — Fundação Organizacional  
 **Issue:** #1 — Auditoria técnica e arquitetura do domínio organizacional
 
-> **Estado real da implementação nesta entrega:** o banco e o arquivo local de configuração mantêm `installation_id` e `owner_uuid`, e a inicialização confere se ambos correspondem. Isso estabelece uma identidade local persistida; **não implementa login, sessão autenticada ou autorização de proprietário**. Os comandos Tauri desta fase operam no contexto local do aplicativo. As regras abaixo descrevem o modelo-alvo e não devem ser interpretadas como funcionalidades já entregues.
+> **Estado real da implementação:** login local do proprietário, sessão autenticada e autorização central **estão implementados** (desde a PR #16 e evoluções posteriores). O login vive em `src/core/owner_auth.rs` (conta local com senha protegida por Argon2id, sessão apenas em memória com expiração e chave de 256 bits no cofre do Windows). A autorização vive na política central de `src/core/authorization.rs`, que nega por padrão e é aplicada pelo backend em toda ação administrativa. O banco e o arquivo local de configuração também mantêm `installation_id` e `owner_uuid`, e a inicialização confere se ambos correspondem. Este documento descreve o comportamento entregue; limites restantes estão nomeados na seção 7.
 
 ---
 
@@ -33,24 +33,31 @@ O proprietário é identificado por `installations.owner_uuid` (coluna TEXT).
 - Comparado com o registro persistido durante a inicialização; divergências interrompem o bootstrap
 - **Não é uma credencial e, isoladamente, não prova que a pessoa usando o aplicativo é o proprietário**
 
-### 2.2 Autenticação — ainda não implementada
+### 2.2 Autenticação — implementada (`src/core/owner_auth.rs`)
 
-O frontend **não deve** enviar o UUID do proprietário como prova de autenticação.
+O frontend **não envia** o UUID do proprietário como prova de autenticação. A autenticação é local e resolvida no backend:
 
-**Nesta entrega não existe login, sessão autenticada, token de proprietário ou resolução de identidade autenticada.** A presença de `owner_uuid` na configuração e no banco não autentica o usuário. Um mecanismo local de autenticação deverá ser especificado e implementado em uma fase própria antes de afirmar que operações estão protegidas por identidade autenticada.
+1. No primeiro acesso, o proprietário cria a conta local: a senha é protegida com **Argon2id** (hash em `owner_accounts.password_hash`, migration 007) e uma chave aleatória de 256 bits é guardada no **cofre do Windows**, com backup de recuperação cifrado pela senha (`owner_key_recovery`, migration 008).
+2. O login verifica a senha contra o hash Argon2id, com bloqueio temporário após tentativas falhas repetidas, e confere a chave do cofre contra o backup autenticado.
+3. A sessão desbloqueada vive **apenas em memória**, com expiração configurável; bloquear ou expirar a sessão nega toda ação administrativa seguinte. Não há token persistente de proprietário.
+4. Escritas sensíveis revalidam a sessão imediatamente antes do commit: se a sessão expirou ou mudou durante a transação, nada é confirmado.
 
-O modelo futuro deverá:
-1. Receber uma identidade autenticada por mecanismo local seguro
-2. Resolver essa identidade no backend
-3. Validar permissões com base na identidade resolvida, nunca em um UUID arbitrário enviado pela interface
+A presença de `owner_uuid` na configuração e no banco, isoladamente, continua não autenticando ninguém — quem autentica é a sessão desbloqueada pelo login.
 
-### 2.3 Autorização — modelo-alvo, não entregue nesta fase
+### 2.3 Autorização — política central implementada (`src/core/authorization.rs`)
 
-A autorização deverá ser determinada pelo backend **com base em quem está executando a operação**, não por IDs passivamente recebidos do frontend.
+A autorização é determinada pelo backend **com base em quem está executando a operação**, não por IDs passivamente recebidos do frontend.
 
-**Regra crítica para a implementação futura:** IDs recebidos do frontend são **seletores** que precisam ser validados.
+**Regra crítica:** IDs recebidos do frontend são **seletores** que precisam ser validados contra o escopo resolvido no backend.
 
-Os comandos organizacionais entregues nesta fase aplicam o escopo de instalação aos dados consultados e alterados, mas ainda não constituem um sistema completo de autenticação/autorização do proprietário ou de funcionários.
+A política central (`AuthorizationPolicy::authorize`) nega por padrão e decide assim:
+
+- **Escopo de instalação primeiro:** contexto e recurso precisam pertencer à mesma instalação; divergência ou instalação vazia nega, mesmo para o proprietário.
+- **Proprietário autenticado:** pode ler, escrever, administrar hierarquia e permissões em qualquer empresa da própria instalação. A troca de proprietário (`ChangeOwner`) é negada pela política comum e exige o fluxo de recuperação dedicado.
+- **Funcionário autenticado:** pode apenas **ler** recursos da própria empresa. Escritas e execuções de ferramentas de funcionários exigem, além desta política, uma concessão individual explícita e ativa verificada em `infra::agent_permissions` (migration 027); sem concessão correspondente, são negadas — e a negação de ferramenta gera evento `denied` na trilha.
+- **Contexto verificado:** `ActorContext` só é construído por um resolvedor autenticado no backend (`ActorContext::verified`, crate-private); nunca é desserializado do IPC.
+
+Os comandos organizacionais aplicam essa política via `TinaApp::require_owner` (sessão desbloqueada + política central) e validam o escopo de instalação/empresa nos repositórios antes de gravar. Escritas organizacionais negadas — por sessão bloqueada, por escopo ou por validação de autoridade — registram evento `denied` na trilha de auditoria organizacional, sem vazar detalhe interno; falhas de negócio não geram evento.
 
 ## 3. Proprietário vs Funcionário
 
@@ -72,30 +79,26 @@ O proprietário:
 | Busca no DB | `SELECT ... FROM installations WHERE owner_uuid = ?` | `SELECT ... FROM employees WHERE id = ?` |
 | Acesso total | Sim (hardcodeado) | Condicional (hierarquia + authority_level) |
 
-### 3.3 Pseudocódigo de Implementação
+### 3.3 Como a implementação decide (resumo do código)
 
 ```rust
-// Pseudocódigo conceitual
-impl TinaApp {
-    /// Verifica se a identidade autenticada é o proprietário
-    fn is_owner_identity(&self, identity: &Identity) -> bool {
-        // A identidade vem de um mecanismo de autenticação seguro,
-        // como session token validado ou API key autorizada
-        identity.is_owner
-    }
+// src/core/authorization.rs — política central, nega por padrão
+AuthorizationPolicy::authorize(&context, operation, resource_scope)?;
+// - instalação do contexto != instalação do recurso  => negado
+// - Actor::Owner + ChangeOwner                      => negado (fluxo dedicado)
+// - Actor::Owner + demais operações                  => permitido
+// - Actor::Employee + Read na própria empresa        => permitido
+// - Actor::Employee + qualquer outra operação        => negado
+//   (escrita/ferramenta de funcionário ainda exige concessão
+//    ativa em infra::agent_permissions)
 
-    /// Busca empresa de um funcionário via cadeia de relações
-    async fn get_employee_company(&self, employee_id: &str) -> Result<Option<String>, Error> {
-        sqlx::query_scalar!(
-            "SELECT c.id FROM employees e
-             JOIN positions p ON e.position_id = p.id
-             JOIN departments d ON p.department_id = d.id
-             JOIN companies c ON d.company_id = c.id
-             WHERE e.id = ?", employee_id
-        ).fetch_optional(&self.pool).await
-    }
-}
+// src/lib.rs — porta das ações administrativas
+TinaApp::require_owner(operation)?;
+// exige sessão desbloqueada (owner_auth) e aplica a política
+// central com Actor::Owner resolvido no backend
 ```
+
+A empresa de um funcionário é resolvida no backend pela cadeia funcionário → cargo → departamento → empresa, sempre escopada à instalação autenticada; funcionário de outra instalação não resolve empresa e a escrita é negada por escopo.
 
 ---
 
@@ -139,7 +142,7 @@ impl TinaApp {
 
 ### 5.2 Política Explícita
 
-TODO: Toda verificação de permissão deve passar por uma política explícita no backend.
+Toda verificação de permissão passa pela política explícita do backend (`AuthorizationPolicy` em `src/core/authorization.rs`), sem privilégio implícito por cargo, nível de autoridade ou `authority_override`. Concessões de ferramentas a funcionários são individuais, explícitas e revogáveis (`infra::agent_permissions`, migration 027), com concessão, revogação e negação auditadas.
 
 ### 5.3 Importância
 
@@ -149,15 +152,19 @@ TODO: Toda verificação de permissão deve passar por uma política explícita 
 
 ---
 
-## 6. Testes de Autoridade (a implementar)
+## 6. Testes de Autoridade (implementados)
 
-| Teste | Descrição | Resultado Esperado |
-|-------|-----------|-------------------|
-| T1 | Proprietário acessa funcionário de qualquer empresa | ✅ OK |
-| T2 | Funcionário tenta criar relação superior a si mesmo | ❌ AuthorizationError |
-| T3 | Funcionário tenta transferir para empresa sem permissão | ❌ AuthorizationError |
-| T4 | Funcionário com authority_override tenta acessar empresa B | ❌ AuthorizationError (policy explícita) |
-| T5 | Nenhum funcionário pode alterar owner_uuid | ❌ AuthorizationError |
+A política central tem testes unitários em `src/core/authorization.rs`, e os caminhos do proprietário têm testes de integração em `src/tests/audit.rs`, `src/tests/owner_auth.rs` e `src/tests/ipc_organizacional.rs`:
+
+| Teste | Descrição | Resultado |
+|-------|-----------|-----------|
+| T1 | Proprietário administra várias empresas da própria instalação | ✅ permitido (`owner_can_manage_multiple_companies`) |
+| T2 | Proprietário tenta cruzar instalações | ❌ negado (`owner_cannot_cross_installations`) |
+| T3 | Funcionário lê apenas a própria empresa | ✅/❌ conforme o escopo (`employee_reads_only_own_company`) |
+| T4 | Funcionário tenta escrever, gerir hierarquia/permissões ou trocar o proprietário | ❌ negado (`employee_cannot_escalate_permissions`) |
+| T5 | Funcionário sem empresa no recurso (acesso global) | ❌ negado (`no_global_access_for_employee`) |
+| T6 | Troca de proprietário pela política comum | ❌ negado, exige fluxo dedicado (`owner_change_requires_dedicated_flow`) |
+| T7 | Escrita organizacional com sessão bloqueada ou alvo fora de escopo | ❌ negado e registrado como `denied` na trilha (`generic_org_writes_denied_by_session_scope_and_authority_are_recorded`) |
 
 ---
 
@@ -165,9 +172,9 @@ TODO: Toda verificação de permissão deve passar por uma política explícita 
 
 - **owner_uuid** identifica o proprietário declarado no registro da instalação; não é credencial de autenticação
 - A conferência entre configuração e banco detecta divergência de identidade e interrompe a inicialização
-- **Autenticação local ainda deverá ser implementada** antes de afirmar que o proprietário está autenticado
-- **Autorização completa por identidade e políticas explícitas ainda deverá ser implementada**
-- O **frontend não deve enviar credenciais ou IDs de autorização**
+- **Autenticação local implementada**: conta com senha Argon2id, sessão em memória com expiração, chave no cofre do Windows com backup de recuperação (`src/core/owner_auth.rs`)
+- **Autorização por identidade implementada**: política central que nega por padrão (`src/core/authorization.rs`), aplicada pelo backend com escopo de instalação e empresa, e concessões individuais de ferramentas para funcionários (`infra::agent_permissions`)
+- O **frontend não envia credenciais nem IDs de autorização**; IDs recebidos são seletores validados no backend
 - **authority_override** é um atributo, não uma permissão automática
 - O **proprietário não é funcionário** — são identidades distintas
-- Este documento contém princípios e requisitos futuros; itens não implementados estão identificados como modelo-alvo
+- Limites conhecidos: o SQLite ainda não é criptografado pela chave do cofre (a chave está reservada para uso futuro no banco); a autenticação de funcionários como atores de sessão própria segue o modelo de concessão por ferramenta, sem login de funcionário no aplicativo

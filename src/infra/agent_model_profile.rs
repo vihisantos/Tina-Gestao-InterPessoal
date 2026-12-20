@@ -955,17 +955,26 @@ fn is_participle_like(token: &str) -> bool {
 }
 
 /// Particípio na posição posposta ("imagens não ___ neste cargo"):
-/// além da forma estreita, a morfologia fecha a classe dos
-/// irregulares em -to/-so ("suspensas", "ocultas", "manifestas",
-/// F7-residual3 da reauditoria 5). Só vale nessa posição, onde o
-/// token depois de "não/nunca/jamais" e do sujeito não pode ser
-/// verbo finito nem substantivo comum em fraseado gramatical, e
-/// errar a mais nega junto (direção segura), com a guarda de
-/// objeto colado preservando "analisa imagens não tratadas".
+/// além da forma estreita, a morfologia fecha a classe por
+/// terminações de concordância de particípio/adjetivo
+/// (-o/-a/-os/-as): cobre os irregulares em -to/-so
+/// ("suspensas", "ocultas", "manifestas", F7-residual3 da
+/// reauditoria 5), as regulares de radical curto ("usadas",
+/// "lidas") e os particípios curtos ("salvas", "limpas",
+/// F7-residual4 da reauditoria 6). Só vale nessa posição, onde o
+/// token depois de "não/nunca/jamais" e do sujeito ocupa o slot
+/// de predicado elíptico e não pode ser verbo finito nem
+/// substantivo comum em fraseado gramatical; adjetivo nesse slot
+/// ("não claras") também nega o sujeito, então errar a mais nega
+/// junto (direção segura), com a guarda de objeto colado
+/// preservando "analisa imagens não tratadas". A forma estreita
+/// de cabeça/conteúdo mantém o limiar ≥7, para "cuida" e
+/// "duvida" seguirem verbos finitos capazes de governar
+/// complemento.
 fn is_participle_like_postposed(token: &str) -> bool {
     is_participle_like(token)
         || (token.chars().count() >= 5
-            && ["to", "ta", "tos", "tas", "so", "sa", "sos", "sas"]
+            && ["o", "a", "os", "as"]
                 .iter()
                 .any(|suffix| token.ends_with(suffix)))
 }
@@ -1001,6 +1010,32 @@ fn is_content_noun(token: &str) -> bool {
         && !is_verb_like(token)
 }
 
+/// Cabeça com morfologia verbal finita inequívoca: cópulas
+/// listadas e terminações finitas que substantivo comum não tem
+/// (-ou, -am, -aram/-eram/-iram, -iu), o mesmo conjunto que
+/// `cluster_path_blocked` usa para verbo finito genuíno. Sufixo
+/// -a/-em/-ar/-er/-ir sozinho é homógrafo de substantivo
+/// ("forma", "origem", "lugar"), por isso não entra aqui.
+fn head_has_unambiguous_verbal_morphology(token: &str) -> bool {
+    COPULA_TOKENS.contains(&token)
+        || (token.chars().count() >= 5
+            && ["ou", "am", "aram", "eram", "iram", "iu"]
+                .iter()
+                .any(|suffix| token.ends_with(suffix)))
+}
+
+/// Substantivo de conteúdo no plural genérico ("textos",
+/// "documentos", "clientes", "fotos"): é a forma canônica do
+/// objeto verbal em texto de cargo. O complemento de um sintagma
+/// nominal de inciso vem no singular ou em massa ("forma de
+/// trabalho", "regra de ouro", "data limite"); exigir plural nos
+/// complementos 2/3 de cabeça homógrafa separa objeto verbal de
+/// genitivo/aposição nominal por morfologia de número, sem lista
+/// de palavras (F1-residual9 da reauditoria 6).
+fn is_plural_content_noun(token: &str) -> bool {
+    is_content_noun(token) && token.chars().count() >= 4 && token.ends_with('s')
+}
+
 /// A cláusula `[start, end)` contém um predicado finito completo —
 /// cabeça verbal finita governando um complemento dentro da própria
 /// cláusula? É o teste estrutural que separa predicado retomado de
@@ -1020,6 +1055,20 @@ fn is_content_noun(token: &str) -> bool {
 ///   da cabeça ("organiza documentos"), substantivo de conteúdo
 ///   colado ("analisa textos") ou preposição nua + substantivo de
 ///   conteúdo ("trabalha com textos").
+///
+/// Os complementos 2/3 são estreitados contra cabeça nominal
+/// homógrafa (F1-residual9 da reauditoria 6): substantivo terminado
+/// em "a" imita verbo de 3ª pessoa ("forma de trabalho" imita
+/// "trabalha com textos"), e o sufixo sozinho não distingue. Com
+/// cabeça de morfologia verbal inequívoca ou ocorrência governada
+/// (complemento 1), qualquer substantivo de conteúdo fecha; com
+/// cabeça homógrafa, só fecha substantivo de conteúdo no plural
+/// genérico, a forma canônica do objeto verbal em texto de cargo,
+/// enquanto o genitivo/aposição nominal do inciso vem no singular
+/// ("trabalho", "ouro", "pagamento", "limite"). Objeto singular
+/// de cabeça homógrafa ("organiza documento") vira inciso e cai
+/// no falso negativo seguro com incerteza declarada (família do
+/// F9), nunca em inversão.
 ///
 /// "regra geral", "dessa forma", "nessa hipótese", "data a
 /// urgência" e "agora" não têm cabeça com complemento: são inciso
@@ -1066,10 +1115,28 @@ fn clause_has_finite_predicate_head(
         if governs_occurrence {
             return true;
         }
+        // Complementos 2/3 estreitados contra cabeça nominal
+        // homógrafa (F1-residual9): cabeça inequívoca fecha com
+        // qualquer substantivo de conteúdo; cabeça homógrafa
+        // ("forma", "regra", "data") só fecha com plural genérico,
+        // a forma do objeto verbal, e não com o singular do
+        // genitivo/aposição nominal ("forma de trabalho"). Cabeça
+        // em -em nunca fecha por aqui: -em sozinho não é verbo
+        // finito genuíno (mesma leitura de `cluster_path_blocked`)
+        // e substantivos comerciais em -em ("origem", "margem")
+        // são cabeças nominais plausíveis de inciso.
+        let unambiguous_head = head_has_unambiguous_verbal_morphology(token);
+        let closes_with_content = |candidate: &str| {
+            if unambiguous_head {
+                is_content_noun(candidate)
+            } else {
+                !token.ends_with("em") && is_plural_content_noun(candidate)
+            }
+        };
         // Complemento 2: objeto direto colado ("analisa textos").
         // Artigo no caminho não conta ("data a urgência" é sintagma
         // nominal de inciso, não predicado).
-        if head + 1 < end && is_content_noun(&segment.tokens[head + 1]) {
+        if head + 1 < end && closes_with_content(&segment.tokens[head + 1]) {
             return true;
         }
         // Complemento 3: preposição nua + substantivo de conteúdo
@@ -1078,7 +1145,7 @@ fn clause_has_finite_predicate_head(
         if head + 1 < end && BARE_PREPOSITION_TOKENS.contains(&segment.tokens[head + 1].as_str()) {
             return (head + 2..end)
                 .find(|index| !FUNCTION_TOKENS.contains(&segment.tokens[*index].as_str()))
-                .is_some_and(|index| is_content_noun(&segment.tokens[index]));
+                .is_some_and(|index| closes_with_content(&segment.tokens[index]));
         }
         false
     })
@@ -2818,6 +2885,121 @@ mod recommendation_tests {
             "Não, revisa relatórios que chegam, analisa imagens",
             "Não, analisa textos que chegam, revisa imagens",
             "Não, qualquer que seja o caso, revisa relatórios que chegam, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(!recommendation.uncertain);
+        }
+    }
+
+    #[test]
+    fn negacao_posposta_com_participio_regular_curto_nao_recomenda_vl() {
+        // F7-residual4 (reauditoria 6): particípios regulares de
+        // radical curto na posposta invertiam quando o limiar da
+        // forma estreita subiu para ≥7 sem reposição na posposta.
+        for responsibilities in [
+            "Imagens não usadas neste cargo",
+            "Imagens não lidas neste cargo",
+            "Fotos não salvas nas atribuições",
+            "Imagens não limpas neste cargo",
+            "Documentos visuais não lidos neste cargo",
+            "Documentos visuais não usados neste cargo",
+            "Imagens não são usadas neste cargo",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+        }
+
+        // Guarda de objeto colado: o limiar baixo da posposta não
+        // pode derrubar o positivo de "analisa imagens não ___".
+        for responsibilities in ["Analisa imagens não tratadas", "Analisa imagens não usadas"] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(!recommendation.uncertain);
+        }
+    }
+
+    #[test]
+    fn inciso_nominal_com_genitivo_nao_vira_predicado() {
+        // F1-residual9 (reauditoria 6): inciso com cabeça nominal
+        // homógrafa + preposição nua + substantivo de conteúdo
+        // ("forma de trabalho") virava predicado retomado pelos
+        // complementos 2/3 e invertia a negação.
+        for responsibilities in [
+            "Não, forma de trabalho, analisa imagens",
+            "Não, regra de ouro, analisa imagens",
+            "Não, maneira de trabalho, analisa imagens",
+            "Não, forma de pagamento, analisa imagens",
+            "Não, data limite, analisa imagens",
+            "Não, em nenhuma circunstância, regra de ouro, analisa imagens",
+            "Não, lugar de trabalho, analisa imagens",
+            "Não, rotina de trabalho, analisa imagens",
+            "Não, data de vencimento, analisa imagens",
+            "Não, forma de atuação, analisa imagens",
+            "Não, origem de documentos, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+
+        // Objeto singular de cabeça homógrafa cai no falso negativo
+        // seguro com incerteza declarada (família do F9), sem
+        // inversão: a cláusula vira inciso e nada é afirmado.
+        let singular_object = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("Não, organiza documento, analisa imagens"),
+            &[],
+        ));
+        assert_ne!(
+            singular_object.recommended_model_id,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+        assert!(singular_object.uncertain);
+    }
+
+    #[test]
+    fn predicado_retomado_com_objeto_plural_ou_cabeca_inequivoca_continua_casando() {
+        // Guardas do estreitamento do F1-residual9: objeto no
+        // plural genérico fecha predicado de cabeça homógrafa, e
+        // cabeça de morfologia verbal inequívoca fecha até com
+        // objeto singular.
+        for responsibilities in [
+            "Não, trabalha com textos, analisa imagens",
+            "Não, organiza documentos, analisa imagens",
+            "Não, revisa relatórios, analisa imagens",
+            "Não, analisa textos que chegam, revisa imagens",
+            "Não, cuida de fotos, analisa imagens",
+            "Não, convida clientes, analisa imagens",
+            "Não, duvida de clientes, analisa imagens",
+            "Não, organizou documento, analisa imagens",
+            "Não, analisou texto, revisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));

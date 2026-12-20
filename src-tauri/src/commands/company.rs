@@ -47,14 +47,14 @@ fn get_installation_id(state: &TinaApp) -> String {
 pub async fn list_companies(state: State<'_, TinaApp>) -> Result<Vec<CompanyDto>, String> {
     let db = state
         .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("empresas"))?;
     let repo = db.companies();
     let installation_id = get_installation_id(&state);
 
     let companies = repo
         .list_by_installation(&installation_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("empresas"))?;
 
     Ok(companies.into_iter().map(CompanyDto::from).collect())
 }
@@ -67,21 +67,21 @@ pub async fn get_company(
 ) -> Result<CompanyDto, String> {
     let db = state
         .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("empresas"))?;
     let repo = db.companies();
     let installation_id = get_installation_id(&state);
 
     let company = repo
         .find_by_id(&company_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("empresas"))?;
 
     if !repo
         .belongs_to_installation(&company.id, &installation_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.ipc_message("empresas"))?
     {
-        return Err("Empresa não pertence à instalação atual".to_string());
+        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
     }
 
     Ok(CompanyDto::from(company))
@@ -99,7 +99,7 @@ pub async fn create_company(
             request.kind.as_deref().unwrap_or("business"),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("empresas"))?;
 
     Ok(CompanyDto::from(company))
 }
@@ -114,7 +114,7 @@ pub async fn update_company(
     state
         .owner_update_company_name(&company_id, &request.name)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("empresas"))?;
 
     Ok(())
 }
@@ -125,5 +125,5 @@ pub async fn archive_company(state: State<'_, TinaApp>, company_id: String) -> R
     state
         .owner_archive_company(&company_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("empresas"))
 }

@@ -58,7 +58,7 @@ pub async fn list_positions(
 ) -> Result<Vec<PositionDto>, String> {
     let db = state
         .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("cargos"))?;
     let pos_repo = db.positions();
     let dept_repo = db.departments();
     let installation_id = get_installation_id(&state);
@@ -67,7 +67,7 @@ pub async fn list_positions(
     let companies = company_repo
         .list_by_installation(&installation_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.ipc_message("cargos"))?
         .into_iter()
         .map(|c| c.id)
         .collect::<Vec<_>>();
@@ -77,7 +77,7 @@ pub async fn list_positions(
         if dept_repo
             .belongs_to_company(&department_id, &company_id)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.ipc_message("cargos"))?
         {
             found = true;
             break;
@@ -91,7 +91,7 @@ pub async fn list_positions(
     let positions = pos_repo
         .list_by_department(&department_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("cargos"))?;
 
     Ok(positions.into_iter().map(PositionDto::from).collect())
 }
@@ -104,7 +104,7 @@ pub async fn get_position(
 ) -> Result<PositionDto, String> {
     let db = state
         .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("cargos"))?;
     let pos_repo = db.positions();
     let company_repo = db.companies();
     let installation_id = get_installation_id(&state);
@@ -112,13 +112,13 @@ pub async fn get_position(
     let pos = pos_repo
         .find_by_id(&position_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("cargos"))?;
 
     // Verificar se alguma empresa da instalação tem este cargo (via cadeia)
     let companies = company_repo
         .list_by_installation(&installation_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.ipc_message("cargos"))?
         .into_iter()
         .map(|c| c.id)
         .collect::<Vec<_>>();
@@ -128,7 +128,7 @@ pub async fn get_position(
         if pos_repo
             .belongs_to_company(&position_id, &company_id)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.ipc_message("cargos"))?
         {
             found = true;
             break;
@@ -136,7 +136,7 @@ pub async fn get_position(
     }
 
     if !found {
-        return Err("Cargo não pertence à instalação atual".to_string());
+        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
     }
 
     Ok(PositionDto::from(pos))
@@ -157,7 +157,7 @@ pub async fn create_position(
             request.description.as_deref(),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("cargos"))?;
 
     Ok(PositionDto::from(position))
 }
@@ -172,12 +172,12 @@ pub async fn update_position(
     state
         .owner_update_position_name(&position_id, &request.name)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("cargos"))?;
 
     state
         .owner_update_position_description(&position_id, request.description.as_deref())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("cargos"))?;
 
     Ok(())
 }
@@ -191,5 +191,5 @@ pub async fn archive_position(
     state
         .owner_archive_position(&position_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("cargos"))
 }

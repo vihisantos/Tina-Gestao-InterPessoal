@@ -24,7 +24,9 @@ struct BootstrapInfo {
 /// Retorna o estado real da instalação Tina.
 #[tauri::command]
 fn bootstrap(app: State<'_, TinaApp>) -> Result<BootstrapInfo, String> {
-    let authenticated = app.owner_unlocked().map_err(|e| e.to_string())?;
+    let authenticated = app
+        .owner_unlocked()
+        .map_err(|e| e.ipc_message("inicialização"))?;
     Ok(BootstrapInfo {
         version: tina::VERSION.to_string(),
         database_path: if authenticated {
@@ -46,6 +48,16 @@ fn bootstrap(app: State<'_, TinaApp>) -> Result<BootstrapInfo, String> {
 #[tauri::command]
 fn ping() -> String {
     "pong".to_string()
+}
+
+#[cfg(test)]
+mod ping_tests {
+    use super::ping;
+
+    #[test]
+    fn ping_responde_pong() {
+        assert_eq!(ping(), "pong");
+    }
 }
 
 #[tauri::command]
@@ -161,7 +173,7 @@ async fn chat_pending_summary(
 ) -> Result<tina::infra::chat::ChatPendingSummary, String> {
     app.owner_chat_pending_summary()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("propostas"))
 }
 
 #[tauri::command]
@@ -414,7 +426,7 @@ async fn chat_pending_department(
 ) -> Result<Option<tina::infra::chat_tools::DepartmentProposal>, String> {
     app.owner_pending_department(&session_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("departamentos"))
 }
 
 #[tauri::command]
@@ -426,7 +438,7 @@ async fn chat_decide_department(
 ) -> Result<tina::infra::chat::ChatMessage, String> {
     app.owner_decide_department(&session_id, &proposal_id, approved)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("departamentos"))
 }
 
 #[tauri::command]
@@ -463,7 +475,7 @@ async fn chat_cancel_proposal(
 ) -> Result<tina::infra::chat::ChatMessage, String> {
     app.owner_cancel_proposal(&session_id, &proposal_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("propostas"))
 }
 
 #[tauri::command]

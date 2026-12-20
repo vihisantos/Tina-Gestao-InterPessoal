@@ -446,8 +446,8 @@ impl<'a> EmployeeRepository<'a> {
         new_position_id: &str,
         reason: Option<&str>,
     ) -> Result<crate::core::assignment::PositionChange> {
-        // Primeiro obter o company_id se não for fornecido
-        let _company_id = company_id; // Já fornecido
+        self.ensure_employee_in_scope(employee_id, company_id, installation_id)
+            .await?;
 
         crate::infra::AssignmentService::new(self.pool)
             .change_position_with_owner(
@@ -588,7 +588,34 @@ impl<'a> EmployeeRepository<'a> {
         Ok(())
     }
 
+    /// Exige que o funcionário pertença à empresa informada **e** à
+    /// instalação autenticada. Funcionário inexistente, de outra
+    /// empresa ou de outra instalação devolvem o mesmo erro, sem
+    /// revelar existência entre instalações (issue #9).
+    async fn ensure_employee_in_scope(
+        &self,
+        employee_id: &str,
+        company_id: &str,
+        installation_id: &str,
+    ) -> Result<()> {
+        let in_scope = self.belongs_to_company(employee_id, company_id).await?
+            && self
+                .belongs_to_installation(employee_id, installation_id)
+                .await?;
+        if !in_scope {
+            return Err(TinaError::Other("Funcionário não encontrado".to_string()));
+        }
+        Ok(())
+    }
+
     /// Criação com autoria verificada pelo serviço de aplicação.
+    ///
+    /// O cargo precisa pertencer à cadeia ativa da instalação
+    /// autenticada e o superior, quando informado, precisa ser um
+    /// funcionário ativo da mesma empresa do cargo. Cargo ou superior
+    /// inexistente, inativo ou de outra instalação/empresa convergem
+    /// para o mesmo erro, no padrão dos demais creates
+    /// organizacionais (issue #9).
     pub(crate) async fn create_as_owner(
         &self,
         installation_id: &str,
@@ -601,20 +628,70 @@ impl<'a> EmployeeRepository<'a> {
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
         let id = Uuid::new_v4().to_string();
 
-        sqlx::query(
+        // Empresa do cargo, escopada à instalação: cargo de outra
+        // instalação não resolve empresa aqui.
+        let company_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT c.id
+            FROM positions p
+            JOIN departments d ON d.id = p.department_id
+            JOIN companies c ON c.id = d.company_id
+            WHERE p.id = ? AND c.installation_id = ?
+              AND p.status = 'active' AND d.status = 'active' AND c.status = 'active'
+            "#,
+        )
+        .bind(position_id)
+        .bind(installation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let company_id = company_id.ok_or_else(|| {
+            TinaError::Unauthorized("cargo indisponível ou fora da instalação".into())
+        })?;
+
+        if let Some(supervisor_id) = supervisor_id {
+            let supervisor_ok: i64 = sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)
+                FROM employees e
+                JOIN positions p ON e.position_id = p.id
+                JOIN departments d ON p.department_id = d.id
+                WHERE e.id = ? AND e.status = 'active' AND d.company_id = ?
+                "#,
+            )
+            .bind(supervisor_id)
+            .bind(&company_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if supervisor_ok == 0 {
+                return Err(super::hierarchy::HierarchyError::SupervisorUnavailable.into());
+            }
+        }
+
+        let result = sqlx::query(
             r#"
             INSERT INTO employees (id, position_id, name, responsibilities, supervisor_id, model_config, status, is_active, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'active', 1, datetime('now'), datetime('now'))
+            SELECT ?, p.id, ?, ?, ?, ?, 'active', 1, datetime('now'), datetime('now')
+            FROM positions p
+            JOIN departments d ON d.id = p.department_id
+            JOIN companies c ON c.id = d.company_id
+            WHERE p.id = ? AND c.installation_id = ?
+              AND p.status = 'active' AND d.status = 'active' AND c.status = 'active'
             "#,
         )
         .bind(&id)
-        .bind(position_id)
         .bind(name)
         .bind(responsibilities)
         .bind(supervisor_id)
         .bind(PROVISIONAL_MODEL_CONFIG)
+        .bind(position_id)
+        .bind(installation_id)
         .execute(&mut *tx)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(TinaError::Unauthorized(
+                "cargo indisponível ou fora da instalação".into(),
+            ));
+        }
 
         if let Some(supervisor_id) = supervisor_id {
             super::hierarchy::HierarchyRepository::insert_history(
@@ -648,11 +725,8 @@ impl<'a> EmployeeRepository<'a> {
         company_id: &str,
         responsibilities: Option<&str>,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
-            return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
-            ));
-        }
+        self.ensure_employee_in_scope(employee_id, company_id, installation_id)
+            .await?;
 
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
 
@@ -679,11 +753,8 @@ impl<'a> EmployeeRepository<'a> {
         owner_id: &str,
         company_id: &str,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
-            return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
-            ));
-        }
+        self.ensure_employee_in_scope(employee_id, company_id, installation_id)
+            .await?;
 
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
 
@@ -711,11 +782,8 @@ impl<'a> EmployeeRepository<'a> {
         owner_id: &str,
         company_id: &str,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
-            return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
-            ));
-        }
+        self.ensure_employee_in_scope(employee_id, company_id, installation_id)
+            .await?;
 
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
 
@@ -745,11 +813,8 @@ impl<'a> EmployeeRepository<'a> {
         name: &str,
         responsibilities: Option<&str>,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
-            return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
-            ));
-        }
+        self.ensure_employee_in_scope(employee_id, company_id, installation_id)
+            .await?;
 
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
 
@@ -778,11 +843,8 @@ impl<'a> EmployeeRepository<'a> {
         company_id: &str,
         supervisor_id: Option<&str>,
     ) -> Result<()> {
-        if !self.belongs_to_company(employee_id, company_id).await? {
-            return Err(TinaError::Unauthorized(
-                "funcionário fora da empresa".into(),
-            ));
-        }
+        self.ensure_employee_in_scope(employee_id, company_id, installation_id)
+            .await?;
 
         crate::infra::HierarchyService::new(self.pool)
             .set_supervisor_with_owner(

@@ -49,11 +49,22 @@ async fn create_company_position_via_owner(app: &crate::TinaApp, label: &str) ->
 }
 
 async fn audit_count(app: &crate::TinaApp, entity_type: &str, action: &str, outcome: &str) -> i64 {
-    // Consulta direta à trilha pelo banco do aplicativo de teste.
-    let events = app
-        .owner_audit_events(None, 500)
+    // Consulta direta à trilha pelo banco do aplicativo de teste,
+    // paginando por cursor dentro do limite validado de 1 a 200.
+    let mut events = app
+        .owner_audit_events(None, 200)
         .await
         .expect("list audit events");
+    while let Some(last) = events.last() {
+        let page = app
+            .owner_audit_events_before(None, &last.id.clone(), 200)
+            .await
+            .expect("list audit events page");
+        if page.is_empty() {
+            break;
+        }
+        events.extend(page);
+    }
     events
         .iter()
         .filter(|event| {

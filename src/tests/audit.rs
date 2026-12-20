@@ -327,14 +327,22 @@ async fn company_owner_attribution_is_atomic_and_does_not_leak() {
     let events = crate::infra::audit::list_events(pool, "actor-install", None, 10)
         .await
         .unwrap();
-    assert_eq!(events.len(), 4);
+    // A criação com sessão bloqueada ("Locked") deixa um evento
+    // `denied` (issue #165); os demais são os sucessos atribuídos.
+    assert_eq!(events.len(), 5);
     assert_eq!(events[0].entity_id, internal.id);
     assert!(events[0].actor_id.is_none());
-    for event in &events[1..] {
+    for event in &events[1..4] {
         assert_eq!(event.entity_id, company.id);
         assert_eq!(event.actor_id.as_deref(), Some("actor-owner"));
         assert_eq!(event.actor_type.as_deref(), Some("owner"));
+        assert_eq!(event.outcome, "success");
     }
+    let denied = &events[4];
+    assert_eq!(denied.entity_type, "company");
+    assert_eq!(denied.action, "created");
+    assert_eq!(denied.outcome, "denied");
+    assert!(denied.actor_type.is_none() && denied.actor_id.is_none());
     let contexts: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM organizational_audit_actor_context")
             .fetch_one(pool)
@@ -371,31 +379,647 @@ async fn fresh_installation_and_restart_do_not_seed_organization() {
 
 #[tokio::test]
 async fn concurrent_writes_serialize_correctly() {
-    // SQLite serializa escritores, mas precisamos garantir atomicidade
-    // Este teste verifica que begin_owner_write funciona corretamente com pool válido
+    // Concorrência real (issue #165): várias tarefas escrevem ao
+    // mesmo tempo na mesma trilha pelo caminho público do
+    // proprietário. A trilha precisa terminar íntegra — sem perda,
+    // sem duplicidade, com autoria correta e ordem estável.
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
     let file =
         std::env::temp_dir().join(format!("tina-audit-concurrent-{}.db", uuid::Uuid::new_v4()));
-    let app = crate::TinaApp::initialize_at(&file, "concurrent-install", "concurrent-owner")
+    let app = Arc::new(
+        crate::TinaApp::initialize_at(&file, "concurrent-install", "concurrent-owner")
+            .await
+            .unwrap(),
+    );
+    app.unlock_owner_for_test().unwrap();
+
+    const TASKS: usize = 8;
+    const WRITES_PER_TASK: usize = 5;
+    let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
+    let mut handles = Vec::new();
+    for task in 0..TASKS {
+        let app = Arc::clone(&app);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let mut created = Vec::new();
+            for write in 0..WRITES_PER_TASK {
+                let company = app
+                    .owner_create_company(&format!("Empresa Concorrente {task}-{write}"))
+                    .await
+                    .expect("escrita concorrente do proprietário deve pousar");
+                created.push(company.id);
+            }
+            created
+        }));
+    }
+    let mut company_ids = Vec::new();
+    for handle in handles {
+        company_ids.extend(handle.await.unwrap());
+    }
+    assert_eq!(company_ids.len(), TASKS * WRITES_PER_TASK);
+    assert_eq!(
+        company_ids.iter().collect::<HashSet<_>>().len(),
+        company_ids.len(),
+        "nenhuma empresa duplicada"
+    );
+
+    let pool = app.database().pool();
+    let rows: Vec<(i64, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT rowid, id, entity_id, actor_type, actor_id FROM organizational_audit_events
+         WHERE installation_id = ? AND entity_type = 'company'
+           AND action = 'created' AND outcome = 'success'
+         ORDER BY rowid",
+    )
+    .bind("concurrent-install")
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), TASKS * WRITES_PER_TASK, "nenhum evento perdido");
+    assert_eq!(
+        rows.iter().map(|row| &row.1).collect::<HashSet<_>>().len(),
+        rows.len(),
+        "nenhum evento duplicado"
+    );
+    assert_eq!(
+        rows.iter().map(|row| &row.2).collect::<HashSet<_>>(),
+        company_ids.iter().collect::<HashSet<_>>(),
+        "cada empresa tem exatamente um evento"
+    );
+    assert!(
+        rows.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "rowids estritamente crescentes na ordem da trilha"
+    );
+    assert!(rows.iter().all(|row| {
+        row.3.as_deref() == Some("owner") && row.4.as_deref() == Some("concurrent-owner")
+    }));
+
+    let denied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events
+         WHERE installation_id = ? AND outcome = 'denied'",
+    )
+    .bind("concurrent-install")
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(denied, 0, "escrita autorizada não gera negada");
+    let contexts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM organizational_audit_actor_context")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(contexts, 0, "nenhum contexto de autoria vazado");
+
+    // A ordem vista pela consulta pública é a ordem de inserção, e a
+    // paginação por cursor percorre a trilha inteira sem repetir.
+    let page = crate::infra::audit::list_events(pool, "concurrent-install", None, 200)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), rows.len());
+    let expected_order: Vec<&String> = rows.iter().rev().map(|row| &row.1).collect();
+    assert_eq!(
+        page.iter().map(|event| &event.id).collect::<Vec<_>>(),
+        expected_order
+    );
+    let mut walked: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let batch = match &cursor {
+            None => crate::infra::audit::list_events(pool, "concurrent-install", None, 7)
+                .await
+                .unwrap(),
+            Some(before) => {
+                crate::infra::audit::list_events_before(pool, "concurrent-install", None, before, 7)
+                    .await
+                    .unwrap()
+            }
+        };
+        if batch.is_empty() {
+            break;
+        }
+        cursor = Some(batch.last().unwrap().id.clone());
+        walked.extend(batch.into_iter().map(|event| event.id));
+    }
+    assert_eq!(
+        walked,
+        expected_order
+            .iter()
+            .map(|id| (*id).clone())
+            .collect::<Vec<_>>(),
+        "cursor percorre a trilha sem perda nem repetição"
+    );
+
+    drop(app);
+    let _ = std::fs::remove_file(file);
+}
+
+#[tokio::test]
+async fn concurrent_denied_writes_are_all_recorded_without_duplicates() {
+    // Concorrência nas negadas (issue #165): tentativas simultâneas
+    // com sessão bloqueada geram um `denied` cada — sem perda, sem
+    // duplicidade e sem criar entidade alguma.
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let file = std::env::temp_dir().join(format!(
+        "tina-audit-concurrent-denied-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let app = Arc::new(
+        crate::TinaApp::initialize_at(
+            &file,
+            "concurrent-denied-install",
+            "concurrent-denied-owner",
+        )
+        .await
+        .unwrap(),
+    );
+    // Sessão bloqueada de propósito.
+
+    const TASKS: usize = 6;
+    const ATTEMPTS_PER_TASK: usize = 4;
+    let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
+    let mut handles = Vec::new();
+    for task in 0..TASKS {
+        let app = Arc::clone(&app);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            for attempt in 0..ATTEMPTS_PER_TASK {
+                let result = app
+                    .owner_create_company(&format!("Empresa Negada {task}-{attempt}"))
+                    .await;
+                assert!(
+                    matches!(result, Err(crate::error::TinaError::Unauthorized(_))),
+                    "sessão bloqueada nega a escrita"
+                );
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    let pool = app.database().pool();
+    let denied: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, entity_id, actor_type, actor_id FROM organizational_audit_events
+         WHERE installation_id = ? AND entity_type = 'company'
+           AND action = 'created' AND outcome = 'denied'",
+    )
+    .bind("concurrent-denied-install")
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        denied.len(),
+        TASKS * ATTEMPTS_PER_TASK,
+        "cada tentativa negada deixa exatamente um registro"
+    );
+    assert_eq!(
+        denied
+            .iter()
+            .map(|row| &row.0)
+            .collect::<HashSet<_>>()
+            .len(),
+        denied.len(),
+        "nenhuma negada duplicada"
+    );
+    assert!(denied
+        .iter()
+        .all(|row| { row.1 == "concurrent-denied-install" && row.2.is_none() && row.3.is_none() }));
+    let companies: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM companies")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(companies, 0, "nenhuma escrita negada criou empresa");
+
+    drop(app);
+    let _ = std::fs::remove_file(file);
+}
+
+#[tokio::test]
+async fn audit_query_limit_is_validated_between_1_and_200() {
+    // Item 1 da issue #165: limite fora de 1..=200 é rejeitado com
+    // erro de validação — negativo não vira "sem limite" no SQLite
+    // e nada é truncado em silêncio.
+    use crate::error::TinaError;
+    use crate::infra::audit::{list_events, list_events_before};
+
+    let file = std::env::temp_dir().join(format!("tina-audit-limit-{}.db", uuid::Uuid::new_v4()));
+    let app = crate::TinaApp::initialize_at(&file, "limit-install", "limit-owner")
+        .await
+        .unwrap();
+    app.unlock_owner_for_test().unwrap();
+    let pool = app.database().pool();
+    let company = CompanyRepository::new(pool)
+        .create("limit-install", "Empresa Limite")
+        .await
+        .unwrap();
+    let cursor = list_events(pool, "limit-install", None, 1).await.unwrap()[0]
+        .id
+        .clone();
+    assert!(!company.id.is_empty());
+
+    for invalid in [i64::MIN, -1, 0, 201, i64::MAX] {
+        let direct = list_events(pool, "limit-install", None, invalid).await;
+        assert!(
+            matches!(direct, Err(TinaError::Validation(_))),
+            "list_events rejeita limite {invalid}"
+        );
+        let paged = list_events_before(pool, "limit-install", None, &cursor, invalid).await;
+        assert!(
+            matches!(paged, Err(TinaError::Validation(_))),
+            "list_events_before rejeita limite {invalid} antes do cursor"
+        );
+        let owner = app.owner_audit_events(None, invalid).await;
+        assert!(
+            matches!(owner, Err(TinaError::Validation(_))),
+            "owner_audit_events rejeita limite {invalid}"
+        );
+        let owner_paged = app.owner_audit_events_before(None, &cursor, invalid).await;
+        assert!(
+            matches!(owner_paged, Err(TinaError::Validation(_))),
+            "owner_audit_events_before rejeita limite {invalid}"
+        );
+    }
+
+    for valid in [1, 200] {
+        assert_eq!(
+            list_events(pool, "limit-install", None, valid)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(app.owner_audit_events(None, valid).await.unwrap().len(), 1);
+    }
+
+    drop(app);
+    let _ = std::fs::remove_file(file);
+}
+
+#[tokio::test]
+async fn generic_org_writes_denied_by_session_scope_and_authority_are_recorded() {
+    // Item 3 da issue #165: escritas organizacionais genéricas
+    // negadas por sessão, escopo ou validação de autoridade geram
+    // `denied` equivalente ao das ferramentas; falha de negócio
+    // não gera evento.
+    use crate::error::TinaError;
+
+    let file =
+        std::env::temp_dir().join(format!("tina-audit-org-denied-{}.db", uuid::Uuid::new_v4()));
+    let app = crate::TinaApp::initialize_at(&file, "org-denied-install", "org-denied-owner")
+        .await
+        .unwrap();
+    let pool = app.database().pool();
+
+    async fn denied_events(pool: &sqlx::SqlitePool) -> Vec<(String, String, String)> {
+        sqlx::query_as(
+            "SELECT entity_type, entity_id, action FROM organizational_audit_events
+             WHERE installation_id = 'org-denied-install' AND outcome = 'denied'
+             ORDER BY rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    // Sessão bloqueada: cada escrita genérica nega e registra.
+    assert!(matches!(
+        app.owner_create_company("Empresa Bloqueada").await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_update_company_name("empresa-qualquer", "Novo Nome")
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_archive_department("departamento-qualquer").await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_create_position("departamento-qualquer", "Cargo", 1, 1, None)
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_deactivate_employee("funcionario-qualquer").await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert_eq!(
+        denied_events(pool).await,
+        vec![
+            (
+                "company".to_string(),
+                "org-denied-install".to_string(),
+                "created".to_string()
+            ),
+            (
+                "company".to_string(),
+                "empresa-qualquer".to_string(),
+                "updated".to_string()
+            ),
+            (
+                "department".to_string(),
+                "departamento-qualquer".to_string(),
+                "archived".to_string()
+            ),
+            (
+                "position".to_string(),
+                "org-denied-install".to_string(),
+                "created".to_string()
+            ),
+            (
+                "employee".to_string(),
+                "funcionario-qualquer".to_string(),
+                "deactivated".to_string()
+            ),
+        ]
+    );
+    let companies: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM companies")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(companies, 0, "negada por sessão não cria entidade");
+
+    // Sessão ativa, alvo fora de escopo: a validação de autoridade
+    // do repositório nega e o `denied` é registrado, sem vazar
+    // detalhe além do erro já existente.
+    app.unlock_owner_for_test().unwrap();
+    let company = app.owner_create_company("Empresa Escopo").await.unwrap();
+    assert!(matches!(
+        app.owner_update_company_name("empresa-fora-de-escopo", "Nome")
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_create_department("empresa-fora-de-escopo", "X", "Fora", None)
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    // Funcionário inexistente/fora de escopo: negação por escopo com
+    // o mesmo erro genérico de antes.
+    assert!(matches!(
+        app.owner_deactivate_employee("funcionario-fora-de-escopo")
+            .await,
+        Err(TinaError::Other(_))
+    ));
+    let denied = denied_events(pool).await;
+    assert_eq!(denied.len(), 8);
+    assert_eq!(
+        &denied[5..],
+        &[
+            (
+                "company".to_string(),
+                "empresa-fora-de-escopo".to_string(),
+                "updated".to_string()
+            ),
+            (
+                "department".to_string(),
+                "org-denied-install".to_string(),
+                "created".to_string()
+            ),
+            (
+                "employee".to_string(),
+                "funcionario-fora-de-escopo".to_string(),
+                "deactivated".to_string()
+            ),
+        ]
+    );
+
+    // Falha de negócio não é negação: nome duplicado e arquivar
+    // empresa com departamento ativo falham sem gerar `denied`.
+    assert!(app.owner_create_company("Empresa Escopo").await.is_err());
+    app.owner_create_department(&company.id, "OPS", "Operações", None)
+        .await
+        .unwrap();
+    assert!(app.owner_archive_company(&company.id).await.is_err());
+    assert_eq!(
+        denied_events(pool).await.len(),
+        8,
+        "falha de negócio não registra negada"
+    );
+
+    drop(app);
+    let _ = std::fs::remove_file(file);
+}
+
+#[tokio::test]
+async fn archive_out_of_scope_records_denied_without_oracle() {
+    // Correção do F1 da auditoria da PR #170 (issue #165):
+    // arquivar empresa/departamento/cargo fora de escopo registra
+    // `denied` como o update do mesmo alvo, sem vazar escopo —
+    // o erro externo é idêntico ao da recusa de negócio. Arquivar
+    // com dependentes ativos é negócio e não registra negada;
+    // arquivar válido continua funcionando.
+    use crate::error::TinaError;
+
+    let file = std::env::temp_dir().join(format!(
+        "tina-audit-archive-denied-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let app =
+        crate::TinaApp::initialize_at(&file, "archive-denied-install", "archive-denied-owner")
+            .await
+            .unwrap();
+    let pool = app.database().pool();
+
+    async fn denied_events(pool: &sqlx::SqlitePool) -> Vec<(String, String, String)> {
+        sqlx::query_as(
+            "SELECT entity_type, entity_id, action FROM organizational_audit_events
+             WHERE installation_id = 'archive-denied-install' AND outcome = 'denied'
+             ORDER BY rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    app.unlock_owner_for_test().unwrap();
+    let company = app.owner_create_company("Empresa Arquivo").await.unwrap();
+    let department = app
+        .owner_create_department(&company.id, "OPS", "Operações", None)
+        .await
+        .unwrap();
+    let position = app
+        .owner_create_position(&department.id, "Analista", 1, 1, None)
         .await
         .unwrap();
 
-    let pool = app.database().pool();
+    // Alvo inexistente: negação por escopo registra `denied` nos
+    // três arquivamentos, com o erro genérico de sempre.
+    let missing_company = app.owner_archive_company("empresa-inexistente").await;
+    let missing_department = app.owner_archive_department("depto-inexistente").await;
+    let missing_position = app.owner_archive_position("cargo-inexistente").await;
+    for result in [&missing_company, &missing_department, &missing_position] {
+        assert!(matches!(result, Err(TinaError::Other(_))));
+    }
+    assert_eq!(
+        denied_events(pool).await,
+        vec![
+            (
+                "company".to_string(),
+                "empresa-inexistente".to_string(),
+                "archived".to_string()
+            ),
+            (
+                "department".to_string(),
+                "depto-inexistente".to_string(),
+                "archived".to_string()
+            ),
+            (
+                "position".to_string(),
+                "cargo-inexistente".to_string(),
+                "archived".to_string()
+            ),
+        ]
+    );
 
-    // Verificar que begin_owner_write funciona corretamente - sem guardar o transaction
-    let result =
-        crate::infra::audit::begin_owner_write(pool, "concurrent-install", "concurrent-owner")
-            .await;
-    // Deve ser sucesso no primeiro acesso
-    assert!(result.is_ok());
-    let tx = result.unwrap();
+    // Alvo de outra instalação: mesma negação registrada, erro
+    // idêntico ao de id inexistente e trilha estrangeira intacta.
+    sqlx::query(
+        "INSERT INTO installations (id, name, root_path, version, owner_uuid)
+         VALUES ('archive-foreign-install', 'Estrangeira', '/archive-foreign', '1', 'archive-foreign-owner')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO companies (id, installation_id, name)
+         VALUES ('empresa-estrangeira', 'archive-foreign-install', 'Estrangeira')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO departments (id, company_id, name, code)
+         VALUES ('depto-estrangeiro', 'empresa-estrangeira', 'Estrangeiro', 'EXT')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO positions (id, department_id, name, level, authority_level)
+         VALUES ('cargo-estrangeiro', 'depto-estrangeiro', 'Estrangeiro', 1, 1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let foreign_company = app.owner_archive_company("empresa-estrangeira").await;
+    let foreign_department = app.owner_archive_department("depto-estrangeiro").await;
+    let foreign_position = app.owner_archive_position("cargo-estrangeiro").await;
+    assert_eq!(
+        foreign_company.unwrap_err().to_string(),
+        missing_company.unwrap_err().to_string(),
+        "estrangeira e inexistente são indistinguíveis"
+    );
+    assert_eq!(
+        foreign_department.unwrap_err().to_string(),
+        missing_department.unwrap_err().to_string()
+    );
+    assert_eq!(
+        foreign_position.unwrap_err().to_string(),
+        missing_position.unwrap_err().to_string()
+    );
+    let denied = denied_events(pool).await;
+    assert_eq!(denied.len(), 6);
+    assert_eq!(
+        &denied[3..],
+        &[
+            (
+                "company".to_string(),
+                "empresa-estrangeira".to_string(),
+                "archived".to_string()
+            ),
+            (
+                "department".to_string(),
+                "depto-estrangeiro".to_string(),
+                "archived".to_string()
+            ),
+            (
+                "position".to_string(),
+                "cargo-estrangeiro".to_string(),
+                "archived".to_string()
+            ),
+        ]
+    );
+    let foreign_denied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events
+         WHERE installation_id = 'archive-foreign-install' AND outcome = 'denied'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(foreign_denied, 0, "negada fica só na instalação própria");
+    let foreign_status: String =
+        sqlx::query_scalar("SELECT status FROM companies WHERE id = 'empresa-estrangeira'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(foreign_status, "active", "alvo estrangeiro não é arquivado");
 
-    // Limpar contextos pendentes
-    let _ = sqlx::query("DELETE FROM organizational_audit_actor_context")
-        .execute(pool)
-        .await;
+    // Dependentes ativos: recusa de negócio, sem `denied` — e com
+    // a mesma mensagem externa da negação por escopo.
+    app.owner_create_employee(&position.id, "Funcionária", None, None)
+        .await
+        .unwrap();
+    let busy_position = app.owner_archive_position(&position.id).await;
+    let busy_department = app.owner_archive_department(&department.id).await;
+    let busy_company = app.owner_archive_company(&company.id).await;
+    assert_eq!(
+        busy_company.unwrap_err().to_string(),
+        "empresa indisponível ou com departamentos ativos"
+    );
+    assert_eq!(
+        busy_department.unwrap_err().to_string(),
+        "departamento indisponível ou com cargos ativos"
+    );
+    assert_eq!(
+        busy_position.unwrap_err().to_string(),
+        "cargo indisponível ou com funcionários ativos"
+    );
+    assert_eq!(
+        denied_events(pool).await.len(),
+        6,
+        "recusa de negócio não registra negada"
+    );
 
-    // Fechar a transaction antes de dropar o app
-    drop(tx);
+    // Arquivamento válido segue funcionando, sem gerar negada.
+    let free_position = app
+        .owner_create_position(&department.id, "Estagiário", 1, 1, None)
+        .await
+        .unwrap();
+    app.owner_archive_position(&free_position.id).await.unwrap();
+    let empty_department = app
+        .owner_create_department(&company.id, "ADM", "Administrativo", None)
+        .await
+        .unwrap();
+    app.owner_archive_department(&empty_department.id)
+        .await
+        .unwrap();
+    let empty_company = app.owner_create_company("Empresa Vazia").await.unwrap();
+    app.owner_archive_company(&empty_company.id).await.unwrap();
+    let statuses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, status FROM positions WHERE id = ?
+         UNION ALL SELECT id, status FROM departments WHERE id = ?
+         UNION ALL SELECT id, status FROM companies WHERE id = ?",
+    )
+    .bind(&free_position.id)
+    .bind(&empty_department.id)
+    .bind(&empty_company.id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(statuses.iter().all(|(_, status)| status == "inactive"));
+    assert_eq!(
+        denied_events(pool).await.len(),
+        6,
+        "arquivamento válido não registra negada"
+    );
+
     drop(app);
     let _ = std::fs::remove_file(file);
 }
@@ -875,14 +1499,20 @@ async fn failed_write_operations_are_auditied() {
         "Criação de empresa deve falhar com sessão bloqueada"
     );
 
-    // Verificar se foi registrado como denied (via record_denied_owner_audit_read no require_owner)
-    // Nota: atualmente os métodos de escrita não registram denied automaticamente,
-    // então este teste verifica que o comportamento de falha está correto
-    // mas não verifica auditoria de denied para escrita
-
-    // Para testar auditoria de denied de escrita, precisamos modificar os métodos
-    // owner_create_company, owner_update_company_name, etc. para chamarem
-    // record_denied_owner_audit_write quando require_owner falhar
+    // Desde a issue #165 a escrita genérica negada por sessão
+    // registra o evento `denied` na trilha, como as ferramentas.
+    let denied: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT entity_type, action, actor_type, actor_id FROM organizational_audit_events
+         WHERE installation_id = ? AND outcome = 'denied'",
+    )
+    .bind("write-denied-install")
+    .fetch_all(app.database().pool())
+    .await
+    .unwrap();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].0, "company");
+    assert_eq!(denied[0].1, "created");
+    assert!(denied[0].2.is_none() && denied[0].3.is_none());
 
     drop(app);
     let _ = std::fs::remove_file(file);

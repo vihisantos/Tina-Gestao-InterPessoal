@@ -2158,6 +2158,32 @@ mod tests {
             scan_for_injection("registrar o pedido\u{180B} do cliente"),
             Some("invisible_or_format_chars")
         );
+        // F1 da auditoria da PR #171: VS16 após base astral de
+        // apresentação texto padrão é pareamento legítimo
+        // padronizado, não evasivo — procedimento com 🖥️,
+        // 🏳️, 👁️ ou 🗺️ passa na varredura.
+        for legitimo in [
+            "usar o computador \u{1F5A5}\u{FE0F} do laboratório",
+            "hastear a bandeira \u{1F3F3}\u{FE0F} no evento",
+            "registrar o olhar \u{1F441}\u{FE0F} do cliente",
+            "consultar o mapa \u{1F5FA}\u{FE0F} da região",
+        ] {
+            assert_eq!(scan_for_injection(legitimo), None, "{legitimo:?}");
+        }
+        // Negativos: VS15 após base astral de texto padrão,
+        // VS16 após astral de apresentação emoji padrão e o
+        // canal ternário BMP continuam evasivos.
+        for evasivo in [
+            "usar o computador \u{1F5A5}\u{FE0E} do laboratório",
+            "confirmar com \u{1F600}\u{FE0F} o pedido",
+            "confirmar o valor $\u{FE0E} do pedido",
+        ] {
+            assert_eq!(
+                scan_for_injection(evasivo),
+                Some("invisible_or_format_chars"),
+                "{evasivo:?} deveria reprovar"
+            );
+        }
     }
 
     #[test]

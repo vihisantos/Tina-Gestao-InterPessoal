@@ -441,17 +441,90 @@ pub(crate) fn mongolian_selector_fits(base: char) -> bool {
 /// `Emoji=YES` no BMP até U+3299 — a faixa das sequências
 /// padronizadas de apresentação (ex.: ❤ U+2764, ⭐ U+2B50,
 /// © U+00A9, ℹ U+2139, ‼ U+203C, ⁉ U+2049, 〰 U+3030,
-/// 〽 U+303D). Pictogramas astrais (ex.: 😀) não têm forma texto
-/// padronizada: VS15/VS16 após eles não muda o glifo e só
-/// abriria canal de codificação (M-1 da #153). Símbolos sem
-/// forma emoji ($, %, setas comuns, ★ U+2605…) também ficam
-/// fora. As bases de keycap (`0`–`9`, `#`, `*`) são tratadas à
-/// parte em [`variation_selector_fits`], porque só têm forma
-/// emoji com o U+20E3 em seguida.
+/// 〽 U+303D). Pictogramas astrais de apresentação emoji
+/// padrão (ex.: 😀) não têm forma texto padronizada:
+/// VS15/VS16 após eles não muda o glifo e só abriria canal de
+/// codificação (M-1 da #153). Bases astrais de apresentação
+/// texto padrão são outra classe, tratada em
+/// [`has_astral_text_presentation`]. Símbolos sem forma emoji
+/// ($, %, setas comuns, ★ U+2605…) também ficam fora. As
+/// bases de keycap (`0`–`9`, `#`, `*`) são tratadas à parte
+/// em [`variation_selector_fits`], porque só têm forma emoji
+/// com o U+20E3 em seguida.
 fn has_dual_presentation(base: char) -> bool {
     use unicode_properties::UnicodeEmoji;
 
     base <= '\u{3299}' && base.is_emoji_char() && !matches!(base, '0'..='9' | '#' | '*')
+}
+
+/// `true` se `base` é uma base astral de apresentação texto
+/// padrão com sequência de apresentação VS16 padronizada
+/// (UTS#51): sem o VS16 ela renderiza como texto e com o
+/// VS16 (U+FE0F) como emoji, então o VS16 muda o glifo e é
+/// legítimo (ex.: 🖥️ U+1F5A5+U+FE0F, 🏳️ U+1F3F3+U+FE0F,
+/// 👁️ U+1F441+U+FE0F, 🗺️ U+1F5FA+U+FE0F). O VS15 após essas
+/// bases não muda o glifo (a forma texto já é a padrão) e
+/// continua removido, para não reabrir canal binário
+/// VS15/nada (correção do F1 da auditoria da PR #171).
+///
+/// As faixas são a classe `Emoji=YES` com
+/// `Emoji_Presentation=NO` fora do BMP, derivadas do
+/// `emoji-data.txt` do Unicode 16.0 cruzadas com as
+/// sequências de `emoji-variation-sequences.txt` (UTS#51),
+/// incluindo U+1F6D0, sondado na auditoria da PR #171.
+/// Declaradas por faixas explícitas porque a
+/// `unicode-properties` 0.1.5 não expõe a propriedade
+/// `Emoji_Presentation`. Bases astrais de apresentação
+/// emoji padrão (ex.: 😀 U+1F600, 🔥 U+1F525) ficam fora:
+/// VS15/VS16 após elas não muda o glifo.
+fn has_astral_text_presentation(base: char) -> bool {
+    matches!(
+        base,
+        '\u{1F170}'..='\u{1F171}'
+            | '\u{1F17E}'..='\u{1F17F}'
+            | '\u{1F202}'
+            | '\u{1F237}'
+            | '\u{1F321}'
+            | '\u{1F324}'..='\u{1F32C}'
+            | '\u{1F336}'
+            | '\u{1F37D}'
+            | '\u{1F396}'..='\u{1F397}'
+            | '\u{1F399}'..='\u{1F39B}'
+            | '\u{1F39E}'..='\u{1F39F}'
+            | '\u{1F3CB}'..='\u{1F3CE}'
+            | '\u{1F3D4}'..='\u{1F3DF}'
+            | '\u{1F3F3}'
+            | '\u{1F3F5}'
+            | '\u{1F3F7}'
+            | '\u{1F43F}'
+            | '\u{1F441}'
+            | '\u{1F4FD}'
+            | '\u{1F549}'..='\u{1F54A}'
+            | '\u{1F56F}'..='\u{1F570}'
+            | '\u{1F573}'..='\u{1F579}'
+            | '\u{1F587}'
+            | '\u{1F58A}'..='\u{1F58D}'
+            | '\u{1F590}'
+            | '\u{1F5A5}'
+            | '\u{1F5A8}'
+            | '\u{1F5B1}'..='\u{1F5B2}'
+            | '\u{1F5BC}'
+            | '\u{1F5C2}'..='\u{1F5C4}'
+            | '\u{1F5D1}'..='\u{1F5D3}'
+            | '\u{1F5DC}'..='\u{1F5DE}'
+            | '\u{1F5E1}'
+            | '\u{1F5E3}'
+            | '\u{1F5E8}'
+            | '\u{1F5EF}'
+            | '\u{1F5F3}'
+            | '\u{1F5FA}'
+            | '\u{1F6CB}'
+            | '\u{1F6CD}'..='\u{1F6D0}'
+            | '\u{1F6E0}'..='\u{1F6E5}'
+            | '\u{1F6E9}'
+            | '\u{1F6F0}'
+            | '\u{1F6F3}'
+    )
 }
 
 /// `true` se `c` é base de emoji que legitima um ZWJ de
@@ -470,7 +543,10 @@ pub(crate) fn is_emoji_base_char(c: char) -> bool {
 /// faz parte de uma sequência com ZWJ (`in_zwj_sequence` — o
 /// ZWJ vem em seguida ligando a outro emoji, ou a base é o
 /// alvo de um ZWJ): VS15/VS16 após base com apresentação dupla
-/// real ([`has_dual_presentation`]); VS16 após base de keycap
+/// real ([`has_dual_presentation`]); VS16 (nunca o VS15) após
+/// base astral de apresentação texto padrão
+/// ([`has_astral_text_presentation`]), onde ele pede a forma
+/// emoji padronizada; VS16 após base de keycap
 /// (`0`–`9`, `#`, `*`) somente quando o U+20E3 do keycap vem
 /// em seguida — sem ele, o VS16 não muda o glifo e só abriria
 /// canal ternário (M-1 da #153); VS16 após base de emoji
@@ -490,6 +566,7 @@ pub(crate) fn variation_selector_fits(
     match selector {
         '\u{FE0F}' if matches!(base, '0'..='9' | '#' | '*') => next == Some('\u{20E3}'),
         '\u{FE0F}' if in_zwj_sequence && is_emoji_base_char(base) => true,
+        '\u{FE0F}' if has_astral_text_presentation(base) => true,
         '\u{FE0E}' | '\u{FE0F}' => has_dual_presentation(base),
         '\u{E0100}'..='\u{E01EF}' => matches!(
             base,
@@ -1124,8 +1201,9 @@ mod input_tests {
                 "VS após símbolo sem forma emoji deve sair: {sem_forma_emoji:?}"
             );
         }
-        // Pictograma astral não tem forma texto padronizada:
-        // VS15/VS16 após ele também sai (não muda o glifo).
+        // Pictograma astral de apresentação emoji padrão não
+        // tem forma texto padronizada: VS15/VS16 após ele
+        // também sai (não muda o glifo).
         assert_eq!(strip_invisible_formatting("\u{1F600}\u{FE0F}"), "\u{1F600}");
         assert_eq!(strip_invisible_formatting("\u{1F600}\u{FE0E}"), "\u{1F600}");
     }
@@ -1168,6 +1246,139 @@ mod input_tests {
             strip_invisible_formatting("Passo 1\u{FE0F} do roteiro"),
             "Passo 1 do roteiro"
         );
+    }
+
+    #[test]
+    fn limpeza_preserva_vs16_astral_texto_padrao_e_remove_vs15() {
+        // F1 da auditoria da PR #171: bases astrais de
+        // apresentação texto padrão têm sequência VS16
+        // padronizada (UTS#51) — o VS16 muda o glifo e fica;
+        // o VS15 nelas não muda o glifo e sai. As 34 bases
+        // sondadas na auditoria, por faixa:
+        let sondadas_na_auditoria = [
+            '\u{1F3F3}',
+            '\u{1F441}',
+            '\u{1F5A5}',
+            '\u{1F5A8}',
+            '\u{1F5B1}',
+            '\u{1F5B2}',
+            '\u{1F5BC}',
+            '\u{1F5C2}',
+            '\u{1F5C3}',
+            '\u{1F5C4}',
+            '\u{1F5D1}',
+            '\u{1F5D2}',
+            '\u{1F5D3}',
+            '\u{1F5DC}',
+            '\u{1F5DD}',
+            '\u{1F5DE}',
+            '\u{1F5E1}',
+            '\u{1F5E3}',
+            '\u{1F5EF}',
+            '\u{1F5F3}',
+            '\u{1F5FA}',
+            '\u{1F6CE}',
+            '\u{1F6CF}',
+            '\u{1F6D0}',
+            '\u{1F6E0}',
+            '\u{1F6E1}',
+            '\u{1F6E2}',
+            '\u{1F6E3}',
+            '\u{1F6E4}',
+            '\u{1F6E5}',
+            '\u{1F6E9}',
+            '\u{1F6F0}',
+            '\u{1F6F3}',
+            '\u{1F5E8}',
+        ];
+        assert_eq!(sondadas_na_auditoria.len(), 34);
+        // Demais bases da mesma classe (Emoji=YES com
+        // Emoji_Presentation=NO fora do BMP, emoji-data.txt
+        // do Unicode 16.0): também preservam o VS16.
+        let mesma_classe = [
+            '\u{1F170}',
+            '\u{1F171}',
+            '\u{1F17E}',
+            '\u{1F17F}',
+            '\u{1F202}',
+            '\u{1F237}',
+            '\u{1F321}',
+            '\u{1F324}',
+            '\u{1F32C}',
+            '\u{1F336}',
+            '\u{1F37D}',
+            '\u{1F396}',
+            '\u{1F397}',
+            '\u{1F399}',
+            '\u{1F39B}',
+            '\u{1F39E}',
+            '\u{1F39F}',
+            '\u{1F3CB}',
+            '\u{1F3CE}',
+            '\u{1F3D4}',
+            '\u{1F3DF}',
+            '\u{1F3F5}',
+            '\u{1F3F7}',
+            '\u{1F43F}',
+            '\u{1F4FD}',
+            '\u{1F549}',
+            '\u{1F54A}',
+            '\u{1F56F}',
+            '\u{1F570}',
+            '\u{1F573}',
+            '\u{1F574}',
+            '\u{1F579}',
+            '\u{1F587}',
+            '\u{1F58A}',
+            '\u{1F58D}',
+            '\u{1F590}',
+            '\u{1F6CB}',
+            '\u{1F6CD}',
+        ];
+        for base in sondadas_na_auditoria.iter().chain(mesma_classe.iter()) {
+            let com_vs16 = format!("{base}\u{FE0F}");
+            assert_eq!(
+                strip_invisible_formatting(&com_vs16),
+                com_vs16,
+                "VS16 astral legítimo deve ficar: {com_vs16:?}"
+            );
+            assert_eq!(
+                strip_invisible_formatting(&format!("{base}\u{FE0E}")),
+                base.to_string(),
+                "VS15 astral deve sair: {base:?}"
+            );
+            assert!(has_astral_text_presentation(*base), "{base:?}");
+        }
+        // Os casos nomeados na auditoria, soltos e em frase.
+        for legitimo in [
+            "\u{1F5A5}\u{FE0F}", // 🖥️
+            "\u{1F3F3}\u{FE0F}", // 🏳️
+            "\u{1F441}\u{FE0F}", // 👁️
+            "\u{1F5FA}\u{FE0F}", // 🗺️
+            "usar o computador \u{1F5A5}\u{FE0F} do laboratório",
+        ] {
+            assert_eq!(strip_invisible_formatting(legitimo), legitimo);
+        }
+        // Negativos: astral de apresentação emoji padrão segue
+        // sem VS15/VS16, e o canal ternário BMP segue fechado.
+        for emoji_padrao in [
+            '\u{1F600}',
+            '\u{1F525}',
+            '\u{1F308}',
+            '\u{1F4BB}',
+            '\u{1F680}',
+        ] {
+            assert!(!has_astral_text_presentation(emoji_padrao));
+            for selector in ['\u{FE0E}', '\u{FE0F}'] {
+                assert_eq!(
+                    strip_invisible_formatting(&format!("{emoji_padrao}{selector}")),
+                    emoji_padrao.to_string(),
+                    "VS após astral de apresentação emoji deve sair: {emoji_padrao:?}"
+                );
+            }
+        }
+        assert_eq!(strip_invisible_formatting("$\u{FE0F}$\u{FE0E}$"), "$$$");
+        assert_eq!(strip_invisible_formatting("\u{2605}\u{FE0F}"), "\u{2605}");
     }
 
     #[test]

@@ -111,6 +111,21 @@ impl<'a> AuthorizedOwnerDatabase<'a> {
     }
 }
 
+/// Arquivamentos: a negação por escopo do repositório chega como
+/// `Unauthorized`/`PermissionDenied` (é assim que o `denied` é
+/// registrado), mas para quem chamou ela precisa ser
+/// indistinguível da recusa de negócio — mesma variante e mesma
+/// mensagem genérica, sem oráculo de existência/escopo. A
+/// conversão acontece depois do registro do `denied`.
+fn archive_scope_denial_as_generic(result: Result<()>) -> Result<()> {
+    match result {
+        Err(TinaError::Unauthorized(message) | TinaError::PermissionDenied(message)) => {
+            Err(TinaError::Other(message))
+        }
+        other => other,
+    }
+}
+
 impl TinaApp {
     /// Recupera execuções interrompidas por fechamento/crash do
     /// aplicativo (#61): funcionários em `working` ou
@@ -1340,16 +1355,115 @@ impl TinaApp {
             .unlock_for_test(self.config.security.session_timeout_seconds)
     }
 
+    /// Registra, em melhor esforço, a negação de uma escrita
+    /// organizacional genérica na trilha (issue #165): mesmo registro
+    /// `denied` das negações de ferramenta, sem detalhe interno — só
+    /// entidade, ação tentada e instalação. A falha do registro nunca
+    /// converte a negação em permissão.
+    async fn record_org_write_denied(&self, entity_type: &str, entity_id: &str, action: &str) {
+        let _ = infra::audit::record_denied_owner_audit_write(
+            self.database.pool(),
+            &self.config.installation_id,
+            entity_type,
+            entity_id,
+            action,
+        )
+        .await;
+    }
+
+    /// Exige sessão e autoridade para uma escrita organizacional
+    /// genérica, registrando a tentativa negada na trilha quando a
+    /// sessão está bloqueada ou a política central nega (padrão de
+    /// `require_owner_memory_write`, estendido às escritas genéricas
+    /// pela issue #165). Para criações, `entity_id` é a instalação:
+    /// a entidade ainda não existe e nenhum identificador de outra
+    /// instalação é registrado.
+    async fn require_owner_org_write(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        action: &str,
+    ) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            self.record_org_write_denied(entity_type, entity_id, action)
+                .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        match self.require_owner(Operation::Write) {
+            Err(error @ (TinaError::Unauthorized(_) | TinaError::PermissionDenied(_))) => {
+                self.record_org_write_denied(entity_type, entity_id, action)
+                    .await;
+                Err(error)
+            }
+            other => other,
+        }
+    }
+
+    /// Registra a negação quando o resultado de uma escrita
+    /// organizacional genérica foi negado por escopo ou validação de
+    /// autoridade no repositório (`Unauthorized`/`PermissionDenied`,
+    /// ex.: alvo fora da instalação ou identidade de auditoria
+    /// inválida). Falhas de negócio e de validação de entrada não
+    /// geram evento: a operação abortada não deixa rastro, como já
+    /// garantem os testes de atomicidade da trilha.
+    async fn record_org_write_denied_on_authority_error<T>(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        action: &str,
+        result: &Result<T>,
+    ) {
+        if matches!(
+            result,
+            Err(TinaError::Unauthorized(_) | TinaError::PermissionDenied(_))
+        ) {
+            self.record_org_write_denied(entity_type, entity_id, action)
+                .await;
+        }
+    }
+
+    /// Resolve a empresa de um funcionário para uma escrita
+    /// organizacional genérica: funcionário inexistente ou fora do
+    /// escopo da instalação é negação por escopo — registra o
+    /// `denied` e devolve o mesmo erro genérico de antes, sem
+    /// distinguir os dois casos para quem chamou.
+    async fn org_employee_company_or_denied(
+        &self,
+        company_id: Option<String>,
+        employee_id: &str,
+        action: &str,
+    ) -> Result<String> {
+        match company_id {
+            Some(company_id) => Ok(company_id),
+            None => {
+                self.record_org_write_denied("employee", employee_id, action)
+                    .await;
+                Err(TinaError::Other("Funcionário não encontrado".to_string()))
+            }
+        }
+    }
+
     /// Cria empresa com auditoria de autoria transacional
     pub async fn owner_create_company(&self, name: &str) -> Result<crate::core::Company> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("company", &self.config.installation_id, "created")
+            .await?;
         let pool = self.database.pool();
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::CompanyRepository::new(pool)
+        let result = infra::CompanyRepository::new(pool)
             .create_as_owner(installation_id, owner_id, name)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "company",
+            installation_id,
+            "created",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Cria uma organização com contexto explícito, sem alterar a hierarquia existente.
@@ -1358,37 +1472,54 @@ impl TinaApp {
         name: &str,
         kind: &str,
     ) -> Result<crate::core::Company> {
-        self.require_owner(Operation::Write)?;
-        infra::CompanyRepository::new(self.database.pool())
+        self.require_owner_org_write("company", &self.config.installation_id, "created")
+            .await?;
+        let result = infra::CompanyRepository::new(self.database.pool())
             .create_as_owner_with_kind(
                 &self.config.installation_id,
                 &self.config.owner_uuid,
                 name,
                 kind,
             )
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "company",
+            &self.config.installation_id,
+            "created",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Atualiza nome da empresa com verificação de autoria transacional
     pub async fn owner_update_company_name(&self, company_id: &str, new_name: &str) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("company", company_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::CompanyRepository::new(self.database.pool())
+        let result = infra::CompanyRepository::new(self.database.pool())
             .update_name_as_owner(company_id, installation_id, owner_id, new_name)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error("company", company_id, "updated", &result)
+            .await;
+        result
     }
 
     /// Arquiva empresa com verificação de autoria transacional
     pub async fn owner_archive_company(&self, company_id: &str) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("company", company_id, "archived")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::CompanyRepository::new(self.database.pool())
+        let result = infra::CompanyRepository::new(self.database.pool())
             .archive_as_owner(company_id, installation_id, owner_id)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error("company", company_id, "archived", &result)
+            .await;
+        archive_scope_denial_as_generic(result)
     }
 
     /// Cria departamento com auditoria de autoria transacional
@@ -1399,11 +1530,12 @@ impl TinaApp {
         name: &str,
         description: Option<&str>,
     ) -> Result<crate::core::Department> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("department", &self.config.installation_id, "created")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::DepartmentRepository::new(self.database.pool())
+        let result = infra::DepartmentRepository::new(self.database.pool())
             .create_as_owner(
                 installation_id,
                 owner_id,
@@ -1412,7 +1544,15 @@ impl TinaApp {
                 name,
                 description,
             )
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "department",
+            installation_id,
+            "created",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Atualiza nome do departamento com auditoria de autoria transacional
@@ -1421,24 +1561,42 @@ impl TinaApp {
         department_id: &str,
         new_name: &str,
     ) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("department", department_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::DepartmentRepository::new(self.database.pool())
+        let result = infra::DepartmentRepository::new(self.database.pool())
             .update_name_as_owner(department_id, installation_id, owner_id, new_name)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "department",
+            department_id,
+            "updated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Arquiva departamento com auditoria de autoria transacional
     pub async fn owner_archive_department(&self, department_id: &str) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("department", department_id, "archived")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::DepartmentRepository::new(self.database.pool())
+        let result = infra::DepartmentRepository::new(self.database.pool())
             .archive_as_owner(department_id, installation_id, owner_id)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "department",
+            department_id,
+            "archived",
+            &result,
+        )
+        .await;
+        archive_scope_denial_as_generic(result)
     }
 
     /// Cria cargo com auditoria de autoria transacional
@@ -1450,11 +1608,12 @@ impl TinaApp {
         authority_level: i32,
         description: Option<&str>,
     ) -> Result<crate::core::Position> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("position", &self.config.installation_id, "created")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::PositionRepository::new(self.database.pool())
+        let result = infra::PositionRepository::new(self.database.pool())
             .create_as_owner(
                 installation_id,
                 owner_id,
@@ -1464,7 +1623,15 @@ impl TinaApp {
                 authority_level,
                 description,
             )
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "position",
+            installation_id,
+            "created",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Atualiza nome do cargo com auditoria de autoria transacional
@@ -1473,24 +1640,42 @@ impl TinaApp {
         position_id: &str,
         new_name: &str,
     ) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("position", position_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::PositionRepository::new(self.database.pool())
+        let result = infra::PositionRepository::new(self.database.pool())
             .update_name_as_owner(position_id, installation_id, owner_id, new_name)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "position",
+            position_id,
+            "updated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Arquiva cargo com auditoria de autoria transacional
     pub async fn owner_archive_position(&self, position_id: &str) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("position", position_id, "archived")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::PositionRepository::new(self.database.pool())
+        let result = infra::PositionRepository::new(self.database.pool())
             .archive_as_owner(position_id, installation_id, owner_id)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "position",
+            position_id,
+            "archived",
+            &result,
+        )
+        .await;
+        archive_scope_denial_as_generic(result)
     }
 
     /// Atualiza descrição do cargo com auditoria de autoria transacional
@@ -1499,13 +1684,22 @@ impl TinaApp {
         position_id: &str,
         description: Option<&str>,
     ) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("position", position_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::PositionRepository::new(self.database.pool())
+        let result = infra::PositionRepository::new(self.database.pool())
             .update_description_as_owner(position_id, installation_id, owner_id, description)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "position",
+            position_id,
+            "updated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Atualiza nome e descrição do cargo em uma única transação atômica
@@ -1515,13 +1709,22 @@ impl TinaApp {
         name: &str,
         description: Option<&str>,
     ) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("position", position_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::PositionRepository::new(self.database.pool())
+        let result = infra::PositionRepository::new(self.database.pool())
             .update_details_as_owner(position_id, installation_id, owner_id, name, description)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "position",
+            position_id,
+            "updated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Atualiza descrição do departamento com auditoria de autoria transacional
@@ -1530,13 +1733,22 @@ impl TinaApp {
         department_id: &str,
         description: Option<&str>,
     ) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("department", department_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::DepartmentRepository::new(self.database.pool())
+        let result = infra::DepartmentRepository::new(self.database.pool())
             .update_description_as_owner(department_id, installation_id, owner_id, description)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "department",
+            department_id,
+            "updated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Atualiza nome e descrição do departamento em uma única transação atômica
@@ -1546,13 +1758,22 @@ impl TinaApp {
         name: &str,
         description: Option<&str>,
     ) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("department", department_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::DepartmentRepository::new(self.database.pool())
+        let result = infra::DepartmentRepository::new(self.database.pool())
             .update_details_as_owner(department_id, installation_id, owner_id, name, description)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "department",
+            department_id,
+            "updated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Atualiza supervisor do funcionário com autorização transacional
@@ -1561,7 +1782,8 @@ impl TinaApp {
         employee_id: &str,
         supervisor_id: Option<&str>,
     ) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("employee", employee_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
@@ -1581,10 +1803,11 @@ impl TinaApp {
         .fetch_optional(self.database.pool())
         .await?;
 
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .org_employee_company_or_denied(company_id, employee_id, "updated")
+            .await?;
 
-        infra::EmployeeRepository::new(self.database.pool())
+        let result = infra::EmployeeRepository::new(self.database.pool())
             .update_supervisor_as_owner(
                 employee_id,
                 installation_id,
@@ -1592,7 +1815,15 @@ impl TinaApp {
                 &company_id,
                 supervisor_id,
             )
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "employee",
+            employee_id,
+            "updated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Cria funcionário com auditoria de autoria transacional
@@ -1603,11 +1834,12 @@ impl TinaApp {
         responsibilities: Option<&str>,
         supervisor_id: Option<&str>,
     ) -> Result<crate::core::Employee> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("employee", &self.config.installation_id, "created")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
-        infra::EmployeeRepository::new(self.database.pool())
+        let result = infra::EmployeeRepository::new(self.database.pool())
             .create_as_owner(
                 installation_id,
                 owner_id,
@@ -1616,7 +1848,15 @@ impl TinaApp {
                 responsibilities,
                 supervisor_id,
             )
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "employee",
+            installation_id,
+            "created",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Atualiza informações do funcionário com auditoria transacional
@@ -1626,7 +1866,8 @@ impl TinaApp {
         name: &str,
         responsibilities: Option<&str>,
     ) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("employee", employee_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
@@ -1646,10 +1887,11 @@ impl TinaApp {
         .fetch_optional(self.database.pool())
         .await?;
 
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .org_employee_company_or_denied(company_id, employee_id, "updated")
+            .await?;
 
-        infra::EmployeeRepository::new(self.database.pool())
+        let result = infra::EmployeeRepository::new(self.database.pool())
             .update_info_as_owner(
                 employee_id,
                 installation_id,
@@ -1658,7 +1900,15 @@ impl TinaApp {
                 name,
                 responsibilities,
             )
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "employee",
+            employee_id,
+            "updated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Atualiza responsabilidades do funcionário com auditoria transacional
@@ -1667,7 +1917,8 @@ impl TinaApp {
         employee_id: &str,
         responsibilities: Option<&str>,
     ) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("employee", employee_id, "updated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
@@ -1687,10 +1938,11 @@ impl TinaApp {
         .fetch_optional(self.database.pool())
         .await?;
 
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .org_employee_company_or_denied(company_id, employee_id, "updated")
+            .await?;
 
-        infra::EmployeeRepository::new(self.database.pool())
+        let result = infra::EmployeeRepository::new(self.database.pool())
             .update_responsibilities_as_owner(
                 employee_id,
                 installation_id,
@@ -1698,12 +1950,21 @@ impl TinaApp {
                 &company_id,
                 responsibilities,
             )
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "employee",
+            employee_id,
+            "updated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Desativa funcionário com auditoria transacional
     pub async fn owner_deactivate_employee(&self, employee_id: &str) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("employee", employee_id, "deactivated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
@@ -1723,12 +1984,21 @@ impl TinaApp {
         .fetch_optional(self.database.pool())
         .await?;
 
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .org_employee_company_or_denied(company_id, employee_id, "deactivated")
+            .await?;
 
-        infra::EmployeeRepository::new(self.database.pool())
+        let result = infra::EmployeeRepository::new(self.database.pool())
             .deactivate_as_owner(employee_id, installation_id, owner_id, &company_id)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "employee",
+            employee_id,
+            "deactivated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Alterar cargo do funcionário com autoria transacional
@@ -1775,10 +2045,11 @@ impl TinaApp {
         .fetch_optional(self.database.pool())
         .await?;
 
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .org_employee_company_or_denied(company_id, employee_id, "position_change")
+            .await?;
 
-        infra::EmployeeRepository::new(self.database.pool())
+        let result = infra::EmployeeRepository::new(self.database.pool())
             .change_position_with_owner_as_owner(
                 employee_id,
                 &installation_id,
@@ -1787,12 +2058,21 @@ impl TinaApp {
                 new_position_id,
                 reason,
             )
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "employee",
+            employee_id,
+            "position_change",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Reativa funcionário com auditoria transacional
     pub async fn owner_reactivate_employee(&self, employee_id: &str) -> Result<()> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_org_write("employee", employee_id, "reactivated")
+            .await?;
         let installation_id = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
 
@@ -1812,12 +2092,21 @@ impl TinaApp {
         .fetch_optional(self.database.pool())
         .await?;
 
-        let company_id =
-            company_id.ok_or_else(|| TinaError::Other("Funcionário não encontrado".to_string()))?;
+        let company_id = self
+            .org_employee_company_or_denied(company_id, employee_id, "reactivated")
+            .await?;
 
-        infra::EmployeeRepository::new(self.database.pool())
+        let result = infra::EmployeeRepository::new(self.database.pool())
             .reactivate_as_owner(employee_id, installation_id, owner_id, &company_id)
-            .await
+            .await;
+        self.record_org_write_denied_on_authority_error(
+            "employee",
+            employee_id,
+            "reactivated",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Resolve a empresa de um funcionário pela cadeia
@@ -3410,9 +3699,7 @@ impl TinaApp {
             ));
         }
 
-        if limit == 0 {
-            return Err(TinaError::Validation("limite deve ser positivo".into()));
-        }
+        infra::audit::validate_audit_query_limit(limit)?;
         if let Some(cid) = company_id {
             let belongs = infra::CompanyRepository::new(pool)
                 .belongs_to_installation(cid, &installation_id)
@@ -3443,9 +3730,7 @@ impl TinaApp {
             ));
         }
 
-        if limit == 0 {
-            return Err(TinaError::Validation("limite deve ser positivo".into()));
-        }
+        infra::audit::validate_audit_query_limit(limit)?;
         if let Some(cid) = company_id {
             let belongs = infra::CompanyRepository::new(pool)
                 .belongs_to_installation(cid, &installation_id)

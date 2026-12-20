@@ -28,6 +28,27 @@ pub struct AuditEvent {
     pub occurred_at: String,
 }
 
+/// Limite mínimo aceito nas consultas da trilha organizacional.
+pub(crate) const AUDIT_QUERY_LIMIT_MIN: i64 = 1;
+/// Limite máximo aceito nas consultas da trilha organizacional.
+pub(crate) const AUDIT_QUERY_LIMIT_MAX: i64 = 200;
+
+/// Valida o `limit` de uma consulta à trilha organizacional.
+///
+/// Fora do intervalo de 1 a 200 a consulta é rejeitada com erro de
+/// validação: sem esta guarda, um limite negativo chegaria ao SQLite
+/// como `LIMIT -1` (sem limite) e um limite alto demais devolveria a
+/// trilha inteira numa única página. Não há truncamento silencioso —
+/// quem chama precisa pedir uma página válida e paginar com cursor.
+pub(crate) fn validate_audit_query_limit(limit: i64) -> Result<()> {
+    if !(AUDIT_QUERY_LIMIT_MIN..=AUDIT_QUERY_LIMIT_MAX).contains(&limit) {
+        return Err(crate::error::TinaError::Validation(
+            "limite de auditoria deve estar entre 1 e 200".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Consulta interna com filtros vinculados, nunca SQL concatenado de IPC.
 pub(crate) async fn list_events(
     pool: &SqlitePool,
@@ -35,6 +56,7 @@ pub(crate) async fn list_events(
     company_id: Option<&str>,
     limit: i64,
 ) -> Result<Vec<AuditEvent>> {
+    validate_audit_query_limit(limit)?;
     let rows = sqlx::query_as::<_, AuditEvent>(
         "SELECT id, installation_id, company_id, entity_type, entity_id,
                 action, actor_type, actor_id, outcome, occurred_at
@@ -61,6 +83,7 @@ pub(crate) async fn list_events_before(
     before_id: &str,
     limit: i64,
 ) -> Result<Vec<AuditEvent>> {
+    validate_audit_query_limit(limit)?;
     let cursor: Option<i64> = sqlx::query_scalar(
         "SELECT rowid FROM organizational_audit_events
          WHERE id = ? AND installation_id = ?

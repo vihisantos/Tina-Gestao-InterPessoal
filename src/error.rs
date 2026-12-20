@@ -80,3 +80,83 @@ pub enum TinaError {
 
 /// Alias de resultado usado pelo núcleo da Tina.
 pub type Result<T> = std::result::Result<T, TinaError>;
+
+impl TinaError {
+    /// Mensagem segura para atravessar a fronteira IPC (Tauri → frontend).
+    ///
+    /// Erros internos (banco, migração, I/O, configuração e TOML) nunca
+    /// expõem detalhe de implementação — nada de texto de sqlx/SQLite,
+    /// SQL, caminhos ou checksums. Eles viram uma mensagem genérica em
+    /// pt-BR nomeando apenas a área da operação. A única exceção é o
+    /// "registro não encontrado" do banco, que vira uma mensagem de
+    /// domínio segura, sem o texto interno.
+    ///
+    /// Erros de domínio (autorização, permissão, validação, hierarquia
+    /// e mensagens operacionais estáticas) atravessam como estão, para
+    /// preservar as negações e validações que o usuário precisa ler.
+    /// Como segunda camada, qualquer mensagem de domínio que contenha
+    /// marcadores de detalhe interno também é substituída pela
+    /// mensagem genérica.
+    pub fn ipc_message(&self, operation: &str) -> String {
+        let generic =
+            || format!("Não foi possível concluir a operação de {operation}. Tente novamente.");
+        match self {
+            TinaError::Database(sqlx::Error::RowNotFound) => {
+                "O registro solicitado não foi encontrado.".to_string()
+            }
+            TinaError::Database(_)
+            | TinaError::Migration(_)
+            | TinaError::MigrationChecksumConflict(_)
+            | TinaError::Io(_)
+            | TinaError::Config(_)
+            | TinaError::TomlParse(_)
+            | TinaError::TomlWrite(_)
+            | TinaError::Inference(_)
+            | TinaError::ToolError(_)
+            | TinaError::Delegation(_)
+            | TinaError::Memory(_)
+            | TinaError::Event(_) => generic(),
+            TinaError::Auth(_)
+            | TinaError::Unauthorized(_)
+            | TinaError::PermissionDenied(_)
+            | TinaError::Validation(_)
+            | TinaError::Hierarchy(_)
+            | TinaError::Other(_) => {
+                let message = self.to_string();
+                if contains_internal_detail(&message) {
+                    generic()
+                } else {
+                    message
+                }
+            }
+        }
+    }
+}
+
+/// Marcadores de detalhe interno que nunca devem atravessar o IPC:
+/// nomes de bibliotecas, fragmentos de SQL, erros crus do SQLite e
+/// caminhos de arquivo. A comparação é insensível a caixa.
+fn contains_internal_detail(message: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "sqlx",
+        "sqlite",
+        "select ",
+        "insert into",
+        "delete from",
+        "update ",
+        "no such table",
+        "unique constraint",
+        "foreign key constraint",
+        "database is locked",
+        "erro de banco de dados",
+        "erro de migração",
+        "erro de i/o",
+        "checksum",
+        ".db",
+        "/home/",
+        "c:\\",
+        "\\\\",
+    ];
+    let lowered = message.to_lowercase();
+    MARKERS.iter().any(|marker| lowered.contains(marker))
+}

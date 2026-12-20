@@ -84,7 +84,7 @@ pub async fn list_employee_directory(
     state
         .owner_employee_directory()
         .await
-        .map_err(|_| "Não foi possível consultar os funcionários.".to_string())
+        .map_err(|e| e.ipc_message("funcionários"))
 }
 
 /// Cria um novo funcionário associado a um cargo existente da instalação (com auditoria de autoria transacional)
@@ -101,7 +101,7 @@ pub async fn create_employee(
             request.supervisor_id.as_deref(),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
 
     Ok(EmployeeDto::from(employee))
 }
@@ -114,19 +114,19 @@ pub async fn get_employee(
 ) -> Result<EmployeeDto, String> {
     let db = state
         .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
     let repo = db.employees();
     let installation_id = get_installation_id(&state);
 
     let employee = repo
         .find_by_id(&employee_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
 
     if !repo
         .belongs_to_installation(&employee_id, &installation_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.ipc_message("funcionários"))?
     {
         return Err("Funcionário não pertence à instalação atual".to_string());
     }
@@ -142,7 +142,7 @@ pub async fn list_employees_by_company(
 ) -> Result<Vec<EmployeeDto>, String> {
     let db = state
         .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
     let repo = db.employees();
     let installation_id = get_installation_id(&state);
 
@@ -154,7 +154,7 @@ pub async fn list_employees_by_company(
     let employees = repo
         .list_by_company(&company_id, false)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
 
     Ok(employees.into_iter().map(EmployeeDto::from).collect())
 }
@@ -167,7 +167,7 @@ pub async fn list_employees_by_department(
 ) -> Result<Vec<EmployeeDto>, String> {
     let db = state
         .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
     let repo = db.employees();
     let installation_id = get_installation_id(&state);
 
@@ -179,7 +179,7 @@ pub async fn list_employees_by_department(
     let employees = repo
         .list_by_department(&department_id, false)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
 
     Ok(employees.into_iter().map(EmployeeDto::from).collect())
 }
@@ -198,7 +198,7 @@ pub async fn update_employee(
             request.responsibilities.as_deref(),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
 
     Ok(())
 }
@@ -213,7 +213,7 @@ pub async fn update_employee_responsibilities(
     state
         .owner_update_employee_responsibilities(&employee_id, request.responsibilities.as_deref())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
 
     Ok(())
 }
@@ -232,7 +232,7 @@ pub async fn change_employee_position(
             request.reason.as_deref(),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
 
     Ok(())
 }
@@ -251,7 +251,7 @@ pub async fn assign_employee_supervisor(
     state
         .owner_update_employee_supervisor(&employee_id, request.supervisor_id.as_deref())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("funcionários"))?;
 
     Ok(())
 }
@@ -265,7 +265,7 @@ pub async fn deactivate_employee(
     state
         .owner_deactivate_employee(&employee_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("funcionários"))
 }
 
 /// Reativa um funcionário previamente desativado - com auditoria de autoria transacional
@@ -277,7 +277,7 @@ pub async fn reactivate_employee(
     state
         .owner_reactivate_employee(&employee_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("funcionários"))
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +307,7 @@ async fn get_position_company_and_validate(
     .bind(position_id)
     .fetch_optional(db.pool())
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| tina::TinaError::Database(e).ipc_message("funcionários"))?;
 
     let (company_id, inst_id) = row
         .ok_or_else(|| "Cargo não encontrado, inativo, ou não pertence à instalação".to_string())?;
@@ -328,7 +328,7 @@ async fn company_belongs_to_installation(
     let repo = db.companies();
     repo.belongs_to_installation(company_id, installation_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("funcionários"))
 }
 
 /// Valida que o departamento pertence à instalação (via cadeia empresa → instalação)
@@ -349,7 +349,7 @@ async fn department_belongs_to_installation(
     .bind(installation_id)
     .fetch_one(db.pool())
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| tina::TinaError::Database(e).ipc_message("funcionários"))?;
 
     Ok(count > 0)
 }
@@ -374,7 +374,7 @@ async fn get_employee_company_id(
     .bind(installation_id)
     .fetch_optional(db.pool())
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| tina::TinaError::Database(e).ipc_message("funcionários"))?;
 
     row.ok_or_else(|| "Funcionário não encontrado ou não pertence à instalação atual".to_string())
 }

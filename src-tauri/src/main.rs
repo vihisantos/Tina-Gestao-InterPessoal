@@ -24,7 +24,9 @@ struct BootstrapInfo {
 /// Retorna o estado real da instalação Tina.
 #[tauri::command]
 fn bootstrap(app: State<'_, TinaApp>) -> Result<BootstrapInfo, String> {
-    let authenticated = app.owner_unlocked().map_err(|e| e.to_string())?;
+    let authenticated = app
+        .owner_unlocked()
+        .map_err(|e| e.ipc_message("inicialização"))?;
     Ok(BootstrapInfo {
         version: tina::VERSION.to_string(),
         database_path: if authenticated {
@@ -46,6 +48,16 @@ fn bootstrap(app: State<'_, TinaApp>) -> Result<BootstrapInfo, String> {
 #[tauri::command]
 fn ping() -> String {
     "pong".to_string()
+}
+
+#[cfg(test)]
+mod ping_tests {
+    use super::ping;
+
+    #[test]
+    fn ping_responde_pong() {
+        assert_eq!(ping(), "pong");
+    }
 }
 
 #[tauri::command]

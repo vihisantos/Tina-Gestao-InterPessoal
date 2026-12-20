@@ -13,6 +13,7 @@ mod employee_memory;
 mod employee_runtime_profile;
 mod execution_review;
 mod hierarchy;
+mod ipc_organizacional;
 mod legacy_upgrade;
 mod memory_runtime;
 mod operational_state;

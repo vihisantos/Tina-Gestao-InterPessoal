@@ -624,41 +624,139 @@ const NEGATION_TOKENS: &[&str] = &[
 /// ("não é texto, mas imagem" — o termo depois do contraste é positivo).
 const CONTRAST_TOKENS: &[&str] = &["mas", "porem", "contudo", "todavia", "entretanto"];
 
-/// Tokens que podem ligar termos coordenados sob a mesma negação
-/// ("não analisar imagens e fotos" nega os dois termos).
-const COORDINATION_TOKENS: &[&str] = &[
+/// Conjunções que ligam itens de uma lista coordenada sob a mesma
+/// negação ("imagens, documentos e fotos" sob o mesmo "não").
+const CONJUNCTION_TOKENS: &[&str] = &["e", "nem", "ou"];
+
+/// Negações que também anulam a ocorrência quando vêm depois dela,
+/// como sujeito negado ("imagens não fazem parte das atribuições").
+const POSTPOSED_NEGATION_TOKENS: &[&str] = &["nao", "nunca", "jamais"];
+
+/// Tokens funcionais (artigos, preposições, pronomes e conjunções):
+/// nunca abrem um predicado novo depois de vírgula.
+const FUNCTION_TOKENS: &[&str] = &[
     "e", "nem", "ou", "o", "a", "os", "as", "um", "uma", "uns", "umas", "de", "do", "da", "dos",
-    "das",
+    "das", "em", "no", "na", "nos", "nas", "com", "por", "pelo", "pela", "pelos", "pelas", "para",
+    "pra", "ao", "aos", "que", "como", "se", "lhe", "lhes", "seu", "sua", "seus", "suas", "este",
+    "esta", "esse", "essa", "isso", "isto",
 ];
 
+/// Formas do verbo ser/estar que a heurística de sufixo não cobre.
+const COPULA_TOKENS: &[&str] = &[
+    "sao", "serao", "foi", "foram", "era", "eram", "esta", "estao", "seja", "sejam", "ser",
+];
+
+/// Segmento de tokens de uma cláusula, com a posição das vírgulas:
+/// `comma_before[i]` indica vírgula entre o token `i - 1` e o `i`.
+/// A vírgula importa para distinguir lista ("imagens, documentos e
+/// fotos") de predicado novo ("textos, analisa imagens").
+struct TokenSegment {
+    tokens: Vec<String>,
+    comma_before: Vec<bool>,
+}
+
 /// Divide o texto normalizado em segmentos de tokens por cláusula
-/// (pontuação de frase e conectivos de contraste), para a janela de
-/// negação não atravessar cláusulas.
-fn token_segments(normalized: &str) -> Vec<Vec<String>> {
-    let mut segments: Vec<Vec<String>> = Vec::new();
+/// (pontuação de frase e conectivos de contraste), para o escopo da
+/// negação não atravessar cláusulas, preservando as vírgulas.
+fn token_segments(normalized: &str) -> Vec<TokenSegment> {
+    let mut segments: Vec<TokenSegment> = Vec::new();
     for clause in normalized.split(|c: char| matches!(c, '.' | ';' | ':' | '!' | '?' | '\n' | '\r'))
     {
-        let mut current: Vec<String> = Vec::new();
-        for token in clause
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|token| !token.is_empty())
-        {
-            if CONTRAST_TOKENS.contains(&token) {
-                if !current.is_empty() {
-                    segments.push(std::mem::take(&mut current));
-                }
-                continue;
+        let mut tokens: Vec<String> = Vec::new();
+        let mut comma_before: Vec<bool> = Vec::new();
+        let mut token = String::new();
+        let mut pending_comma = false;
+        let mut token_comma = false;
+        // Fecha o token em construção: contraste encerra o segmento,
+        // qualquer outro token entra com a vírgula que o precede.
+        let mut flush = |token: &mut String,
+                         token_comma: bool,
+                         tokens: &mut Vec<String>,
+                         comma_before: &mut Vec<bool>,
+                         segments: &mut Vec<TokenSegment>| {
+            if token.is_empty() {
+                return;
             }
-            current.push(token.to_string());
+            if CONTRAST_TOKENS.contains(&token.as_str()) {
+                if !tokens.is_empty() {
+                    segments.push(TokenSegment {
+                        tokens: std::mem::take(tokens),
+                        comma_before: std::mem::take(comma_before),
+                    });
+                }
+            } else {
+                comma_before.push(token_comma && !tokens.is_empty());
+                tokens.push(std::mem::take(token));
+            }
+            token.clear();
+        };
+        for c in clause.chars() {
+            if c.is_alphanumeric() {
+                if token.is_empty() {
+                    token_comma = pending_comma;
+                    pending_comma = false;
+                }
+                token.push(c);
+            } else {
+                flush(
+                    &mut token,
+                    token_comma,
+                    &mut tokens,
+                    &mut comma_before,
+                    &mut segments,
+                );
+                token_comma = false;
+                if c == ',' {
+                    pending_comma = true;
+                }
+            }
         }
-        if !current.is_empty() {
-            segments.push(current);
+        flush(
+            &mut token,
+            token_comma,
+            &mut tokens,
+            &mut comma_before,
+            &mut segments,
+        );
+        if !tokens.is_empty() {
+            segments.push(TokenSegment {
+                tokens,
+                comma_before,
+            });
         }
     }
     segments
 }
 
+/// Heurística morfológica de token verbal em pt-BR, usada só para
+/// reconhecer predicado novo depois de vírgula e o verbo que segue
+/// uma negação posposta. É deliberadamente simples (sufixos de
+/// infinitivo, gerúndio e presente, mais as cópulas listadas): um
+/// substantivo terminado em "a" pode parecer verbal, por isso a
+/// quebra de predicado exige ainda os guardas de
+/// `is_predicate_break` (conjunção de lista e consumo prévio).
+fn is_verb_like(token: &str) -> bool {
+    if FUNCTION_TOKENS.contains(&token)
+        || NEGATION_TOKENS.contains(&token)
+        || CONTRAST_TOKENS.contains(&token)
+    {
+        return false;
+    }
+    if COPULA_TOKENS.contains(&token) {
+        return true;
+    }
+    if token.chars().count() < 3 {
+        return false;
+    }
+    [
+        "ar", "er", "ir", "ando", "endo", "indo", "ou", "am", "em", "z", "a",
+    ]
+    .iter()
+    .any(|suffix| token.ends_with(suffix))
+}
+
 struct TermOccurrence {
+    set_index: usize,
     term: String,
     segment: usize,
     start: usize,
@@ -666,76 +764,257 @@ struct TermOccurrence {
     negated: bool,
 }
 
-/// Coleta os termos de um conjunto que aparecem no texto normalizado
-/// como sinal positivo.
+/// Indica se a vírgula antes do token `q` abre um predicado novo que
+/// encerra o escopo de uma negação anterior, em vez de continuar uma
+/// lista coordenada ou um inciso entre vírgulas.
 ///
-/// Frases casam como sequência de tokens (cada token da frase casa com
-/// o token do texto pelo radical controlado); prefixos casam pelo
-/// radical controlado, para "imagina" não contar como "imagem" e
-/// "fotossíntese" não contar como "foto". Uma ocorrência precedida de
-/// negação na mesma cláusula (janela de até 3 tokens, ou coordenação
-/// com um termo já negado) não conta como sinal positivo: "não
-/// analisar imagens nem fotos" não indica necessidade visual.
-fn matched_terms(normalized: &str, phrases: &[&str], prefixes: &[&str]) -> Vec<String> {
+/// Quebra quando o token depois da vírgula parece verbal (ou repete
+/// um token anterior, como o segundo "analisa"), não é ele próprio
+/// o início de um termo, nenhuma conjunção de lista aparece entre
+/// ele e o próximo termo, e o escopo já tinha conteúdo consumido
+/// (um termo ou um token verbal desde `guard_from`). O último guarda
+/// preserva o inciso: em "nunca, em nenhuma hipótese, trabalha com
+/// imagens" nada foi consumido antes da segunda vírgula, então
+/// "trabalha" continua sob a negação.
+fn is_predicate_break(
+    segments: &[TokenSegment],
+    occurrences: &[TermOccurrence],
+    segment_index: usize,
+    q: usize,
+    guard_from: usize,
+) -> bool {
+    let segment = &segments[segment_index];
+    if !segment.comma_before[q] {
+        return false;
+    }
+    let token = segment.tokens[q].as_str();
+    if FUNCTION_TOKENS.contains(&token)
+        || NEGATION_TOKENS.contains(&token)
+        || CONTRAST_TOKENS.contains(&token)
+    {
+        return false;
+    }
+    if occurrences
+        .iter()
+        .any(|occurrence| occurrence.segment == segment_index && occurrence.start == q)
+    {
+        return false;
+    }
+    let repeats = segment.tokens[guard_from..q]
+        .iter()
+        .any(|earlier| earlier == token);
+    if !is_verb_like(token) && !repeats {
+        return false;
+    }
+    let Some(next_start) = occurrences
+        .iter()
+        .filter(|occurrence| occurrence.segment == segment_index && occurrence.start > q)
+        .map(|occurrence| occurrence.start)
+        .min()
+    else {
+        return false;
+    };
+    if segment.tokens[q..next_start]
+        .iter()
+        .any(|between| CONJUNCTION_TOKENS.contains(&between.as_str()))
+    {
+        return false;
+    }
+    repeats
+        || occurrences.iter().any(|occurrence| {
+            occurrence.segment == segment_index
+                && occurrence.start >= guard_from
+                && occurrence.start < q
+        })
+        || segment.tokens[guard_from..q]
+            .iter()
+            .any(|earlier| is_verb_like(earlier))
+}
+
+/// Fim (exclusivo) do escopo da negação na posição `p`: a primeira
+/// quebra de predicado depois dela, ou o fim do segmento.
+fn negation_scope_end(
+    segments: &[TokenSegment],
+    occurrences: &[TermOccurrence],
+    segment_index: usize,
+    p: usize,
+) -> usize {
+    let segment = &segments[segment_index];
+    (p + 1..segment.tokens.len())
+        .find(|q| is_predicate_break(segments, occurrences, segment_index, *q, p + 1))
+        .unwrap_or(segment.tokens.len())
+}
+
+/// Coleta, para cada conjunto, os termos que aparecem no texto
+/// normalizado como sinal positivo.
+///
+/// Frases casam como sequência de tokens (cada token da frase casa
+/// com o token do texto pelo radical controlado); prefixos casam
+/// pelo radical controlado, para "imagina" não contar como "imagem"
+/// e "fotossíntese" não contar como "foto".
+///
+/// O escopo da negação é resolvido sobre as ocorrências de todos os
+/// conjuntos juntas, porque uma negação é consumida pelo primeiro
+/// termo que ela alcança, seja ele de qual conjunto for ("sem
+/// rotina fixa, conduz negociações complexas": "rotina" consome o
+/// "sem" e o complexo continua positivo). Regras, na mesma cláusula:
+///
+/// - negação posposta: "nao/nunca/jamais" até 2 tokens depois do fim
+///   da ocorrência, seguido de verbo, anula a ocorrência-sujeito
+///   ("imagens não fazem parte"); com vírgula no caminho, só anula
+///   quando nenhum verbo precede a ocorrência, para "analisa
+///   imagens, não analisa textos" manter o positivo;
+/// - janela clássica: negação até 3 tokens antes anula;
+/// - alcance estendido: a negação alcança a primeira ocorrência
+///   seguinte no seu escopo mesmo além de 3 tokens ("não é
+///   responsável por analisar imagens"), parando depois dela e da
+///   sua cadeia coordenada; o escopo termina numa quebra de
+///   predicado ("não analisa textos, analisa imagens");
+/// - coordenação: ocorrência ligada por conjunção (e/nem/ou) a uma
+///   já negada herda a negação mesmo com substantivos não-termo no
+///   caminho ("imagens, documentos e fotos"), desde que nenhuma
+///   quebra de predicado atravesse a lista.
+///
+/// Limites conhecidos (falsos negativos na direção segura, F6):
+/// idiomatismos como "não deixa de analisar imagens", "não só
+/// analisa imagens" e "sem dúvida analisa imagens" podem sair como
+/// sinal negado ou incerto em vez de positivo; nunca afirmam o
+/// contrário do texto.
+fn matched_terms_by_set(normalized: &str, sets: &[(&[&str], &[&str])]) -> Vec<Vec<String>> {
     let segments = token_segments(normalized);
     let mut occurrences: Vec<TermOccurrence> = Vec::new();
 
-    for phrase in phrases {
-        let phrase_tokens: Vec<&str> = phrase.split_whitespace().collect();
-        if phrase_tokens.is_empty() {
-            continue;
-        }
-        for (segment_index, segment) in segments.iter().enumerate() {
-            if segment.len() < phrase_tokens.len() {
+    for (set_index, (phrases, prefixes)) in sets.iter().enumerate() {
+        for phrase in *phrases {
+            let phrase_tokens: Vec<&str> = phrase.split_whitespace().collect();
+            if phrase_tokens.is_empty() {
                 continue;
             }
-            for start in 0..=segment.len() - phrase_tokens.len() {
-                let matches = phrase_tokens
-                    .iter()
-                    .enumerate()
-                    .all(|(offset, phrase_token)| {
-                        token_matches_stem(&segment[start + offset], phrase_token)
-                    });
-                if matches {
-                    occurrences.push(TermOccurrence {
-                        term: (*phrase).to_string(),
-                        segment: segment_index,
-                        start,
-                        end: start + phrase_tokens.len(),
-                        negated: false,
-                    });
+            for (segment_index, segment) in segments.iter().enumerate() {
+                if segment.tokens.len() < phrase_tokens.len() {
+                    continue;
+                }
+                for start in 0..=segment.tokens.len() - phrase_tokens.len() {
+                    let matches = phrase_tokens
+                        .iter()
+                        .enumerate()
+                        .all(|(offset, phrase_token)| {
+                            token_matches_stem(&segment.tokens[start + offset], phrase_token)
+                        });
+                    if matches {
+                        occurrences.push(TermOccurrence {
+                            set_index,
+                            term: (*phrase).to_string(),
+                            segment: segment_index,
+                            start,
+                            end: start + phrase_tokens.len(),
+                            negated: false,
+                        });
+                    }
                 }
             }
         }
-    }
-    for prefix in prefixes {
-        for (segment_index, segment) in segments.iter().enumerate() {
-            for (start, token) in segment.iter().enumerate() {
-                if token_matches_stem(token, prefix) {
-                    occurrences.push(TermOccurrence {
-                        term: (*prefix).to_string(),
-                        segment: segment_index,
-                        start,
-                        end: start + 1,
-                        negated: false,
-                    });
+        for prefix in *prefixes {
+            for (segment_index, segment) in segments.iter().enumerate() {
+                for (start, token) in segment.tokens.iter().enumerate() {
+                    if token_matches_stem(token, prefix) {
+                        occurrences.push(TermOccurrence {
+                            set_index,
+                            term: (*prefix).to_string(),
+                            segment: segment_index,
+                            start,
+                            end: start + 1,
+                            negated: false,
+                        });
+                    }
                 }
             }
         }
     }
 
-    // Janela de negação: negação até 3 tokens antes da ocorrência, na
-    // mesma cláusula, anula o sinal positivo dessa ocorrência.
+    // Negação posposta: a ocorrência é o sujeito negado pelo verbo
+    // seguinte ("imagens não fazem parte das atribuições"). A posição
+    // da negação posposta não volta a negar termos seguintes como
+    // pré-negação: o escopo dela é a ocorrência-sujeito e o verbo.
+    let mut postposed_positions: Vec<(usize, usize)> = Vec::new();
     for occurrence in &mut occurrences {
         let segment = &segments[occurrence.segment];
-        let window_start = occurrence.start.saturating_sub(3);
-        occurrence.negated = segment[window_start..occurrence.start]
-            .iter()
-            .any(|token| NEGATION_TOKENS.contains(&token.as_str()));
+        let last = (occurrence.end + 2).min(segment.tokens.len().saturating_sub(1));
+        for j in occurrence.end..=last {
+            if !POSTPOSED_NEGATION_TOKENS.contains(&segment.tokens[j].as_str()) {
+                continue;
+            }
+            let verb_follows = segment
+                .tokens
+                .get(j + 1)
+                .is_some_and(|next| is_verb_like(next));
+            if !verb_follows {
+                continue;
+            }
+            let comma_between = segment.comma_before[occurrence.end..=j]
+                .iter()
+                .any(|comma| *comma);
+            let verb_before = segment.tokens[..occurrence.start]
+                .iter()
+                .any(|earlier| is_verb_like(earlier));
+            if comma_between && verb_before {
+                continue;
+            }
+            occurrence.negated = true;
+            postposed_positions.push((occurrence.segment, j));
+            break;
+        }
     }
-    // Coordenação: termo ligado por conjunção a um termo já negado na
-    // mesma cláusula herda a negação ("imagens e fotos" sob o mesmo
-    // "não", mesmo fora da janela de 3 tokens).
+
+    // Pré-negação: janela de 3 tokens mais alcance estendido até a
+    // primeira ocorrência do escopo (incluindo ocorrências que se
+    // sobrepõem a ela, como o prefixo dentro da frase casada).
+    for (segment_index, segment) in segments.iter().enumerate() {
+        for p in 0..segment.tokens.len() {
+            if !NEGATION_TOKENS.contains(&segment.tokens[p].as_str())
+                || postposed_positions.contains(&(segment_index, p))
+            {
+                continue;
+            }
+            let scope_end = negation_scope_end(&segments, &occurrences, segment_index, p);
+            let first_start = occurrences
+                .iter()
+                .filter(|occurrence| {
+                    occurrence.segment == segment_index
+                        && occurrence.start > p
+                        && occurrence.start < scope_end
+                })
+                .map(|occurrence| occurrence.start)
+                .min();
+            let first_end_max = first_start.and_then(|start| {
+                occurrences
+                    .iter()
+                    .filter(|occurrence| {
+                        occurrence.segment == segment_index && occurrence.start == start
+                    })
+                    .map(|occurrence| occurrence.end)
+                    .max()
+            });
+            for occurrence in &mut occurrences {
+                if occurrence.segment != segment_index
+                    || occurrence.start <= p
+                    || occurrence.start >= scope_end
+                {
+                    continue;
+                }
+                let in_window = occurrence.start - p <= 3;
+                let in_first = first_end_max.is_some_and(|first_end| occurrence.start < first_end);
+                if in_window || in_first {
+                    occurrence.negated = true;
+                }
+            }
+        }
+    }
+
+    // Coordenação: conjunção entre uma ocorrência negada e a
+    // candidata herda a negação, mesmo com substantivos não-termo no
+    // caminho, desde que nenhuma quebra de predicado atravesse a
+    // lista. Repete até estabilizar, para cadeias longas.
     loop {
         let mut changed = false;
         for index in 0..occurrences.len() {
@@ -745,15 +1024,15 @@ fn matched_terms(normalized: &str, phrases: &[&str], prefixes: &[&str]) -> Vec<S
             let segment_index = occurrences[index].segment;
             let start = occurrences[index].start;
             let coordinated = occurrences.iter().any(|other| {
-                other.negated && other.segment == segment_index && other.end <= start && {
-                    let between = &segments[segment_index][other.end..start];
-                    between
+                other.negated
+                    && other.segment == segment_index
+                    && other.end <= start
+                    && segments[segment_index].tokens[other.end..start]
                         .iter()
-                        .any(|token| matches!(token.as_str(), "e" | "nem" | "ou"))
-                        && between
-                            .iter()
-                            .all(|token| COORDINATION_TOKENS.contains(&token.as_str()))
-                }
+                        .any(|token| CONJUNCTION_TOKENS.contains(&token.as_str()))
+                    && !(other.end..start).any(|q| {
+                        is_predicate_break(&segments, &occurrences, segment_index, q, other.start)
+                    })
             });
             if coordinated {
                 occurrences[index].negated = true;
@@ -765,16 +1044,22 @@ fn matched_terms(normalized: &str, phrases: &[&str], prefixes: &[&str]) -> Vec<S
         }
     }
 
-    let mut found: Vec<String> = Vec::new();
-    for term in phrases.iter().chain(prefixes.iter()) {
-        if occurrences
-            .iter()
-            .any(|occurrence| !occurrence.negated && occurrence.term == *term)
-        {
-            found.push((*term).to_string());
-        }
-    }
-    found
+    sets.iter()
+        .enumerate()
+        .map(|(set_index, (phrases, prefixes))| {
+            let mut found: Vec<String> = Vec::new();
+            for term in phrases.iter().chain(prefixes.iter()) {
+                if occurrences.iter().any(|occurrence| {
+                    occurrence.set_index == set_index
+                        && !occurrence.negated
+                        && occurrence.term == *term
+                }) {
+                    found.push((*term).to_string());
+                }
+            }
+            found
+        })
+        .collect()
 }
 
 /// Tokens de um nome de ferramenta: separa por não alfanuméricos,
@@ -864,114 +1149,123 @@ pub fn recommend_agent_model(signals: &ModelRecommendationSignals) -> ModelRecom
         .cloned()
         .collect();
 
-    let visual_terms = matched_terms(
+    // Os quatro conjuntos casam juntos: o escopo da negação é
+    // resolvido sobre todas as ocorrências, porque a primeira
+    // ocorrência alcançada consome a negação (ver
+    // `matched_terms_by_set`).
+    let matched = matched_terms_by_set(
         &text,
         &[
-            "captura de tela",
-            "documento visual",
-            "documentos visuais",
-            "analise de imagem",
-            "analise de imagens",
-            "leitura de imagem",
-            "reconhecimento de imagem",
-        ],
-        &[
-            "image",
-            "foto",
-            "visual",
-            "ocr",
-            "screenshot",
-            "camera",
-            "digitaliz",
-            "escane",
-            "desenh",
+            (
+                &[
+                    "captura de tela",
+                    "documento visual",
+                    "documentos visuais",
+                    "analise de imagem",
+                    "analise de imagens",
+                    "leitura de imagem",
+                    "reconhecimento de imagem",
+                ],
+                &[
+                    "image",
+                    "foto",
+                    "visual",
+                    "ocr",
+                    "screenshot",
+                    "camera",
+                    "digitaliz",
+                    "escane",
+                    "desenh",
+                ],
+            ),
+            (
+                &[
+                    "planejamento estrategico",
+                    "decisoes complexas",
+                    "decisao complexa",
+                    "analise complexa",
+                    "raciocinio complexo",
+                    "gestao estrategica",
+                    "multiplas empresas",
+                    "varias empresas",
+                    "auditoria complexa",
+                    "pesquisa profunda",
+                    "negociacao complexa",
+                    "lideranca de equipes",
+                    "coordenacao de equipes",
+                    "decisoes criticas",
+                    "analise juridica",
+                    "analise financeira",
+                ],
+                &[
+                    "estrateg",
+                    "negocia",
+                    "juridic",
+                    "arquitetur",
+                    "lideranc",
+                    "coordena",
+                    "auditori",
+                    "investigac",
+                    "complex",
+                ],
+            ),
+            (
+                &[
+                    "rotina operacional",
+                    "atendimento ao cliente",
+                    "suporte ao cliente",
+                    "processar pedidos",
+                    "organizar documentos",
+                    "elaborar relatorios",
+                    "responder clientes",
+                    "acompanhar processos",
+                    "atualizar cadastros",
+                    "gestao de tarefas",
+                ],
+                &[
+                    "atendiment",
+                    "suporte",
+                    "organiz",
+                    "registr",
+                    "atualiz",
+                    "acompanh",
+                    "relatorio",
+                    "process",
+                    "respond",
+                    "elabor",
+                    "cadastr",
+                    "rotina",
+                ],
+            ),
+            (
+                &[
+                    "tarefas simples",
+                    "respostas rapidas",
+                    "resposta rapida",
+                    "tarefas repetitivas",
+                    "classificacao simples",
+                    "triagem simples",
+                    "respostas curtas",
+                    "lembretes simples",
+                    "consultas simples",
+                ],
+                &[
+                    "triag",
+                    "lembret",
+                    "classific",
+                    "simples",
+                    "repetitiv",
+                    "rapida",
+                    "rapido",
+                    "agend",
+                ],
+            ),
         ],
     );
-    let complex_terms = matched_terms(
-        &text,
-        &[
-            "planejamento estrategico",
-            "decisoes complexas",
-            "decisao complexa",
-            "analise complexa",
-            "raciocinio complexo",
-            "gestao estrategica",
-            "multiplas empresas",
-            "varias empresas",
-            "auditoria complexa",
-            "pesquisa profunda",
-            "negociacao complexa",
-            "lideranca de equipes",
-            "coordenacao de equipes",
-            "decisoes criticas",
-            "analise juridica",
-            "analise financeira",
-        ],
-        &[
-            "estrateg",
-            "negocia",
-            "juridic",
-            "arquitetur",
-            "lideranc",
-            "coordena",
-            "auditori",
-            "investigac",
-            "complex",
-        ],
-    );
-    let operational_terms = matched_terms(
-        &text,
-        &[
-            "rotina operacional",
-            "atendimento ao cliente",
-            "suporte ao cliente",
-            "processar pedidos",
-            "organizar documentos",
-            "elaborar relatorios",
-            "responder clientes",
-            "acompanhar processos",
-            "atualizar cadastros",
-            "gestao de tarefas",
-        ],
-        &[
-            "atendiment",
-            "suporte",
-            "organiz",
-            "registr",
-            "atualiz",
-            "acompanh",
-            "relatorio",
-            "process",
-            "respond",
-            "elabor",
-            "cadastr",
-            "rotina",
-        ],
-    );
-    let simple_terms = matched_terms(
-        &text,
-        &[
-            "tarefas simples",
-            "respostas rapidas",
-            "resposta rapida",
-            "tarefas repetitivas",
-            "classificacao simples",
-            "triagem simples",
-            "respostas curtas",
-            "lembretes simples",
-            "consultas simples",
-        ],
-        &[
-            "triag",
-            "lembret",
-            "classific",
-            "simples",
-            "repetitiv",
-            "rapida",
-            "rapido",
-            "agend",
-        ],
-    );
+    let visual_terms = matched[0].clone();
+    let complex_terms = matched[1].clone();
+    let operational_terms = matched[2].clone();
+    let simple_terms = matched[3].clone();
 
     let visual = !visual_terms.is_empty() || !visual_tools.is_empty();
     let high_authority = signals.authority_level >= 3;
@@ -1439,6 +1733,132 @@ mod recommendation_tests {
             "nvidia/nemotron-3.5-super-vl-120b-a12b"
         );
         assert!(!positive.uncertain);
+    }
+
+    #[test]
+    fn negacao_coordenada_com_substantivo_no_meio_nao_recomenda_vl() {
+        // F1-residual (reauditoria da PR #166): a lista com
+        // substantivo não-termo no caminho ("documentos") quebrava a
+        // herança de coordenação e "fotos" contava como positivo.
+        for responsibilities in [
+            "Não analisar imagens, documentos e fotos",
+            "Não analisar imagens, documentos, planilhas e fotos",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn negacao_distante_nao_recomenda_vl() {
+        // F1-residual: negação a mais de 3 tokens do termo, sem termo
+        // intermediário, também nega ("não é responsável por
+        // analisar imagens"; inciso entre vírgulas em "nunca, em
+        // nenhuma hipótese, trabalha com imagens").
+        for responsibilities in [
+            "Não é responsável por analisar imagens",
+            "Não é responsável por analisar imagens e fotos",
+            "Nunca, em nenhuma hipótese, trabalha com imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn negacao_posposta_nao_recomenda_vl() {
+        // F1-residual: negação depois do termo-sujeito ("imagens não
+        // fazem parte") também anula o sinal positivo.
+        for responsibilities in [
+            "Imagens não fazem parte das atribuições",
+            "Fotos de documentos não fazem parte das atribuições",
+            "Imagens nunca são analisadas neste cargo",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+        }
+    }
+
+    #[test]
+    fn positivos_de_contraste_e_predicado_novo_continuam_casando() {
+        // Critério de aceitação do F1-residual: alargar o alcance da
+        // negação não pode derrubar os positivos já verdes.
+        // Contraste com "mas" preserva o positivo (sonda P3).
+        let contrast = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("Não cuida de fotos, mas analisa imagens"),
+            &[],
+        ));
+        assert_eq!(
+            contrast.recommended_model_id,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+        assert!(!contrast.uncertain);
+
+        // Vírgula com predicado novo preserva o positivo (sonda P10).
+        let new_predicate = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("Não analisa textos, analisa imagens"),
+            &[],
+        ));
+        assert_eq!(
+            new_predicate.recommended_model_id,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+        assert!(!new_predicate.uncertain);
+
+        // O primeiro termo consome a negação e o complexo continua
+        // positivo (sonda P14).
+        let consumed = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("Sem rotina fixa, conduz negociações complexas"),
+            &[],
+        ));
+        assert_eq!(
+            consumed.recommended_model_id,
+            "nvidia/nemotron-3-ultra-550b-a55b"
+        );
+        assert_eq!(consumed.tier, "raciocinio-complexo");
+        assert!(!consumed.uncertain);
+        assert!(consumed
+            .signals_used
+            .iter()
+            .any(|signal| signal.contains("complexidade detectados")));
     }
 
     #[test]

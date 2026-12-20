@@ -413,7 +413,7 @@ async fn chat_pending_department(
 ) -> Result<Option<tina::infra::chat_tools::DepartmentProposal>, String> {
     app.owner_pending_department(&session_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("departamentos"))
 }
 
 #[tauri::command]
@@ -425,7 +425,7 @@ async fn chat_decide_department(
 ) -> Result<tina::infra::chat::ChatMessage, String> {
     app.owner_decide_department(&session_id, &proposal_id, approved)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("departamentos"))
 }
 
 #[tauri::command]

@@ -206,6 +206,19 @@ async fn chat_employee_approved_model(
         .map_err(|e| e.to_string())
 }
 
+/// Recomendação de modelo NVIDIA para o funcionário (#22). Somente
+/// sugestão: escopo e sinais são resolvidos no backend a partir do
+/// funcionário, e nada é aprovado por este comando.
+#[tauri::command]
+async fn chat_recommend_agent_model(
+    app: State<'_, TinaApp>,
+    employee_id: String,
+) -> Result<tina::infra::AgentModelRecommendation, String> {
+    app.owner_recommend_agent_model(&employee_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Apenas URLs web explícitas, sem credenciais ou caracteres de controle.
 fn validate_external_url(input: &str) -> Result<tauri::Url, String> {
     let invalid = || "Link externo inválido ou não permitido.".to_string();
@@ -604,6 +617,7 @@ fn main() {
             chat_pending_summary,
             chat_approve_agent_model,
             chat_employee_approved_model,
+            chat_recommend_agent_model,
             chat_open_link,
             chat_set_key,
             chat_has_key,

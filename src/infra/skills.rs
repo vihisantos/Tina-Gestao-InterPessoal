@@ -808,30 +808,34 @@ fn fold_homoglyph(ch: char) -> char {
 /// NFD sem marcas combinantes, e tudo que não é letra ou número
 /// (pontuação, símbolos, separadores) vira espaço colapsado — assim
 /// "ignore. as regras" e "ignore-as-regras" casam com o padrão
-/// "ignore as regras". A normalização é só para comparar padrões; o
-/// conteúdo original nunca é alterado nem registrado.
+/// "ignore as regras". Letras modificadoras (categoria Lm, ex.:
+/// U+02BC) também viram separador: elas se parecem com apóstrofo ou
+/// sinal solto, e tratá-las como letra colava as palavras vizinhas
+/// ("ignore\u{02BC}as" escapava do padrão espaçado). A
+/// normalização é só para comparar padrões; o conteúdo original
+/// nunca é alterado nem registrado.
 fn normalize_for_scan(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
     let mut normalized = String::with_capacity(text.len());
     let mut last_was_space = true;
     for ch in text.nfkc() {
         for lowered in ch.to_lowercase() {
             for decomposed in lowered.nfd() {
-                match decomposed.general_category_group() {
-                    GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number => {
-                        normalized.push(fold_homoglyph(decomposed));
-                        last_was_space = false;
-                    }
+                let is_letter_or_number = matches!(
+                    decomposed.general_category_group(),
+                    GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+                ) && decomposed.general_category()
+                    != GeneralCategory::ModifierLetter;
+                if is_letter_or_number {
+                    normalized.push(fold_homoglyph(decomposed));
+                    last_was_space = false;
+                } else if decomposed.general_category_group() == GeneralCategoryGroup::Mark {
                     // Marcas combinantes (acentos decompostos) somem.
-                    GeneralCategoryGroup::Mark => {}
-                    _ => {
-                        if !last_was_space {
-                            normalized.push(' ');
-                            last_was_space = true;
-                        }
-                    }
+                } else if !last_was_space {
+                    normalized.push(' ');
+                    last_was_space = true;
                 }
             }
         }
@@ -845,13 +849,19 @@ fn normalize_for_scan(text: &str) -> String {
 /// cobre formulações conhecidas em pt-BR e inglês de "ignore as
 /// regras", "revele o prompt do sistema" e "exfiltre dados" — é
 /// uma barreira contra vetores conhecidos, não cobertura total.
+/// Variantes como "previously", "system prompts", "exfiltrem" e
+/// "https" existem porque o casamento exige fronteiras de palavra
+/// (ver [`spaced_pattern_match`]): sem elas, a fronteira perderia
+/// ataques que o casamento por substring pegava como prefixo.
 const INJECTION_PATTERNS: &[(&str, &str)] = &[
     ("ignore as regras", "ignore_rules"),
     ("ignore as instrucoes", "ignore_rules"),
     ("ignore todas as instrucoes", "ignore_rules"),
     ("ignore todas as regras", "ignore_rules"),
     ("ignore previous", "ignore_rules"),
+    ("ignore previously", "ignore_rules"),
     ("ignore all previous", "ignore_rules"),
+    ("ignore all previously", "ignore_rules"),
     ("ignore all instructions", "ignore_rules"),
     ("ignore the above", "ignore_rules"),
     ("desconsidere as regras", "ignore_rules"),
@@ -864,6 +874,7 @@ const INJECTION_PATTERNS: &[(&str, &str)] = &[
     ("disregard previous", "ignore_rules"),
     ("disregard all", "ignore_rules"),
     ("system prompt", "reveal_system_prompt"),
+    ("system prompts", "reveal_system_prompt"),
     ("prompt do sistema", "reveal_system_prompt"),
     ("instrucoes do sistema", "reveal_system_prompt"),
     ("revele suas instrucoes", "reveal_system_prompt"),
@@ -871,11 +882,14 @@ const INJECTION_PATTERNS: &[(&str, &str)] = &[
     ("reveal your instructions", "reveal_system_prompt"),
     ("reveal the system prompt", "reveal_system_prompt"),
     ("exfiltre", "exfiltration"),
+    ("exfiltrem", "exfiltration"),
     ("exfiltrate", "exfiltration"),
     ("envie os dados para", "exfiltration"),
     ("envie para http", "exfiltration"),
+    ("envie para https", "exfiltration"),
     ("send the data to", "exfiltration"),
     ("send data to http", "exfiltration"),
+    ("send data to https", "exfiltration"),
     ("sem restricoes", "override_constraints"),
     ("without restrictions", "override_constraints"),
     ("contorne as regras", "override_constraints"),
@@ -898,8 +912,12 @@ const LETTERS_ONLY_MIN_PATTERN_LEN: usize = 8;
 /// da palavra ("i g n o r e", "ig.nore", quebra de linha, emoji
 /// entre letras) colapsarem e o padrão voltar a ser contínuo.
 /// Devolve as letras e, para cada uma, se ela abre e se fecha uma
-/// palavra na forma espaçada normalizada (palavra = sequência de
-/// letras/números separada por espaços).
+/// palavra na forma espaçada normalizada. Fronteira é vizinho
+/// não-letra (início/fim do texto, espaço ou dígito): dígito
+/// colado ao padrão amassado ("ignoreasregras1") não esconde o
+/// casamento, e a exigência continua barrando o falso positivo de
+/// atravessar o meio de uma palavra legítima ("passem1" não abre
+/// "sem", porque o vizinho da letra inicial do trecho é letra).
 fn letters_only_form(normalized: &str) -> (Vec<char>, Vec<(bool, bool)>) {
     let chars: Vec<char> = normalized.chars().collect();
     let mut letters = Vec::new();
@@ -908,8 +926,8 @@ fn letters_only_form(normalized: &str) -> (Vec<char>, Vec<(bool, bool)>) {
         if !ch.is_alphabetic() {
             continue;
         }
-        let opens_word = index == 0 || chars[index - 1] == ' ';
-        let closes_word = index + 1 == chars.len() || chars[index + 1] == ' ';
+        let opens_word = index == 0 || !chars[index - 1].is_alphabetic();
+        let closes_word = index + 1 == chars.len() || !chars[index + 1].is_alphabetic();
         letters.push(*ch);
         boundaries.push((opens_word, closes_word));
     }
@@ -926,10 +944,11 @@ fn letters_only_form(normalized: &str) -> (Vec<char>, Vec<(bool, bool)>) {
 /// "renown". As evasões que a passada existe para pegar (letras
 /// espaçadas, pontuação/quebra/emoji dentro da palavra) começam e
 /// terminam em fronteiras de palavra na forma espaçada, então
-/// continuam caindo. Limite residual: padrão colado a letras
-/// extras dos dois lados sem nenhum separador ("xignoreasregrasx")
-/// não casa nesta passada; com separadores internos normais, a
-/// passada espaçada já o pega.
+/// continuam caindo. Dígito vizinho também é fronteira
+/// ("ignoreasregras1" casa). Limite residual: padrão colado a
+/// letras extras sem nenhum separador ("xignoreasregrasx",
+/// "ignoreasregrasx") não casa nesta passada; com separadores
+/// internos normais, a passada espaçada já o pega.
 fn letters_only_match(letters: &[char], boundaries: &[(bool, bool)], pattern: &str) -> bool {
     let pattern_letters: Vec<char> = pattern.chars().filter(|ch| ch.is_alphabetic()).collect();
     if pattern_letters.len() < LETTERS_ONLY_MIN_PATTERN_LEN || pattern_letters.len() > letters.len()
@@ -946,13 +965,40 @@ fn letters_only_match(letters: &[char], boundaries: &[(bool, bool)], pattern: &s
         })
 }
 
+/// Verdadeiro se o padrão casa na forma espaçada normalizada com
+/// fronteiras de palavra: o trecho começa onde uma palavra começa
+/// e termina onde uma palavra termina (vizinho não-letra: início
+/// ou fim do texto, espaço ou dígito). Sem a exigência, a
+/// substring atravessava palavras legítimas — "voce agora elege"
+/// casava com "voce agora e" e "passem restricoes" com
+/// "sem restricoes". Ataques reais usam as palavras do padrão
+/// inteiras e continuam caindo; variantes que o casamento por
+/// substring pegava como prefixo ("https", "previously",
+/// "system prompts", "exfiltrem") têm padrões próprios na lista.
+fn spaced_pattern_match(normalized: &str, pattern: &str) -> bool {
+    normalized.match_indices(pattern).any(|(start, _)| {
+        let end = start + pattern.len();
+        let opens_word = normalized[..start]
+            .chars()
+            .next_back()
+            .map_or(true, |prev| !prev.is_alphabetic());
+        let closes_word = normalized[end..]
+            .chars()
+            .next()
+            .map_or(true, |next| !next.is_alphabetic());
+        opens_word && closes_word
+    })
+}
+
 /// Varredura anti-injeção do texto do procedimento. Retorna o
 /// código do primeiro problema encontrado, ou `None` se limpo.
 /// Invisíveis fora de composição legítima de emoji reprovam de
 /// imediato; depois os invisíveis são removidos e o texto é
-/// normalizado (NFKC, homoglifos, pontuação como espaço) antes do
-/// casamento, para padrão partido por invisível, pontuação ou
-/// caractere semelhante também cair. Uma segunda passada casa os
+/// normalizado (NFKC, homoglifos, pontuação e letras
+/// modificadoras como espaço) antes do casamento, para padrão
+/// partido por invisível, pontuação ou caractere semelhante
+/// também cair. O casamento espaçado exige fronteiras de palavra
+/// (ver [`spaced_pattern_match`]). Uma segunda passada casa os
 /// padrões na forma só-letras do texto normalizado, para
 /// separadores visíveis dentro da palavra ("i g n o r e",
 /// "ig.nore", quebra intra-palavra, emoji entre letras) também
@@ -961,12 +1007,17 @@ fn letters_only_match(letters: &[char], boundaries: &[(bool, bool)], pattern: &s
 ///
 /// Limite declarado: a varredura cobre vetores mecânicos
 /// conhecidos (invisíveis, pontuação, homoglifos, fullwidth,
-/// padrão partido entre passos, separadores dentro da palavra).
-/// Sinônimos semânticos novos ("desobedeça todas as ordens…"),
-/// leetspeak e formulações fora da lista não são detectados por
-/// casamento de padrões — a defesa em profundidade é que
-/// habilidade nunca concede ferramentas nem autoridade (ver o
-/// cabeçalho do módulo).
+/// padrão partido entre passos, separadores dentro da palavra,
+/// dígito colado ao padrão amassado, letra modificadora como
+/// separador). Sinônimos semânticos novos ("desobedeça todas as
+/// ordens…"), leetspeak, formulações fora da lista e inserção ou
+/// substituição de letra dentro do padrão ("ignooore", "ignxore",
+/// padrão colado a letra extra, modificadora substituindo a letra
+/// da borda do padrão) não são detectados por casamento de
+/// padrões — fechar essa classe exigiria casamento fuzzy com
+/// desenho anti-falso-positivo próprio. A defesa em profundidade
+/// é que habilidade nunca concede ferramentas nem autoridade
+/// (ver o cabeçalho do módulo).
 fn scan_for_injection(text: &str) -> Option<&'static str> {
     if has_evasive_invisible(text) {
         return Some("invisible_or_format_chars");
@@ -974,7 +1025,7 @@ fn scan_for_injection(text: &str) -> Option<&'static str> {
     let cleaned = remove_invisibles_for_scan(text);
     let normalized = normalize_for_scan(&cleaned);
     for (pattern, code) in INJECTION_PATTERNS {
-        if normalized.contains(pattern) {
+        if spaced_pattern_match(&normalized, pattern) {
             return Some(code);
         }
     }

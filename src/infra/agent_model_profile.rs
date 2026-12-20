@@ -662,12 +662,19 @@ const SUBJUNCTIVE_COPULA_TOKENS: &[&str] = &[
 ];
 
 /// Aberturas concessivas de inciso ("qualquer que seja…", "dada a
-/// natureza…"): lista fechada curta, usada pela regra posicional de
-/// inciso para não depender do sufixo da palavra de abertura.
+/// natureza…", "apesar de tudo", "embora necessário"): lista fechada
+/// curta, usada pela regra posicional de inciso para não depender
+/// do sufixo da palavra de abertura.
 const CONCESSIVE_OPENING_TOKENS: &[&str] = &[
     "qualquer", "seja", "sejam", "dada", "dado", "dadas", "dados", "vista", "visto", "vistas",
-    "vistos", "conforme", "segundo", "mediante", "obstante", "veja", "olha",
+    "vistos", "conforme", "segundo", "mediante", "obstante", "veja", "olha", "apesar", "embora",
+    "ainda", "acima", "via", "venha", "haja", "aconteca",
 ];
+
+/// Marcadores de subordinação: cláusula entre vírgulas contendo um
+/// deles é subordinada (inciso), não predicado retomado ("venha o
+/// que vier", "toda vez que…", "doa a quem doer").
+const SUBORDINATE_MARKER_TOKENS: &[&str] = &["que", "quem", "onde"];
 
 /// Marcadores quantificadores que mantêm uma cláusula seguinte como
 /// inciso mesmo com abertura de sufixo verbal ("forma alguma").
@@ -678,6 +685,44 @@ const QUANTIFIER_MARKER_TOKENS: &[&str] = &[
 /// Particípios irregulares frequentes em texto de cargo, para a
 /// negação posposta elíptica ("imagens não abertas neste cargo").
 const IRREGULAR_PARTICIPLE_TOKENS: &[&str] = &[
+    "aceita",
+    "aceito",
+    "aceitas",
+    "aceitos",
+    "entregue",
+    "entregues",
+    "expressa",
+    "expresso",
+    "expressas",
+    "expressos",
+    "inclusa",
+    "incluso",
+    "inclusas",
+    "inclusos",
+    "ganha",
+    "ganho",
+    "ganhas",
+    "ganhos",
+    "paga",
+    "pago",
+    "pagas",
+    "pagos",
+    "solta",
+    "solto",
+    "soltas",
+    "soltos",
+    "fixa",
+    "fixo",
+    "fixas",
+    "fixos",
+    "presa",
+    "preso",
+    "presas",
+    "presos",
+    "eleita",
+    "eleito",
+    "eleitas",
+    "eleitos",
     "aberta",
     "aberto",
     "abertas",
@@ -849,24 +894,20 @@ fn is_predicate_verb_opening(token: &str) -> bool {
 }
 
 /// Token que bloqueia a folga do cluster da primeira ocorrência:
-/// conjunção, negação, contraste, cópula ou verbo forte. Modificador
-/// comum ("muito", "alta", "comerciais", "natureza") não bloqueia:
-/// substantivos em -eza/-ura/-ência/-ância parecem verbais pelo
-/// sufixo "a", mas são modificadores do sintagma, não predicado.
+/// conjunção, negação, contraste, cópula ou verbo forte em
+/// -ou/-am/-em. Modificador comum não bloqueia: advérbios ("bem",
+/// "também", "muito") e adjetivos/substantivos em "a" ("máxima",
+/// "natureza", "alta") são modificadores do sintagma, não
+/// predicado; bloquear por eles invertia a negação
+/// (F1-residual6 da reauditoria 4).
 fn is_cluster_blocker(token: &str) -> bool {
     CONJUNCTION_TOKENS.contains(&token)
         || NEGATION_TOKENS.contains(&token)
         || CONTRAST_TOKENS.contains(&token)
         || COPULA_TOKENS.contains(&token)
-        || ["ou", "am", "em"]
-            .iter()
-            .any(|suffix| token.ends_with(suffix))
-        || (is_verb_like(token)
-            && !is_participle_like(token)
-            && !is_gerund_like(token)
-            && token.chars().count() >= 6
-            && token.ends_with('a')
-            && !["eza", "ura", "encia", "ancia"]
+        || (token.chars().count() >= 5
+            && token != "tambem"
+            && ["ou", "am", "em"]
                 .iter()
                 .any(|suffix| token.ends_with(suffix)))
 }
@@ -967,14 +1008,20 @@ fn inciso_spans(
             .find(|index| *index < segment.tokens.len() && segment.comma_before[*index])
             .unwrap_or(q);
         // Predicado retomado não é inciso: abertura com verbo de
-        // predicado sem marcador quantificador na cláusula
-        // ("trabalha com textos", "organiza documentos", "analisar
-        // imagens") consome o escopo em vez de abrir inciso.
+        // predicado sem marcador quantificador nem de subordinação
+        // na cláusula ("trabalha com textos", "organiza
+        // documentos", "analisar imagens") consome o escopo em vez
+        // de abrir inciso. Cláusula subordinada ("venha o que
+        // vier", "toda vez que…") é inciso mesmo com abertura de
+        // sufixo verbal.
         let open_token = segment.tokens[open].as_str();
         let has_quantifier = segment.tokens[open..close]
             .iter()
             .any(|token| QUANTIFIER_MARKER_TOKENS.contains(&token.as_str()));
-        if is_predicate_verb_opening(open_token) && !has_quantifier {
+        let has_subordinate_marker = segment.tokens[open..close]
+            .iter()
+            .any(|token| SUBORDINATE_MARKER_TOKENS.contains(&token.as_str()));
+        if is_predicate_verb_opening(open_token) && !has_quantifier && !has_subordinate_marker {
             break;
         }
         spans.push((open, close));
@@ -1241,11 +1288,14 @@ fn matched_terms_by_set(normalized: &str, sets: &[(&[&str], &[&str])]) -> Vec<Ve
                 .map(|occurrence| occurrence.start)
                 .min();
             // Fim do cluster da primeira ocorrência: ocorrências
-            // sobrepostas, adjacentes ou separadas por até 3 tokens
+            // sobrepostas, adjacentes ou separadas por até 5 tokens
             // modificadores sem bloqueador nem vírgula fazem parte
             // do mesmo sintagma e compartilham a negação
             // ("negociações complexas", "negociações muito
             // complexas", "negociações de alta complexidade").
+            // Ampliar a folga erra na direção segura (falso
+            // negativo com incerteza), não afirmando ultra contra
+            // o texto.
             let first_end_max = first_start.and_then(|start| {
                 let mut cluster_end = occurrences
                     .iter()
@@ -1260,7 +1310,7 @@ fn matched_terms_by_set(normalized: &str, sets: &[(&[&str], &[&str])]) -> Vec<Ve
                         .filter(|occurrence| {
                             occurrence.segment == segment_index
                                 && occurrence.start >= start
-                                && occurrence.start <= cluster_end + 3
+                                && occurrence.start <= cluster_end + 5
                                 && occurrence.start < scope_end
                                 && (occurrence.start <= cluster_end
                                     || (!segment.tokens[cluster_end..occurrence.start]
@@ -2307,6 +2357,101 @@ mod recommendation_tests {
                 "responsabilidades: {responsibilities}"
             );
             assert!(!recommendation.uncertain);
+        }
+    }
+
+    #[test]
+    fn negacao_com_inciso_concessivo_canonico_nao_recomenda_vl() {
+        // F1-residual5 (reauditoria 4 da PR #166): concessivos
+        // canônicos com abertura em sufixo verbal fora das listas
+        // invertiam a negação.
+        for responsibilities in [
+            "Não, apesar de tudo, analisa imagens",
+            "Não, apesar disso, analisa imagens",
+            "Não, apesar da situação, analisa imagens",
+            "Não, embora necessário, analisa imagens",
+            "Não, ainda que necessário, analisa imagens",
+            "Não, ainda que solicitado, analisa imagens",
+            "Não, acima de tudo, analisa imagens",
+            "Não, via de regra, analisa imagens",
+            "Não, venha o que vier, analisa imagens",
+            "Não, haja o que houver, analisa imagens",
+            "Não, aconteça o que acontecer, analisa imagens",
+            "Não, doa a quem doer, analisa imagens",
+            "Não, toda vez que necessário, analisa imagens",
+            "Não, cada vez que solicitado, analisa imagens",
+            "Não apesar de tudo, analisa imagens",
+            "Não, em nenhuma circunstância, apesar de tudo, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn negacao_com_modificador_adverbial_nao_recomenda_maior_porte() {
+        // F1-residual6 (reauditoria 4): advérbio/adjetivo no caminho
+        // do cluster bloqueava a folga e invertia a negação.
+        for responsibilities in [
+            "Não conduz negociações bem complexas",
+            "Não conduz negociações também complexas",
+            "Não conduz negociações muito bem complexas",
+            "Não conduz negociações de máxima complexidade",
+            "Não conduz negociações de extrema complexidade",
+            "Não conduz negociações de natureza comercial muito complexas",
+            "Não conduz negociações de clientes internacionais muito complexas",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3-ultra-550b-a55b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("complexidade detectados")),
+                "sinal de complexidade não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn negacao_posposta_com_participio_irregular2_nao_recomenda_vl() {
+        // F7-residual2 (reauditoria 4): particípios irregulares
+        // fora da primeira lista.
+        for responsibilities in [
+            "Imagens não aceitas neste cargo",
+            "Imagens não entregues neste cargo",
+            "Fotos não expressas nas atribuições",
+            "Imagens não inclusas neste cargo",
+            "Imagens não ganhas neste cargo",
+            "Imagens não pagas neste cargo",
+            "Imagens não soltas neste cargo",
+            "Imagens não fixas neste cargo",
+            "Imagens não presas neste cargo",
+            "Imagens não eleitas neste cargo",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
         }
     }
 

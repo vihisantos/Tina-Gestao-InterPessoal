@@ -655,6 +655,63 @@ const COPULA_TOKENS: &[&str] = &[
     "sao", "serao", "foi", "foram", "era", "eram", "esta", "estao", "seja", "sejam", "ser",
 ];
 
+/// Cópulas no subjuntivo ("seja qual for…"): abrem inciso concessivo,
+/// não predicado retomado.
+const SUBJUNCTIVE_COPULA_TOKENS: &[&str] = &[
+    "seja", "sejam", "esteja", "estejam", "for", "forem", "fosse", "fossem",
+];
+
+/// Aberturas concessivas de inciso ("qualquer que seja…", "dada a
+/// natureza…"): lista fechada curta, usada pela regra posicional de
+/// inciso para não depender do sufixo da palavra de abertura.
+const CONCESSIVE_OPENING_TOKENS: &[&str] = &[
+    "qualquer", "seja", "sejam", "dada", "dado", "dadas", "dados", "vista", "visto", "vistas",
+    "vistos", "conforme", "segundo", "mediante", "obstante", "veja", "olha",
+];
+
+/// Marcadores quantificadores que mantêm uma cláusula seguinte como
+/// inciso mesmo com abertura de sufixo verbal ("forma alguma").
+const QUANTIFIER_MARKER_TOKENS: &[&str] = &[
+    "alguma", "algum", "nenhuma", "nenhum", "qualquer", "nem", "nunca", "jamais",
+];
+
+/// Particípios irregulares frequentes em texto de cargo, para a
+/// negação posposta elíptica ("imagens não abertas neste cargo").
+const IRREGULAR_PARTICIPLE_TOKENS: &[&str] = &[
+    "aberta",
+    "aberto",
+    "abertas",
+    "abertos",
+    "vista",
+    "visto",
+    "vistas",
+    "vistos",
+    "exposta",
+    "exposto",
+    "expostas",
+    "expostos",
+    "feita",
+    "feito",
+    "feitas",
+    "feitos",
+    "dita",
+    "dito",
+    "ditas",
+    "ditos",
+    "posta",
+    "posto",
+    "postas",
+    "postos",
+    "escrita",
+    "escrito",
+    "escritas",
+    "escritos",
+    "impressa",
+    "impresso",
+    "impressas",
+    "impressos",
+];
+
 /// Segmento de tokens de uma cláusula, com a posição das vírgulas:
 /// `comma_before[i]` indica vírgula entre o token `i - 1` e o `i`.
 /// A vírgula importa para distinguir lista ("imagens, documentos e
@@ -764,15 +821,54 @@ fn is_verb_like(token: &str) -> bool {
     .any(|suffix| token.ends_with(suffix))
 }
 
-/// Particípio passado regular ("analisadas", "incluídas"), usado só
+/// Particípio passado ("analisadas", "incluídas", "abertas"), usado
 /// para reconhecer o verbo elíptico de uma negação posposta
-/// ("imagens não analisadas neste cargo"). Não entra em
-/// `is_verb_like` para não afrouxar a quebra de predicado.
+/// ("imagens não analisadas neste cargo") e para excluir particípios
+/// da noção de verbo finito estrito. Não entra em `is_verb_like`
+/// para não afrouxar a quebra de predicado.
 fn is_participle_like(token: &str) -> bool {
-    token.chars().count() >= 5
-        && ["ada", "ado", "adas", "ados", "ida", "ido", "idas", "idos"]
+    IRREGULAR_PARTICIPLE_TOKENS.contains(&token)
+        || (token.chars().count() >= 5
+            && ["ada", "ado", "adas", "ados", "ida", "ido", "idas", "idos"]
+                .iter()
+                .any(|suffix| token.ends_with(suffix)))
+}
+
+/// Abertura de predicado principal, usada só para decidir inciso ×
+/// predicado retomado na regra posicional de `inciso_spans`: token
+/// verbal pela heurística (finito ou infinitivo, como "trabalha",
+/// "organiza" e "analisar"), mas não gerúndio, particípio, cópula
+/// subjuntiva nem abertura concessiva. "qualquer", "seja" e "dada"
+/// não abrem predicado; "analisar imagens" abre.
+fn is_predicate_verb_opening(token: &str) -> bool {
+    is_verb_like(token)
+        && !is_gerund_like(token)
+        && !is_participle_like(token)
+        && !SUBJUNCTIVE_COPULA_TOKENS.contains(&token)
+        && !CONCESSIVE_OPENING_TOKENS.contains(&token)
+}
+
+/// Token que bloqueia a folga do cluster da primeira ocorrência:
+/// conjunção, negação, contraste, cópula ou verbo forte. Modificador
+/// comum ("muito", "alta", "comerciais", "natureza") não bloqueia:
+/// substantivos em -eza/-ura/-ência/-ância parecem verbais pelo
+/// sufixo "a", mas são modificadores do sintagma, não predicado.
+fn is_cluster_blocker(token: &str) -> bool {
+    CONJUNCTION_TOKENS.contains(&token)
+        || NEGATION_TOKENS.contains(&token)
+        || CONTRAST_TOKENS.contains(&token)
+        || COPULA_TOKENS.contains(&token)
+        || ["ou", "am", "em"]
             .iter()
             .any(|suffix| token.ends_with(suffix))
+        || (is_verb_like(token)
+            && !is_participle_like(token)
+            && !is_gerund_like(token)
+            && token.chars().count() >= 6
+            && token.ends_with('a')
+            && !["eza", "ura", "encia", "ancia"]
+                .iter()
+                .any(|suffix| token.ends_with(suffix)))
 }
 
 /// Gerúndio ("analisando"): abre adjunto adverbial, não predicado
@@ -795,24 +891,28 @@ struct TermOccurrence {
 /// Intervalos `[inicio, fim)` dos incisos entre vírgulas que abrem
 /// antes de qualquer consumo desde `guard_from`, até o token `q`.
 ///
-/// Um inciso é o trecho entre um par de vírgulas ("não, em nenhuma
-/// circunstância, analisa imagens"). Ele só conta como inciso
-/// enquanto nada foi consumido antes da vírgula de abertura e o
-/// trecho não começa com verbo finito: depois que um verbo ou
-/// termo consumiu o escopo, a vírgula seguinte abre predicado ou
-/// lista, não inciso ("não, em hipótese alguma, trabalha com
-/// textos, analisa imagens": o inciso termina em "trabalha", e
-/// "trabalha" conta como consumo para a quebra em "analisa").
-/// Incisos encadeados ("não, em nenhuma circunstância, sob
-/// hipótese alguma, analisa…") geram intervalos adjacentes. Sem a
-/// vírgula de abertura, um adjunto preposicional ou de gerúndio
-/// antes do verbo principal recebe o mesmo tratamento.
+/// Regra posicional (redesenho da reauditoria 3 da PR #166): a
+/// primeira cláusula entre vírgulas após a negação, sem consumo
+/// prévio, é inciso por posição, qualquer que seja a palavra de
+/// abertura ("qualquer que seja…", "seja qual for…", "dada a
+/// natureza…", "circunstância alguma"), exceto quando abre com
+/// verbo finito estrito sem marcador quantificador ("Não, trabalha
+/// com textos, analisa imagens": "trabalha" é o predicado retomado
+/// e consome). Cláusulas seguintes só são inciso se não abrirem com
+/// finito estrito ou se contiverem marcador quantificador ("forma
+/// alguma" como segundo inciso). Depois que um verbo ou termo
+/// consumiu o escopo fora de inciso, a vírgula seguinte abre
+/// predicado ou lista, não inciso. Sem a vírgula de abertura, um
+/// adjunto preposicional, de gerúndio, concessivo, de particípio ou
+/// de cópula subjuntiva antes do verbo principal recebe o mesmo
+/// tratamento ("Não qualquer que seja a situação, analisa
+/// imagens").
 ///
 /// Tokens dentro de um inciso não contam como consumo para a quebra
 /// de predicado: substantivos de inciso como "circunstância",
 /// "forma" ou "qualquer" parecem verbais pelo sufixo, mas estão
 /// antes do verbo principal e não podem encerrar o escopo da
-/// negação (F1-residual2 da reauditoria 2 da PR #166).
+/// negação.
 fn inciso_spans(
     segments: &[TokenSegment],
     occurrences: &[TermOccurrence],
@@ -831,30 +931,26 @@ fn inciso_spans(
     loop {
         // Próxima vírgula de abertura antes de `q`.
         let Some(open) = (cursor..q).find(|index| segment.comma_before[*index]) else {
-            // Sem vírgula de abertura, um adjunto preposicional ou
-            // de gerúndio antes do verbo principal também não
-            // consome o escopo ("não em nenhuma circunstância,
-            // analisa imagens"). Pronome como "se" não abre adjunto:
-            // "não se trabalha com textos, analisa imagens" mantém o
-            // predicado principal como consumo.
+            // Sem vírgula de abertura, um adjunto antes do verbo
+            // principal também não consome o escopo. Pronome como
+            // "se" não abre adjunto: "não se trabalha com textos,
+            // analisa imagens" mantém o predicado como consumo.
             if spans.is_empty() && cursor < q {
                 let first = segment.tokens[cursor].as_str();
-                if ADJUNCT_START_TOKENS.contains(&first) || is_gerund_like(first) {
+                if ADJUNCT_START_TOKENS.contains(&first)
+                    || is_gerund_like(first)
+                    || CONCESSIVE_OPENING_TOKENS.contains(&first)
+                    || is_participle_like(first)
+                    || SUBJUNCTIVE_COPULA_TOKENS.contains(&first)
+                {
                     spans.push((cursor, q));
                 }
             }
             break;
         };
-        // Inciso não começa com verbo finito: em "não, em hipótese
-        // alguma, trabalha com textos, analisa imagens" o trecho
-        // depois do inciso é o predicado principal retomado, não um
-        // segundo inciso, e "trabalha" conta como consumo.
-        let open_token = segment.tokens[open].as_str();
-        if is_verb_like(open_token) && !is_gerund_like(open_token) {
-            break;
-        }
         // Consumo (verbo ou termo) fora dos incisos já mapeados,
         // antes da abertura: se houve, a vírgula não abre inciso.
+        // Julgado antes da abertura, para a regra posicional valer.
         let consumed_before = (guard_from..open).any(|index| {
             !in_spans(index, &spans)
                 && (is_verb_like(&segment.tokens[index])
@@ -870,6 +966,17 @@ fn inciso_spans(
         let close = (open + 1..=q)
             .find(|index| *index < segment.tokens.len() && segment.comma_before[*index])
             .unwrap_or(q);
+        // Predicado retomado não é inciso: abertura com verbo de
+        // predicado sem marcador quantificador na cláusula
+        // ("trabalha com textos", "organiza documentos", "analisar
+        // imagens") consome o escopo em vez de abrir inciso.
+        let open_token = segment.tokens[open].as_str();
+        let has_quantifier = segment.tokens[open..close]
+            .iter()
+            .any(|token| QUANTIFIER_MARKER_TOKENS.contains(&token.as_str()));
+        if is_predicate_verb_opening(open_token) && !has_quantifier {
+            break;
+        }
         spans.push((open, close));
         cursor = close;
     }
@@ -1134,9 +1241,11 @@ fn matched_terms_by_set(normalized: &str, sets: &[(&[&str], &[&str])]) -> Vec<Ve
                 .map(|occurrence| occurrence.start)
                 .min();
             // Fim do cluster da primeira ocorrência: ocorrências
-            // sobrepostas ou adjacentes a ela ("negociações
-            // complexas" casa dois termos vizinhos) fazem parte do
-            // mesmo sintagma e compartilham a negação.
+            // sobrepostas, adjacentes ou separadas por até 3 tokens
+            // modificadores sem bloqueador nem vírgula fazem parte
+            // do mesmo sintagma e compartilham a negação
+            // ("negociações complexas", "negociações muito
+            // complexas", "negociações de alta complexidade").
             let first_end_max = first_start.and_then(|start| {
                 let mut cluster_end = occurrences
                     .iter()
@@ -1151,8 +1260,14 @@ fn matched_terms_by_set(normalized: &str, sets: &[(&[&str], &[&str])]) -> Vec<Ve
                         .filter(|occurrence| {
                             occurrence.segment == segment_index
                                 && occurrence.start >= start
-                                && occurrence.start <= cluster_end
+                                && occurrence.start <= cluster_end + 3
                                 && occurrence.start < scope_end
+                                && (occurrence.start <= cluster_end
+                                    || (!segment.tokens[cluster_end..occurrence.start]
+                                        .iter()
+                                        .any(|token| is_cluster_blocker(token))
+                                        && !(cluster_end + 1..=occurrence.start)
+                                            .any(|index| segment.comma_before[index])))
                         })
                         .map(|occurrence| occurrence.end)
                         .max()
@@ -2073,6 +2188,117 @@ mod recommendation_tests {
         for responsibilities in [
             "Não trabalha com textos, analisa imagens",
             "Não, em hipótese alguma, trabalha com textos, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(!recommendation.uncertain);
+        }
+    }
+
+    #[test]
+    fn negacao_com_inciso_concessivo_nao_recomenda_vl() {
+        // F1-residual3 (reauditoria 3 da PR #166): inciso que abre
+        // com token de sufixo verbal ou cópula não formava span e a
+        // quebra de predicado invertia a negação. A regra posicional
+        // trata a primeira cláusula como inciso por posição.
+        for responsibilities in [
+            "Não, qualquer que seja a circunstância, analisa imagens",
+            "Não, seja qual for a situação, analisa imagens",
+            "Não, dada a natureza do cargo, analisa imagens",
+            "Não, em nenhuma circunstância, dada a situação, analisa imagens",
+            "Não qualquer que seja a situação, analisa imagens",
+            "Não, circunstância alguma, analisa imagens",
+            "Não, em nenhuma circunstância, forma alguma, analisa imagens",
+            "Não dada a situação, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn negacao_com_cluster_com_modificador_nao_recomenda_maior_porte() {
+        // F1-residual4 (reauditoria 3): modificador entre os termos
+        // do sintagma fazia o segundo termo escapar da negação.
+        for responsibilities in [
+            "Não, em nenhuma circunstância, conduz negociações muito complexas",
+            "Não conduz negociações comerciais complexas",
+            "Não conduz negociações de alta complexidade",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3-ultra-550b-a55b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("complexidade detectados")),
+                "sinal de complexidade não pode ser declarado: {responsibilities}"
+            );
+        }
+
+        // Positivo: sem negação, o cluster com modificador casa.
+        let positive = recommend_agent_model(&signals(
+            2,
+            1,
+            None,
+            Some("Conduz negociações muito complexas"),
+            &[],
+        ));
+        assert_eq!(
+            positive.recommended_model_id,
+            "nvidia/nemotron-3-ultra-550b-a55b"
+        );
+    }
+
+    #[test]
+    fn negacao_posposta_com_participio_irregular_nao_recomenda_vl() {
+        // F7-residual (reauditoria 3): particípios irregulares na
+        // posposta elíptica também anulam a ocorrência-sujeito.
+        for responsibilities in [
+            "Imagens não abertas neste cargo",
+            "Fotos não expostas nas atribuições",
+            "Fotos não vistas neste cargo",
+            "Imagens não impressas neste cargo",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_ne!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+        }
+    }
+
+    #[test]
+    fn guardas_do_redesenho_de_inciso_continuam_casando() {
+        // Guardas da regra posicional: cláusula com finito estrito
+        // não vira inciso e o predicado retomado continua consumindo.
+        for responsibilities in [
+            "Não, trabalha com textos, analisa imagens",
+            "Não, em hipótese alguma, organiza documentos, analisa imagens",
+            "Não trabalha com textos, qualquer que seja o caso, analisa imagens",
+            "Não, qualquer que seja o caso, organiza documentos, analisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));

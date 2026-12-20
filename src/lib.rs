@@ -111,6 +111,21 @@ impl<'a> AuthorizedOwnerDatabase<'a> {
     }
 }
 
+/// Arquivamentos: a negação por escopo do repositório chega como
+/// `Unauthorized`/`PermissionDenied` (é assim que o `denied` é
+/// registrado), mas para quem chamou ela precisa ser
+/// indistinguível da recusa de negócio — mesma variante e mesma
+/// mensagem genérica, sem oráculo de existência/escopo. A
+/// conversão acontece depois do registro do `denied`.
+fn archive_scope_denial_as_generic(result: Result<()>) -> Result<()> {
+    match result {
+        Err(TinaError::Unauthorized(message) | TinaError::PermissionDenied(message)) => {
+            Err(TinaError::Other(message))
+        }
+        other => other,
+    }
+}
+
 impl TinaApp {
     /// Recupera execuções interrompidas por fechamento/crash do
     /// aplicativo (#61): funcionários em `working` ou
@@ -1504,7 +1519,7 @@ impl TinaApp {
             .await;
         self.record_org_write_denied_on_authority_error("company", company_id, "archived", &result)
             .await;
-        result
+        archive_scope_denial_as_generic(result)
     }
 
     /// Cria departamento com auditoria de autoria transacional
@@ -1581,7 +1596,7 @@ impl TinaApp {
             &result,
         )
         .await;
-        result
+        archive_scope_denial_as_generic(result)
     }
 
     /// Cria cargo com auditoria de autoria transacional
@@ -1660,7 +1675,7 @@ impl TinaApp {
             &result,
         )
         .await;
-        result
+        archive_scope_denial_as_generic(result)
     }
 
     /// Atualiza descrição do cargo com auditoria de autoria transacional

@@ -808,6 +808,223 @@ async fn generic_org_writes_denied_by_session_scope_and_authority_are_recorded()
 }
 
 #[tokio::test]
+async fn archive_out_of_scope_records_denied_without_oracle() {
+    // Correção do F1 da auditoria da PR #170 (issue #165):
+    // arquivar empresa/departamento/cargo fora de escopo registra
+    // `denied` como o update do mesmo alvo, sem vazar escopo —
+    // o erro externo é idêntico ao da recusa de negócio. Arquivar
+    // com dependentes ativos é negócio e não registra negada;
+    // arquivar válido continua funcionando.
+    use crate::error::TinaError;
+
+    let file = std::env::temp_dir().join(format!(
+        "tina-audit-archive-denied-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let app =
+        crate::TinaApp::initialize_at(&file, "archive-denied-install", "archive-denied-owner")
+            .await
+            .unwrap();
+    let pool = app.database().pool();
+
+    async fn denied_events(pool: &sqlx::SqlitePool) -> Vec<(String, String, String)> {
+        sqlx::query_as(
+            "SELECT entity_type, entity_id, action FROM organizational_audit_events
+             WHERE installation_id = 'archive-denied-install' AND outcome = 'denied'
+             ORDER BY rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    app.unlock_owner_for_test().unwrap();
+    let company = app.owner_create_company("Empresa Arquivo").await.unwrap();
+    let department = app
+        .owner_create_department(&company.id, "OPS", "Operações", None)
+        .await
+        .unwrap();
+    let position = app
+        .owner_create_position(&department.id, "Analista", 1, 1, None)
+        .await
+        .unwrap();
+
+    // Alvo inexistente: negação por escopo registra `denied` nos
+    // três arquivamentos, com o erro genérico de sempre.
+    let missing_company = app.owner_archive_company("empresa-inexistente").await;
+    let missing_department = app.owner_archive_department("depto-inexistente").await;
+    let missing_position = app.owner_archive_position("cargo-inexistente").await;
+    for result in [&missing_company, &missing_department, &missing_position] {
+        assert!(matches!(result, Err(TinaError::Other(_))));
+    }
+    assert_eq!(
+        denied_events(pool).await,
+        vec![
+            (
+                "company".to_string(),
+                "empresa-inexistente".to_string(),
+                "archived".to_string()
+            ),
+            (
+                "department".to_string(),
+                "depto-inexistente".to_string(),
+                "archived".to_string()
+            ),
+            (
+                "position".to_string(),
+                "cargo-inexistente".to_string(),
+                "archived".to_string()
+            ),
+        ]
+    );
+
+    // Alvo de outra instalação: mesma negação registrada, erro
+    // idêntico ao de id inexistente e trilha estrangeira intacta.
+    sqlx::query(
+        "INSERT INTO installations (id, name, root_path, version, owner_uuid)
+         VALUES ('archive-foreign-install', 'Estrangeira', '/archive-foreign', '1', 'archive-foreign-owner')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO companies (id, installation_id, name)
+         VALUES ('empresa-estrangeira', 'archive-foreign-install', 'Estrangeira')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO departments (id, company_id, name, code)
+         VALUES ('depto-estrangeiro', 'empresa-estrangeira', 'Estrangeiro', 'EXT')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO positions (id, department_id, name, level, authority_level)
+         VALUES ('cargo-estrangeiro', 'depto-estrangeiro', 'Estrangeiro', 1, 1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let foreign_company = app.owner_archive_company("empresa-estrangeira").await;
+    let foreign_department = app.owner_archive_department("depto-estrangeiro").await;
+    let foreign_position = app.owner_archive_position("cargo-estrangeiro").await;
+    assert_eq!(
+        foreign_company.unwrap_err().to_string(),
+        missing_company.unwrap_err().to_string(),
+        "estrangeira e inexistente são indistinguíveis"
+    );
+    assert_eq!(
+        foreign_department.unwrap_err().to_string(),
+        missing_department.unwrap_err().to_string()
+    );
+    assert_eq!(
+        foreign_position.unwrap_err().to_string(),
+        missing_position.unwrap_err().to_string()
+    );
+    let denied = denied_events(pool).await;
+    assert_eq!(denied.len(), 6);
+    assert_eq!(
+        &denied[3..],
+        &[
+            (
+                "company".to_string(),
+                "empresa-estrangeira".to_string(),
+                "archived".to_string()
+            ),
+            (
+                "department".to_string(),
+                "depto-estrangeiro".to_string(),
+                "archived".to_string()
+            ),
+            (
+                "position".to_string(),
+                "cargo-estrangeiro".to_string(),
+                "archived".to_string()
+            ),
+        ]
+    );
+    let foreign_denied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events
+         WHERE installation_id = 'archive-foreign-install' AND outcome = 'denied'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(foreign_denied, 0, "negada fica só na instalação própria");
+    let foreign_status: String =
+        sqlx::query_scalar("SELECT status FROM companies WHERE id = 'empresa-estrangeira'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(foreign_status, "active", "alvo estrangeiro não é arquivado");
+
+    // Dependentes ativos: recusa de negócio, sem `denied` — e com
+    // a mesma mensagem externa da negação por escopo.
+    app.owner_create_employee(&position.id, "Funcionária", None, None)
+        .await
+        .unwrap();
+    let busy_position = app.owner_archive_position(&position.id).await;
+    let busy_department = app.owner_archive_department(&department.id).await;
+    let busy_company = app.owner_archive_company(&company.id).await;
+    assert_eq!(
+        busy_company.unwrap_err().to_string(),
+        "empresa indisponível ou com departamentos ativos"
+    );
+    assert_eq!(
+        busy_department.unwrap_err().to_string(),
+        "departamento indisponível ou com cargos ativos"
+    );
+    assert_eq!(
+        busy_position.unwrap_err().to_string(),
+        "cargo indisponível ou com funcionários ativos"
+    );
+    assert_eq!(
+        denied_events(pool).await.len(),
+        6,
+        "recusa de negócio não registra negada"
+    );
+
+    // Arquivamento válido segue funcionando, sem gerar negada.
+    let free_position = app
+        .owner_create_position(&department.id, "Estagiário", 1, 1, None)
+        .await
+        .unwrap();
+    app.owner_archive_position(&free_position.id).await.unwrap();
+    let empty_department = app
+        .owner_create_department(&company.id, "ADM", "Administrativo", None)
+        .await
+        .unwrap();
+    app.owner_archive_department(&empty_department.id)
+        .await
+        .unwrap();
+    let empty_company = app.owner_create_company("Empresa Vazia").await.unwrap();
+    app.owner_archive_company(&empty_company.id).await.unwrap();
+    let statuses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, status FROM positions WHERE id = ?
+         UNION ALL SELECT id, status FROM departments WHERE id = ?
+         UNION ALL SELECT id, status FROM companies WHERE id = ?",
+    )
+    .bind(&free_position.id)
+    .bind(&empty_department.id)
+    .bind(&empty_company.id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(statuses.iter().all(|(_, status)| status == "inactive"));
+    assert_eq!(
+        denied_events(pool).await.len(),
+        6,
+        "arquivamento válido não registra negada"
+    );
+
+    drop(app);
+    let _ = std::fs::remove_file(file);
+}
+
+#[tokio::test]
 async fn failed_operation_does_not_create_audit_event() {
     let file = std::env::temp_dir().join(format!("tina-audit-fail-{}.db", uuid::Uuid::new_v4()));
     let app = crate::TinaApp::initialize_at(&file, "fail-install", "fail-owner")

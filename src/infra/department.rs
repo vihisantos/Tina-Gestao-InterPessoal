@@ -461,9 +461,32 @@ impl<'a> DepartmentRepository<'a> {
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
-            return Err(TinaError::Other(
-                "departamento indisponível ou com cargos ativos".into(),
-            ));
+            // Separa negação de escopo de recusa de negócio:
+            // departamento ativo na cadeia da instalação só não
+            // arquivou por ter cargos ativos (negócio); alvo
+            // inexistente, de outra instalação ou já arquivado é
+            // negação por escopo, classificada como `Unauthorized`
+            // para a camada superior registrar o `denied` (issue
+            // #165). A mensagem é a mesma nos dois casos — quem
+            // chamou não distingue as causas.
+            let in_scope: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM departments d
+                     JOIN companies c ON c.id = d.company_id
+                     WHERE d.id = ? AND d.status = 'active'
+                       AND c.installation_id = ? AND c.status = 'active'
+                 )",
+            )
+            .bind(department_id)
+            .bind(installation_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let message = "departamento indisponível ou com cargos ativos";
+            return Err(if in_scope {
+                TinaError::Other(message.into())
+            } else {
+                TinaError::Unauthorized(message.into())
+            });
         }
         commit_owner_write(tx, installation_id).await
     }

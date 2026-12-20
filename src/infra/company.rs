@@ -354,9 +354,27 @@ impl<'a> CompanyRepository<'a> {
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
-            return Err(TinaError::Other(
-                "empresa indisponível ou com departamentos ativos".into(),
-            ));
+            // Separa negação de escopo de recusa de negócio: empresa
+            // ativa dentro da instalação só não arquivou por ter
+            // departamentos ativos (negócio); alvo inexistente, de
+            // outra instalação ou já arquivado é negação por escopo,
+            // classificada como `Unauthorized` para a camada superior
+            // registrar o `denied` (issue #165). A mensagem é a mesma
+            // nos dois casos — quem chamou não distingue as causas.
+            let in_scope: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM companies
+                 WHERE id = ? AND installation_id = ? AND status = 'active')",
+            )
+            .bind(company_id)
+            .bind(installation_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let message = "empresa indisponível ou com departamentos ativos";
+            return Err(if in_scope {
+                TinaError::Other(message.into())
+            } else {
+                TinaError::Unauthorized(message.into())
+            });
         }
         commit_owner_write(tx, installation_id).await
     }

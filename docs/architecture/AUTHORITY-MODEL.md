@@ -40,7 +40,7 @@ O frontend **não envia** o UUID do proprietário como prova de autenticação. 
 1. No primeiro acesso, o proprietário cria a conta local: a senha é protegida com **Argon2id** (hash em `owner_accounts.password_hash`, migration 007) e uma chave aleatória de 256 bits é guardada no **cofre do Windows**, com backup de recuperação cifrado pela senha (`owner_key_recovery`, migration 008).
 2. O login verifica a senha contra o hash Argon2id, com bloqueio temporário após tentativas falhas repetidas, e confere a chave do cofre contra o backup autenticado.
 3. A sessão desbloqueada vive **apenas em memória**, com expiração configurável; bloquear ou expirar a sessão nega toda ação administrativa seguinte. Não há token persistente de proprietário.
-4. Escritas sensíveis revalidam a sessão imediatamente antes do commit: se a sessão expirou ou mudou durante a transação, nada é confirmado.
+4. A revalidação de sessão imediatamente antes do commit (`commit_owner_write_checked` com `SessionGuard`, em `src/infra/audit.rs`) existe nos fluxos de chat/planos (`src/infra/chat_tools.rs`): se a sessão expirou ou mudou durante a transação, nada é confirmado. As escritas organizacionais genéricas (empresa, departamento, cargo, funcionário) conferem a sessão desbloqueada e a política central na entrada da operação e abrem a transação com `begin_owner_write` (que valida instalação e proprietário no contexto de autoria), sem marcador de frescor de sessão pré-commit.
 
 A presença de `owner_uuid` na configuração e no banco, isoladamente, continua não autenticando ninguém — quem autentica é a sessão desbloqueada pelo login.
 

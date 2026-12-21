@@ -1,5 +1,10 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import {
+    classifyReviewReturn,
+    deliveredReviewContent,
+    employeeExecutionReview
+  } from '$lib/supervision';
   let {
     employeeId,
     companyId,
@@ -19,6 +24,12 @@
   let task = $state('');
   let requireReview = $state(false);
   let awaitingReview = $state(false);
+  // Revisão aguardando decisão: a tela de origem acompanha o
+  // desfecho e mostra a resposta aprovada aqui mesmo (issue #160,
+  // item UX), sem exigir voltar à supervisão para ler o resultado.
+  let pendingReviewId = $state('');
+  let reviewCheckBusy = $state(false);
+  let reviewReturn = $state('');
   let result = $state<Result | null>(null);
   let busy = $state(false);
   let error = $state('');
@@ -48,6 +59,9 @@
       task = '';
       requireReview = false;
       awaitingReview = false;
+      pendingReviewId = '';
+      reviewCheckBusy = false;
+      reviewReturn = '';
       result = null;
       error = '';
       approval = null;
@@ -59,12 +73,13 @@
     if (busy || !task.trim()) return;
     const current = generation;
     const id = employeeId;
-    busy = true; error = ''; result = null; awaitingReview = false;
+    busy = true; error = ''; result = null; awaitingReview = false; pendingReviewId = ''; reviewReturn = '';
     try {
       const response = await invoke<RunOutcome>('run_employee', { employeeId: id, task, requireReview });
       if (current === generation) {
         if (response.status === 'awaitingReview') {
           awaitingReview = true;
+          pendingReviewId = response.reviewId;
         } else {
           result = response.run;
           if (response.run.skills?.length) await loadSkillNames(id);
@@ -72,6 +87,55 @@
       }
     } catch (cause) { if (current === generation) error = String(cause); }
     finally { if (current === generation) busy = false; }
+  }
+  // Retorno da revisão à tela de origem (issue #160, item UX): a
+  // decisão acontece na supervisão; aqui a resposta aprovada é
+  // mostrada no mesmo formato de uma execução entregue. Recusa e
+  // encerramento pelo sistema nunca mostram o conteúdo retido.
+  async function checkReview() {
+    if (reviewCheckBusy || !pendingReviewId) return;
+    const current = generation;
+    const id = employeeId;
+    const reviewId = pendingReviewId;
+    reviewCheckBusy = true; reviewReturn = '';
+    let activeReviewId: string | null = null;
+    let activeLookupFailed = false;
+    try {
+      const active = await employeeExecutionReview(id);
+      activeReviewId = active?.reviewId ?? null;
+    } catch { activeLookupFailed = true; }
+    let delivered: unknown = null;
+    let deliveredLookupFailed = false;
+    if (!activeLookupFailed && activeReviewId !== reviewId) {
+      try {
+        delivered = await deliveredReviewContent(reviewId);
+      } catch { deliveredLookupFailed = true; }
+    }
+    if (current !== generation) return;
+    const state = classifyReviewReturn({
+      activeReviewId,
+      activeLookupFailed,
+      pendingReviewId: reviewId,
+      deliveredContent: delivered,
+      deliveredLookupFailed
+    });
+    if (state === 'approved') {
+      const run = delivered as Result;
+      result = run;
+      awaitingReview = false;
+      pendingReviewId = '';
+      reviewReturn = 'Revisão aprovada: o resultado foi entregue e aparece abaixo.';
+      if (run.skills?.length) await loadSkillNames(id);
+    } else if (state === 'pending') {
+      reviewReturn = 'A revisão continua aguardando a decisão na tela de supervisão.';
+    } else if (state === 'blocked') {
+      reviewReturn = 'Não foi possível conferir a revisão agora. Verifique o resultado na tela de supervisão.';
+    } else {
+      awaitingReview = false;
+      pendingReviewId = '';
+      reviewReturn = 'A revisão foi encerrada sem entrega: o resultado retido não foi aprovado.';
+    }
+    reviewCheckBusy = false;
   }
   async function approveModel() {
     const ready = employeeId && companyId && departmentId && positionId
@@ -116,7 +180,11 @@
   <label class="review-toggle"><input type="checkbox" bind:checked={requireReview} disabled={busy} /> Exigir revisão do responsável antes da entrega</label>
   <button type="button" onclick={run} disabled={busy || !task.trim()}>{busy ? 'Executando…' : 'Executar tarefa'}</button>
   {#if error}<p role="alert">{error}</p>{/if}
-  {#if awaitingReview}<p role="status">Resultado aguardando revisão: ele fica retido e só é entregue após a aprovação na tela de supervisão.</p>{/if}
+  {#if awaitingReview}
+    <p role="status">Resultado aguardando revisão: ele fica retido e só é entregue após a aprovação na tela de supervisão.</p>
+    <button type="button" onclick={checkReview} disabled={reviewCheckBusy}>{reviewCheckBusy ? 'Conferindo…' : 'Verificar decisão da revisão'}</button>
+  {/if}
+  {#if reviewReturn}<p role="status">{reviewReturn}</p>{/if}
   {#if result}
     <p>Modelo: {result.model} — latência de inferência: {result.inference_ms} ms.</p>
     <p>Ferramenta executada: {result.tool ?? 'Nenhuma'}</p>

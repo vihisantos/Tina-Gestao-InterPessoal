@@ -3244,7 +3244,12 @@ impl TinaApp {
                     // A transição já encerrou a revisão pelo sistema
                     // (mesma transação); o evento assinado `denied`
                     // correspondente é gravado agora, em melhor
-                    // esforço, sem alterar o encerramento.
+                    // esforço, sem alterar o encerramento. A
+                    // gravação reconfere o estado vigente da revisão
+                    // e não duplica um `denied` de encerramento já
+                    // registrado (issue #160, item n2): se uma
+                    // operação concorrente já decidiu a revisão,
+                    // nenhum evento de encerramento é gravado.
                     infra::execution_review::record_system_close_event(
                         pool,
                         installation_id,
@@ -3318,6 +3323,17 @@ impl TinaApp {
     /// Decisão com registrador injetável (testes em bancos
     /// descartáveis); produção usa
     /// [`Self::owner_decide_execution_review`].
+    ///
+    /// Limite aceito e documentado (issue #160, item m6): a sessão
+    /// é reconferida depois da decisão, no padrão das demais
+    /// escritas do proprietário. Se a sessão bloquear durante a
+    /// decisão, o chamador recebe o erro de sessão, mas a decisão
+    /// já pousou — ela é um ato registrado com evento assinado e
+    /// não é desfeita por um bloqueio posterior de sessão. O
+    /// conteúdo aprovado não é devolvido a uma sessão bloqueada;
+    /// após desbloquear, ele continua entregável por
+    /// [`Self::owner_delivered_review_content`], que reconfere
+    /// estado, vínculo do evento e digest a cada leitura.
     pub(crate) async fn decide_execution_review_with_recorder(
         &self,
         review_id: &str,

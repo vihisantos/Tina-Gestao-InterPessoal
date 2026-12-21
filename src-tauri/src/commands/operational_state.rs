@@ -312,8 +312,15 @@ pub struct ExecutionReviewDto {
     pub resource_id: String,
     /// Modelo aprovado que executou o trabalho.
     pub model_id: String,
-    /// Conteúdo retido entregável (JSON do resultado).
+    /// Conteúdo retido entregável (JSON do resultado). `null`
+    /// quando `integrity_blocked`: o conteúdo adulterado nunca
+    /// cruza o IPC.
     pub content: serde_json::Value,
+    /// `true` quando o conteúdo retido diverge do digest
+    /// registrado: a revisão aparece isolada na fila, sem
+    /// entrega, e a tentativa de decisão a encerra pelo sistema
+    /// (issue #160, item m5).
+    pub integrity_blocked: bool,
     /// Estado da revisão (`pending` ou `deciding` nas ativas).
     pub state: String,
     /// Instante da retenção.
@@ -332,6 +339,7 @@ impl From<ExecutionReview> for ExecutionReviewDto {
             resource_id: review.resource_id,
             model_id: review.model_id,
             content: review.retained_content,
+            integrity_blocked: review.integrity_blocked,
             state: review.state.as_str().to_string(),
             created_at: review.created_at,
         }
@@ -418,6 +426,23 @@ pub async fn decide_execution_review(
         .owner_decide_execution_review(&review_id, request.approve, &reason)
         .await
         .map(ReviewDecisionDto::from)
+        .map_err(user_facing_error)
+}
+
+/// Conteúdo entregue de uma revisão aprovada: permite à tela de
+/// execução de origem mostrar a resposta aprovada depois da
+/// decisão tomada na supervisão (issue #160, item UX). Só entrega
+/// com revisão aprovada, evento assinado vinculado conferido e
+/// digest do conteúdo conferido — recusa, pendência e conteúdo
+/// adulterado nunca devolvem o resultado retido.
+#[tauri::command]
+pub async fn delivered_review_content(
+    state: State<'_, TinaApp>,
+    review_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .owner_delivered_review_content(&review_id)
+        .await
         .map_err(user_facing_error)
 }
 

@@ -34,7 +34,28 @@
 //! inteiro — tarefa, credencial do funcionário, desfecho e digest
 //! de payload — na retomada da decisão, na conclusão e na entrega:
 //! um `audit_event_id` presente não basta, e evento de outra tarefa
-//! ou com digest divergente nunca entrega. Se a delegação vinculada
+//! ou com digest divergente nunca entrega.
+//!
+//! Limites de concorrência e de trilha (issue #160): as decisões
+//! de revisão são serializadas no processo (a Tina é um aplicativo
+//! desktop de processo único), de modo que uma decisão dupla
+//! concorrente tem exatamente um vencedor — o perdedor recebe
+//! "revisão já decidida", sem erro de banco bloqueado, e a recusa
+//! vencedora grava o seu `denied` assinado sem contenção (item
+//! m2). Se o funcionário for bloqueado entre a gravação do evento
+//! assinado e a conclusão, a revisão é encerrada pelo sistema sem
+//! entrega e o evento `executed` já gravado permanece na cadeia
+//! como registro do trabalho executado — evento e entrega podem
+//! divergir nessa corrida extrema, mas a entrega continua
+//! fail-closed e o encerramento grava o seu `denied` pelo caminho
+//! que o encerrou (item m3, mesma classe do limite F9 do gateway:
+//! fechar a divergência por completo exigiria outbox entre evento
+//! e entrega). Um registro retido com digest divergente aparece
+//! isolado e bloqueado na fila da empresa, sem derrubar as demais
+//! revisões (item m5). O evento organizacional `experimental_run`
+//! de uma execução com revisão só é gravado na decisão — sucesso
+//! na aprovação, negado na recusa — nunca antes dela (item m4).
+//! Se a delegação vinculada
 //! não sustenta a conclusão da decisão (encerrada durante a espera,
 //! regra da #61; fora do escopo da empresa da revisão ou não
 //! localizada), ou se o funcionário foi transferido para outra
@@ -105,9 +126,22 @@ struct ReviewRecord {
 }
 
 impl ReviewRecord {
+    /// `true` quando o conteúdo retido persistido diverge do
+    /// digest registrado ou está ilegível. A divergência só pode
+    /// nascer fora do backend (o trigger da migration 037 torna o
+    /// conteúdo imutável): adulteração do arquivo do banco ou
+    /// corrupção de armazenamento.
+    fn integrity_blocked(&self) -> bool {
+        let computed = digest_hex(&digest_payload(self.retained_content_json.as_bytes()));
+        computed != self.retained_digest
+            || serde_json::from_str::<Value>(&self.retained_content_json).is_err()
+    }
+
     /// Converte conferindo a integridade do conteúdo retido: digest
     /// divergente ou JSON ilegível reprova a leitura (fail-closed),
-    /// nunca entrega conteúdo adulterado.
+    /// nunca entrega conteúdo adulterado. É a conversão das
+    /// leituras de um único registro (entrega, decisão, leitura do
+    /// funcionário): o erro fica isolado naquele registro.
     fn into_review(self) -> Result<ExecutionReview> {
         let computed = digest_hex(&digest_payload(self.retained_content_json.as_bytes()));
         if computed != self.retained_digest {
@@ -135,6 +169,7 @@ impl ReviewRecord {
             model_id: self.model_id,
             model_version: self.model_version,
             retained_content,
+            integrity_blocked: false,
             retained_digest: self.retained_digest,
             payload_digest: self.payload_digest,
             state: ReviewState::from_db(&self.state).unwrap_or(ReviewState::Rejected),
@@ -145,7 +180,54 @@ impl ReviewRecord {
             decided_at: self.decided_at,
         })
     }
+
+    /// Converte para a fila da empresa isolando um registro com
+    /// integridade divergente (issue #160, item m5): em vez de a
+    /// divergência derrubar a listagem inteira, a revisão aparece
+    /// com `integrity_blocked` e conteúdo `Null` — o conteúdo
+    /// adulterado nunca é exposto, a entrega continua bloqueada
+    /// nas leituras estritas e a tentativa de decisão encerra a
+    /// revisão pelo sistema. As demais revisões da fila seguem
+    /// legíveis e decidíveis.
+    fn into_review_for_listing(self) -> ExecutionReview {
+        if !self.integrity_blocked() {
+            return self
+                .into_review()
+                .expect("integridade conferida na conversão da fila");
+        }
+        ExecutionReview {
+            id: self.id,
+            installation_id: self.installation_id,
+            company_id: self.company_id,
+            employee_id: self.employee_id,
+            task_id: self.task_id,
+            delegation_id: self.delegation_id,
+            requester_id: self.requester_id,
+            delegator_id: self.delegator_id,
+            action: self.action,
+            resource_type: self.resource_type,
+            resource_id: self.resource_id,
+            model_id: self.model_id,
+            model_version: self.model_version,
+            retained_content: Value::Null,
+            integrity_blocked: true,
+            retained_digest: self.retained_digest,
+            payload_digest: self.payload_digest,
+            state: ReviewState::from_db(&self.state).unwrap_or(ReviewState::Rejected),
+            decision_reason: self.decision_reason,
+            decided_by: self.decided_by,
+            audit_event_id: self.audit_event_id,
+            created_at: self.created_at,
+            decided_at: self.decided_at,
+        }
+    }
 }
+
+/// Motivo registrado quando o conteúdo retido diverge do digest
+/// registrado: a revisão é encerrada pelo sistema, sem entrega,
+/// liberando o funcionário — um registro adulterado nunca fica
+/// pendente para sempre nem entrega conteúdo.
+const INTEGRITY_CLOSE_REASON: &str = "Encerrada pelo sistema: o conteúdo retido divergiu do digest registrado na retenção; resultado retido não entregue.";
 
 /// Evento assinado vinculado a uma revisão, para conferência do
 /// vínculo (tarefa, credencial do funcionário, desfecho e digest).
@@ -346,7 +428,14 @@ async fn close_by_system_in_transaction(
         .bind(&review.id)
         .fetch_one(&mut *conn)
         .await?;
-        return Ok(CloseOutcome::AlreadyDecided(current.into_review()?));
+        // A releitura usa a conversão da fila: uma revisão já
+        // decidida com conteúdo adulterado continua reportável como
+        // decidida, sem o erro de integridade mascarar o desfecho
+        // vigente (a entrega dela segue bloqueada nas leituras
+        // estritas).
+        return Ok(CloseOutcome::AlreadyDecided(
+            current.into_review_for_listing(),
+        ));
     }
 
     let _ = OperationalStateService::release_after_system_close_in_transaction(
@@ -621,7 +710,11 @@ pub(crate) async fn close_active_reviews_on_transfer(
     .fetch_all(&mut *conn)
     .await?;
     for record in records {
-        let review = record.into_review()?;
+        // Conversão da fila: uma revisão com conteúdo adulterado
+        // também é encerrada pela transferência, sem entrega — a
+        // divergência não bloqueia a transferência nem deixa a
+        // revisão pendente sem saída.
+        let review = record.into_review_for_listing();
         let reason = if review.employee_id == transferred_employee_id {
             TRANSFERRED_EMPLOYEE_CLOSE_REASON
         } else {
@@ -633,7 +726,10 @@ pub(crate) async fn close_active_reviews_on_transfer(
 }
 
 /// Revisões ativas da empresa, da mais antiga à mais nova (a ordem
-/// da fila de decisão).
+/// da fila de decisão). Um registro com digest divergente aparece
+/// isolado com `integrity_blocked`, sem derrubar a fila inteira
+/// (issue #160, item m5); as leituras de entrega e de decisão
+/// continuam fail-closed para ele.
 pub async fn list_active_reviews_by_company(
     pool: &SqlitePool,
     installation_id: &str,
@@ -653,7 +749,10 @@ pub async fn list_active_reviews_by_company(
     .bind(company_id)
     .fetch_all(pool)
     .await?;
-    records.into_iter().map(ReviewRecord::into_review).collect()
+    Ok(records
+        .into_iter()
+        .map(ReviewRecord::into_review_for_listing)
+        .collect())
 }
 
 /// Conteúdo entregue de uma revisão aprovada.
@@ -690,6 +789,16 @@ pub async fn delivered_content(
 /// tardia bloqueada). Assinado quando há credencial ativa; caso
 /// contrário, o rastro fica na trilha organizacional. Nunca altera
 /// o encerramento já decidido.
+///
+/// O estado vigente da revisão é reconferido antes de gravar
+/// (issue #160, item n2): o `review` recebido pode ser um snapshot
+/// lido antes de uma operação concorrente decidir a revisão. O
+/// evento só é gravado se a revisão estiver de fato encerrada pelo
+/// sistema (`rejected` com autor `system`) — revisão aprovada ou
+/// recusada pelo responsável nunca ganha um `denied` de
+/// encerramento — e uma única vez: se um `denied` de encerramento
+/// pelo sistema já existir para esta tarefa e digest (assinado ou
+/// organizacional), nada é gravado de novo.
 pub async fn record_system_close_event(
     pool: &SqlitePool,
     installation_id: &str,
@@ -698,10 +807,29 @@ pub async fn record_system_close_event(
     reason: &str,
     recorder: &dyn AuditEventRecorder,
 ) {
+    let current: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT state, decided_by FROM employee_execution_reviews \
+         WHERE id = ? AND installation_id = ?",
+    )
+    .bind(&review.id)
+    .bind(installation_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if !matches!(
+        current,
+        Some((state, Some(decided_by))) if state == "rejected" && decided_by == "system"
+    ) {
+        return;
+    }
     let request = review_request(review);
     let Some(digest) = digest_from_hex(&review.payload_digest) else {
         return;
     };
+    if system_close_denied_already_recorded(pool, review, &digest).await {
+        return;
+    }
     let reviewer_id = OperationalStateService::new(pool)
         .resolve_responsibility(&review.employee_id, &review.company_id)
         .await
@@ -741,6 +869,59 @@ pub async fn record_system_close_event(
             .await;
         }
     }
+}
+
+/// `true` quando um `denied` de encerramento pelo sistema já foi
+/// gravado para esta revisão (mesma tarefa e digest de payload,
+/// motivo de encerramento pelo sistema): assinado na cadeia de
+/// auditoria ou organizacional no fallback sem assinatura. Um
+/// `denied` de recusa do responsável não conta — ele registra
+/// outra decisão; a duplicidade evitada aqui é a de dois
+/// encerramentos pelo sistema gravando o mesmo evento (issue
+/// #160, item n2).
+async fn system_close_denied_already_recorded(
+    pool: &SqlitePool,
+    review: &ExecutionReview,
+    payload_digest: &[u8; 32],
+) -> bool {
+    let signed: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT ev.reason FROM agent_audit_events ev \
+         JOIN agent_credentials cred ON cred.id = ev.credential_id \
+         WHERE cred.employee_id = ? AND ev.task_id = ? AND ev.outcome = 'denied' \
+           AND ev.payload_digest = ? \
+         ORDER BY ev.rowid DESC LIMIT 1",
+    )
+    .bind(&review.employee_id)
+    .bind(&review.task_id)
+    .bind(payload_digest.as_slice())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    if signed
+        .as_deref()
+        .is_some_and(|reason| reason.contains("encerrada pelo sistema"))
+    {
+        return true;
+    }
+    let organizational: Option<i64> = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events \
+         WHERE installation_id = ? AND entity_type = 'agent_execution' \
+           AND entity_id = ? AND action = ? AND outcome = 'denied' \
+           AND json_extract(metadata_json, '$.task_id') = ? \
+           AND json_extract(metadata_json, '$.signed_outcome') = 'denied' \
+           AND json_extract(metadata_json, '$.reason') LIKE '%encerrada pelo sistema%'",
+    )
+    .bind(&review.installation_id)
+    .bind(&review.employee_id)
+    .bind(&review.action)
+    .bind(&review.task_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    organizational.is_some_and(|count| count > 0)
 }
 
 /// Evento assinado já gravado para a tarefa neste resultado, quando
@@ -803,6 +984,25 @@ async fn link_decision_event(
     if bound_event_matches(pool, &current, outcome).await? {
         return Ok(current.audit_event_id.expect("vínculo conferido"));
     }
+    // O vínculo não pousou porque outra operação encerrou a
+    // revisão durante a gravação do evento (ex.: suspensão do
+    // funcionário): o erro nomeia o encerramento vigente em vez
+    // de um genérico de concorrência — a entrega continua
+    // bloqueada e o evento já gravado permanece na cadeia como
+    // registro do trabalho (limite m3, documentado no módulo).
+    let current_state: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT state, decided_by FROM employee_execution_reviews WHERE id = ?")
+            .bind(&review.id)
+            .fetch_optional(pool)
+            .await?;
+    if matches!(
+        current_state,
+        Some((state, Some(decided_by))) if state == "rejected" && decided_by == "system"
+    ) {
+        return Err(TinaError::PermissionDenied(
+            "revisão encerrada pelo sistema sem entrega".into(),
+        ));
+    }
     Err(TinaError::Validation(
         "a decisão foi alterada por outra operação concorrente; verifique o estado da revisão"
             .into(),
@@ -861,12 +1061,55 @@ async fn revert_deciding(pool: &SqlitePool, review_id: &str) {
     .await;
 }
 
+/// Serializa as decisões de revisão no processo (issue #160, item
+/// m2). A Tina é um aplicativo desktop de processo único e as
+/// decisões são atos humanos raros: uma única trava assíncrona
+/// garante que uma decisão dupla concorrente (duplo clique, duas
+/// chamadas IPC simultâneas) tenha exatamente um vencedor. Sem a
+/// trava, as duas decisões disputavam as fases de gravação do
+/// evento assinado e de conclusão — o perdedor podia receber erro
+/// de banco bloqueado e a recusa vencedora podia cair no fallback
+/// organizacional sem o seu `denied` assinado. Com a trava, o
+/// perdedor espera a decisão vencedora pousar e recebe "revisão
+/// já decidida", sem gravar evento contraditório. A trava não
+/// substitui as guardas transacionais do banco (que continuam
+/// valendo para os demais caminhos: fila genérica, transferência
+/// e recuperação).
+fn decision_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Decide uma revisão pendente (aprovar ou recusar).
 ///
 /// O motivo é obrigatório nos dois casos (mesma validação de texto
 /// visível das transições). Aprovação entrega o conteúdo retido no
 /// retorno; recusa nunca devolve conteúdo.
 pub async fn decide_review(
+    pool: &SqlitePool,
+    installation_id: &str,
+    owner_id: &str,
+    review_id: &str,
+    approve: bool,
+    reason: &str,
+    recorder: &dyn AuditEventRecorder,
+) -> Result<ReviewDecision> {
+    let _decision_guard = decision_lock().lock().await;
+    decide_review_serialized(
+        pool,
+        installation_id,
+        owner_id,
+        review_id,
+        approve,
+        reason,
+        recorder,
+    )
+    .await
+}
+
+/// Corpo da decisão, executado sob a trava de [`decision_lock`].
+#[allow(clippy::too_many_arguments)]
+async fn decide_review_serialized(
     pool: &SqlitePool,
     installation_id: &str,
     owner_id: &str,
@@ -1121,9 +1364,27 @@ async fn open_decision_in_transaction(
     .bind(installation_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let review = record
-        .ok_or_else(|| TinaError::Unauthorized("revisão não encontrada nesta instalação".into()))?
-        .into_review()?;
+    let record = record
+        .ok_or_else(|| TinaError::Unauthorized("revisão não encontrada nesta instalação".into()))?;
+    // Conteúdo retido adulterado (digest divergente): a revisão é
+    // encerrada pelo sistema já na abertura, sem entrega e
+    // liberando o funcionário — nunca fica pendente para sempre
+    // nem entrega conteúdo (issue #160, item m5).
+    if record.integrity_blocked() {
+        let review = record.into_review_for_listing();
+        if matches!(review.state, ReviewState::Approved | ReviewState::Rejected) {
+            return Err(TinaError::Validation(
+                "revisão já decidida; a decisão registrada não é alterada".into(),
+            ));
+        }
+        let outcome = close_by_system_in_transaction(conn, &review, INTEGRITY_CLOSE_REASON).await?;
+        return open_close_outcome(
+            outcome,
+            "revisão encerrada pelo sistema: o conteúdo retido divergiu do digest registrado; resultado retido não entregue",
+            "o conteúdo retido divergiu do digest registrado; revisão encerrada sem entrega",
+        );
+    }
+    let review = record.into_review()?;
 
     match review.state {
         ReviewState::Approved | ReviewState::Rejected => {
@@ -1331,9 +1592,36 @@ async fn finalize_in_transaction(
     .bind(review_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let review = record
-        .ok_or_else(|| TinaError::Unauthorized("revisão não encontrada".into()))?
-        .into_review()?;
+    let record = record.ok_or_else(|| TinaError::Unauthorized("revisão não encontrada".into()))?;
+    // Integridade divergente detectada na conclusão (adulteração
+    // entre a abertura e a conclusão): encerramento pelo sistema,
+    // sem entrega — a aprovação nunca entrega conteúdo que não
+    // confere com o digest registrado (issue #160, item m5).
+    if record.integrity_blocked() {
+        let review = record.into_review_for_listing();
+        if review.state == ReviewState::Deciding {
+            let outcome =
+                close_by_system_in_transaction(conn, &review, INTEGRITY_CLOSE_REASON).await?;
+            return finalize_close_outcome(
+                outcome,
+                "revisão encerrada pelo sistema: o conteúdo retido divergiu do digest registrado; resultado retido não entregue",
+                "o conteúdo retido divergiu do digest registrado; revisão encerrada sem entrega",
+            );
+        }
+        if review.state == ReviewState::Rejected && review.decided_by.as_deref() == Some("system") {
+            return Ok(FinalizeOutcome::ClosedBySystem {
+                review,
+                event_reason: "revisão encerrada pelo sistema: resultado retido não entregue"
+                    .to_string(),
+                error_message: "revisão encerrada pelo sistema sem entrega".to_string(),
+                record_event: false,
+            });
+        }
+        return Err(TinaError::Validation(
+            "revisão já decidida; a decisão registrada não é alterada".into(),
+        ));
+    }
+    let review = record.into_review()?;
     if review.state == ReviewState::Rejected && review.decided_by.as_deref() == Some("system") {
         return Ok(FinalizeOutcome::ClosedBySystem {
             review,
@@ -1479,6 +1767,25 @@ async fn finalize_in_transaction(
         ));
     }
 
+    // Trilha organizacional da execução experimental (issue #160,
+    // item m4): o evento `experimental_run` nasce aqui, na
+    // decisão — sucesso na aprovação, negado na recusa — e não
+    // mais dentro do trabalho, antes da retenção. Mesma transação
+    // da decisão: trilha e decisão pousam juntas.
+    record_experimental_run_decision_event(
+        &mut *conn,
+        &review.installation_id,
+        &review.company_id,
+        &review.employee_id,
+        &review.action,
+        &review.retained_content,
+        approve,
+        "owner",
+        Some(owner_id),
+        &review.id,
+    )
+    .await?;
+
     let decided: ReviewRecord = sqlx::query_as(&format!(
         "SELECT {REVIEW_COLUMNS} FROM employee_execution_reviews r WHERE r.id = ?"
     ))
@@ -1486,6 +1793,68 @@ async fn finalize_in_transaction(
     .fetch_one(&mut *conn)
     .await?;
     Ok(FinalizeOutcome::Decided(decided.into_review()?))
+}
+
+/// Grava o evento organizacional `experimental_run` de uma
+/// execução com revisão no instante da decisão (issue #160, item
+/// m4): `success` na aprovação e `denied` na recusa, com os
+/// metadados da execução (modelo, ferramenta, latência e
+/// referências de habilidades/memórias exibidas) reconstruídos do
+/// conteúdo retido — sem a resposta do funcionário, como no
+/// evento original do trabalho. Revisões de outras ações não
+/// geram este evento (a trilha delas é o evento assinado e os
+/// eventos de revisão dos triggers da migration 037). Nos
+/// encerramentos pelo sistema nenhum `experimental_run` de
+/// sucesso é gravado: a trilha registra o encerramento pelos
+/// triggers e pelo `denied` do encerramento.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_experimental_run_decision_event<'e, E>(
+    executor: E,
+    installation_id: &str,
+    company_id: &str,
+    employee_id: &str,
+    action: &str,
+    retained_content: &Value,
+    approve: bool,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    review_id: &str,
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    if action != "experimental_run" {
+        return Ok(());
+    }
+    let metadata = serde_json::json!({
+        "model": retained_content.get("model").cloned().unwrap_or(Value::Null),
+        "tool": retained_content.get("tool").cloned().unwrap_or(Value::Null),
+        "inference_ms": retained_content.get("inference_ms").cloned().unwrap_or(Value::Null),
+        "skills": retained_content.get("skills").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+        "skills_truncated": retained_content.get("skills_truncated").cloned().unwrap_or(Value::Bool(false)),
+        "skills_total": retained_content.get("skills_total").cloned().unwrap_or(Value::Null),
+        "memories": retained_content.get("memories").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+        "memories_truncated": retained_content.get("memories_truncated").cloned().unwrap_or(Value::Bool(false)),
+        "memories_total": retained_content.get("memories_total").cloned().unwrap_or(Value::Null),
+        "review_id": review_id,
+        "decision": if approve { "approved" } else { "rejected" },
+    });
+    sqlx::query(
+        "INSERT INTO organizational_audit_events \
+         (id, installation_id, company_id, entity_type, entity_id, action, outcome, actor_type, actor_id, metadata_json) \
+         VALUES (?, ?, ?, 'employee', ?, 'experimental_run', ?, ?, ?, ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(installation_id)
+    .bind(company_id)
+    .bind(employee_id)
+    .bind(if approve { "success" } else { "denied" })
+    .bind(actor_type)
+    .bind(actor_id)
+    .bind(metadata.to_string())
+    .execute(executor)
+    .await?;
+    Ok(())
 }
 
 /// Quadro de supervisão do Comando Central: presença por estado em

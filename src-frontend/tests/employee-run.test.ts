@@ -149,6 +149,59 @@ describe('EmployeeRun', () => {
     expect(view.queryByText(/Cargos listados/)).toBeNull();
   });
 
+  it('mostra a resposta aprovada na tela de origem ao verificar a decisão', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'run_employee') {
+        return Promise.resolve({ status: 'awaitingReview', reviewId: 'rev-1' });
+      }
+      if (command === 'employee_execution_review') return Promise.resolve(null);
+      if (command === 'delivered_review_content') {
+        return Promise.resolve(runResult);
+      }
+      return Promise.resolve(undefined);
+    });
+    const view = render(EmployeeRun, props());
+    await fireEvent.input(view.getByLabelText('Instrução'), { target: { value: 'Prepare o relatório' } });
+    await fireEvent.click(view.getByLabelText(/Exigir revisão do responsável/));
+    await fireEvent.click(view.getByRole('button', { name: 'Executar tarefa' }));
+    await waitFor(() =>
+      expect(view.getByText(/Resultado aguardando revisão/)).toBeTruthy()
+    );
+
+    await fireEvent.click(view.getByRole('button', { name: 'Verificar decisão da revisão' }));
+    await waitFor(() =>
+      expect(view.getByText(/Revisão aprovada: o resultado foi entregue/)).toBeTruthy()
+    );
+    expect(view.getByText('Cargos listados.')).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledWith('delivered_review_content', { reviewId: 'rev-1' });
+  });
+
+  it('não mostra conteúdo quando a revisão é encerrada sem entrega', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'run_employee') {
+        return Promise.resolve({ status: 'awaitingReview', reviewId: 'rev-1' });
+      }
+      if (command === 'employee_execution_review') return Promise.resolve(null);
+      if (command === 'delivered_review_content') {
+        return Promise.reject(new Error('conteúdo retido só é entregue após a aprovação'));
+      }
+      return Promise.resolve(undefined);
+    });
+    const view = render(EmployeeRun, props());
+    await fireEvent.input(view.getByLabelText('Instrução'), { target: { value: 'Prepare o relatório' } });
+    await fireEvent.click(view.getByLabelText(/Exigir revisão do responsável/));
+    await fireEvent.click(view.getByRole('button', { name: 'Executar tarefa' }));
+    await waitFor(() =>
+      expect(view.getByText(/Resultado aguardando revisão/)).toBeTruthy()
+    );
+
+    await fireEvent.click(view.getByRole('button', { name: 'Verificar decisão da revisão' }));
+    await waitFor(() =>
+      expect(view.getByText(/revisão foi encerrada sem entrega/)).toBeTruthy()
+    );
+    expect(view.queryByText('Cargos listados.')).toBeNull();
+  });
+
   it('não envia aprovação sem o contexto organizacional completo', async () => {
     const view = render(EmployeeRun, props({ positionId: '' }));
     await fireEvent.input(view.getByLabelText('Modelo NVIDIA'), { target: { value: 'nvidia/modelo' } });

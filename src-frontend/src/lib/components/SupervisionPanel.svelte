@@ -229,7 +229,16 @@
       }
       await refreshAfterTransition(row.employee.id);
     } catch (cause) {
-      error = friendlyError(cause);
+      // Revisão bloqueada por integridade: o backend encerra a
+      // revisão pelo sistema, sem entrega, e devolve o erro do
+      // encerramento — a fila é atualizada e o desfecho é avisado
+      // como encerramento, não como falha da tela.
+      if (reviewsByEmployee.get(row.employee.id)?.integrityBlocked) {
+        await refreshAfterTransition(row.employee.id);
+        notice = `Revisão de ${row.employee.name} encerrada sem entrega: conteúdo bloqueado por integridade.`;
+      } else {
+        error = friendlyError(cause);
+      }
     } finally {
       busyId = '';
     }
@@ -270,7 +279,12 @@
       }
       await refreshAfterTransition(selectedRow.employee.id);
     } catch (cause) {
-      error = friendlyError(cause);
+      if (reviewsByEmployee.get(selectedRow.employee.id)?.integrityBlocked) {
+        await refreshAfterTransition(selectedRow.employee.id);
+        notice = `Revisão de ${selectedRow.employee.name} encerrada sem entrega: conteúdo bloqueado por integridade.`;
+      } else {
+        error = friendlyError(cause);
+      }
     } finally {
       busyId = '';
     }
@@ -420,7 +434,15 @@
               Resultado aguardando revisão desde {formatInstant(review?.createdAt ?? '')} — ele
               só é entregue após a sua aprovação.
             </p>
-            <pre class="review-content">{reviewContentText(review?.content)}</pre>
+            {#if review?.integrityBlocked}
+              <p class="error" role="alert">
+                Conteúdo retido bloqueado por integridade: o resultado guardado não confere com o
+                registro da retenção e nunca será entregue. Encerre a revisão sem entrega para
+                liberar o funcionário; as demais revisões da fila não são afetadas.
+              </p>
+            {:else}
+              <pre class="review-content">{reviewContentText(review?.content)}</pre>
+            {/if}
           {/if}
           <label for="queue-reason-{row.employee.id}">
             Motivo da decisão (obrigatório, fica registrado)
@@ -436,6 +458,7 @@
             <Button
               onclick={() => void decideQueue(row, 'working')}
               disabled={busyId !== '' ||
+                reviewsByEmployee.get(row.employee.id)?.integrityBlocked === true ||
                 !isValidTransitionReason(queueReasons[row.employee.id] ?? '')}
             >
               Aprovar e retomar o trabalho
@@ -446,7 +469,9 @@
               disabled={busyId !== '' ||
                 !isValidTransitionReason(queueReasons[row.employee.id] ?? '')}
             >
-              Recusar e liberar
+              {reviewsByEmployee.get(row.employee.id)?.integrityBlocked
+                ? 'Encerrar sem entrega'
+                : 'Recusar e liberar'}
             </Button>
           </div>
         </article>

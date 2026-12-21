@@ -1041,3 +1041,116 @@ async fn test_sessao_antes_da_validacao_e_escopo_da_instalacao() {
 
     fixture.cleanup();
 }
+
+/// Issue #156: fato do prontuário `legacy_unproven` (legado sem
+/// origem comprovável, visível à empresa custodiante pela F2) tem o
+/// resumo factual rotulado "origem não comprovada" no contexto
+/// exibido ao modelo e na descrição persistida da evidência. Fato
+/// com origem registrada não ganha o rótulo.
+#[tokio::test]
+async fn test_origem_nao_comprovada_rotulada_no_resumo_e_na_evidencia() {
+    let fixture = Fixture::new("origem-nao-comprovada").await;
+    let app = &fixture.app;
+
+    // Fato com origem registrada, pelo caminho normal do
+    // proprietário.
+    let recorded_id = seed_prontuario_fact(
+        app,
+        &fixture.employee_id,
+        "Concluiu o treinamento de relatórios gerenciais",
+    )
+    .await;
+
+    // Fato legado sem origem comprovável: a migration 036 só
+    // produz esse estado no upgrade de bancos anteriores, e o
+    // trigger de origem barra inserções novas fora de `recorded`.
+    // No banco descartável do teste, os triggers de origem e de
+    // auditoria da criação são removidos só para semear a linha
+    // legada como ela existiria após o upgrade.
+    let pool = app.database().pool();
+    sqlx::query("DROP TRIGGER IF EXISTS professional_record_origin_recorded")
+        .execute(pool)
+        .await
+        .expect("drop origin trigger in disposable test db");
+    sqlx::query("DROP TRIGGER IF EXISTS audit_professional_record_insert")
+        .execute(pool)
+        .await
+        .expect("drop audit trigger in disposable test db");
+    let legacy_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO employee_professional_records \
+         (id, employee_id, category, description, evidence_ref, evidence_status, \
+          recorded_by, recorded_at, origin_company_id, origin_installation_id, origin_status) \
+         VALUES (?, ?, 'training', ?, 'certificado://formacao-legada', 'verified', \
+          ?, ?, NULL, NULL, 'legacy_unproven')",
+    )
+    .bind(&legacy_id)
+    .bind(&fixture.employee_id)
+    .bind("Formação legada registrada antes da origem comprovável")
+    .bind(ACTOR)
+    .bind(format!("{} 09:00:00", today()))
+    .execute(pool)
+    .await
+    .expect("seed legacy_unproven record");
+
+    let (period_start, period_end) = period();
+    let fake = FakeNim::new(valid_draft_answer);
+    let summary = app
+        .generate_performance_draft_with(
+            &fixture.employee_id,
+            &period_start,
+            &period_end,
+            nim_closure(fake.clone()),
+        )
+        .await
+        .expect("generate draft with legacy fact");
+    assert_eq!(summary.facts_considered, 2, "fato registrado + fato legado");
+
+    // Contexto do modelo: o fato legado declara a origem não
+    // comprovada; o fato registrado, não.
+    let prompt = fake.user_prompt();
+    assert!(
+        prompt.contains("origem não comprovada"),
+        "prompt deve rotular a origem não comprovada: {prompt}"
+    );
+    assert_eq!(
+        prompt.matches("origem não comprovada").count(),
+        1,
+        "só o fato legado ganha o rótulo: {prompt}"
+    );
+    assert!(prompt.contains("Formação legada registrada antes da origem comprovável"));
+    assert!(prompt.contains("Concluiu o treinamento de relatórios gerenciais"));
+
+    // Registro persistido: a evidência do fato legado carrega o
+    // mesmo rótulo na descrição factual gravada pelo backend.
+    let detail = app
+        .owner_performance_review_detail(&fixture.employee_id, &summary.review_id)
+        .await
+        .expect("draft detail");
+    let legacy_evidence = detail
+        .evidence
+        .iter()
+        .find(|evidence| evidence.evidence_ref == legacy_id)
+        .expect("evidência do fato legado persistida");
+    assert!(
+        legacy_evidence
+            .description
+            .contains("origem não comprovada"),
+        "descrição persistida deve declarar a origem não comprovada: {}",
+        legacy_evidence.description
+    );
+    let recorded_evidence = detail
+        .evidence
+        .iter()
+        .find(|evidence| evidence.evidence_ref == recorded_id)
+        .expect("evidência do fato registrado persistida");
+    assert!(
+        !recorded_evidence
+            .description
+            .contains("origem não comprovada"),
+        "fato com origem registrada não ganha o rótulo: {}",
+        recorded_evidence.description
+    );
+
+    fixture.cleanup();
+}

@@ -374,16 +374,21 @@ pub fn has_visible_content(text: &str) -> bool {
 /// marcas combinantes (M) ficam fora porque carregam acentos e
 /// sinais vocálicos legítimos sobre um caractere-base (ex.:
 /// "e" + U+0301) — exceto as marcas sem qualquer efeito visual
-/// conhecido (U+034F, U+17B4, U+17B5) e os seletores de
-/// variação (U+FE00–U+FE0F, U+E0100–U+E01EF), que contam como
+/// conhecido (U+034F, U+17B4, U+17B5), os seletores de
+/// variação (U+FE00–U+FE0F, U+E0100–U+E01EF) e os seletores
+/// mongólicos (U+180B–U+180F, M-2 da #153), que contam como
 /// formatação invisível: sem base que os utilize, não renderizam
-/// nada (ver [`is_variation_selector`]; a limpeza em
+/// nada (ver [`is_variation_selector`] e
+/// [`is_mongolian_variation_selector`]; a limpeza em
 /// [`strip_invisible_formatting`] preserva o seletor legítimo
 /// único após a base certa).
 pub fn is_invisible_formatting_char(c: char) -> bool {
     use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
-    if matches!(c, '\u{034F}' | '\u{17B4}' | '\u{17B5}') || is_variation_selector(c) {
+    if matches!(c, '\u{034F}' | '\u{17B4}' | '\u{17B5}')
+        || is_variation_selector(c)
+        || is_mongolian_variation_selector(c)
+    {
         return true;
     }
     !is_visible_base_char(c)
@@ -409,29 +414,162 @@ pub fn is_variation_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
-/// `true` se `base` aceita legitimamente o seletor `selector`
-/// logo após si: VS15/VS16 após base com apresentação dupla
-/// (símbolos — ex.: ❤ U+2764, ⭐ U+2B50, © U+00A9 — mais as
-/// pontuações com forma emoji U+203C, U+2049, U+3030, U+303D, o
-/// ℹ U+2139, classificado como letra, e as bases de keycap
-/// `0`–`9`, `#` e `*`, cuja forma emoji é dígito + VS16 +
-/// U+20E3) e seletor ideográfico após ideógrafo CJK. Qualquer
-/// outro pareamento (VS após letra comum, VS1–VS13
-/// U+FE00–U+FE0C, seletor no início do texto) não tem uso
-/// legítimo neste produto e é tratado como formatação invisível
-/// colada.
-pub(crate) fn variation_selector_fits(base: char, selector: char) -> bool {
-    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+/// `true` se o caractere é um seletor mongólico: os Free
+/// Variation Selectors U+180B–U+180D e U+180F e o separador
+/// vocálico U+180E (M-2 da #153).
+///
+/// São marcas combinantes (Mn, exceto U+180E, Cf) sem glifo
+/// próprio: o uso legítimo é escolher a forma de uma letra
+/// mongólica (U+1820–U+18AA). Fora desse pareamento, colados a
+/// texto qualquer, só servem para esconder codificação ou evadir
+/// comparação — a mesma classe dos seletores de variação.
+pub fn is_mongolian_variation_selector(c: char) -> bool {
+    matches!(c, '\u{180B}'..='\u{180F}')
+}
 
+/// `true` se `base` aceita legitimamente um seletor mongólico
+/// logo após si: apenas letras do bloco mongólico
+/// (U+1820–U+18AA, incluindo as letras Ali Gali), cuja forma o
+/// seletor escolhe. Dígitos mongólicos (U+1810–U+1819) e
+/// qualquer outra base não têm esse uso.
+pub(crate) fn mongolian_selector_fits(base: char) -> bool {
+    matches!(base, '\u{1820}'..='\u{18AA}')
+}
+
+/// `true` se `base` tem apresentação dupla real (forma texto e
+/// forma emoji padronizadas, UTS#51): caractere com
+/// `Emoji=YES` no BMP até U+3299 — a faixa das sequências
+/// padronizadas de apresentação (ex.: ❤ U+2764, ⭐ U+2B50,
+/// © U+00A9, ℹ U+2139, ‼ U+203C, ⁉ U+2049, 〰 U+3030,
+/// 〽 U+303D). Pictogramas astrais de apresentação emoji
+/// padrão (ex.: 😀) não têm forma texto padronizada:
+/// VS15/VS16 após eles não muda o glifo e só abriria canal de
+/// codificação (M-1 da #153). Bases astrais de apresentação
+/// texto padrão são outra classe, tratada em
+/// [`has_astral_text_presentation`]. Símbolos sem forma emoji
+/// ($, %, setas comuns, ★ U+2605…) também ficam fora. As
+/// bases de keycap (`0`–`9`, `#`, `*`) são tratadas à parte
+/// em [`variation_selector_fits`], porque só têm forma emoji
+/// com o U+20E3 em seguida.
+fn has_dual_presentation(base: char) -> bool {
+    use unicode_properties::UnicodeEmoji;
+
+    base <= '\u{3299}' && base.is_emoji_char() && !matches!(base, '0'..='9' | '#' | '*')
+}
+
+/// `true` se `base` é uma base astral de apresentação texto
+/// padrão com sequência de apresentação VS16 padronizada
+/// (UTS#51): sem o VS16 ela renderiza como texto e com o
+/// VS16 (U+FE0F) como emoji, então o VS16 muda o glifo e é
+/// legítimo (ex.: 🖥️ U+1F5A5+U+FE0F, 🏳️ U+1F3F3+U+FE0F,
+/// 👁️ U+1F441+U+FE0F, 🗺️ U+1F5FA+U+FE0F). O VS15 após essas
+/// bases não muda o glifo (a forma texto já é a padrão) e
+/// continua removido, para não reabrir canal binário
+/// VS15/nada (correção do F1 da auditoria da PR #171).
+///
+/// As faixas são a classe `Emoji=YES` com
+/// `Emoji_Presentation=NO` fora do BMP (97 bases), derivadas
+/// do `emoji-data.txt` do Unicode 16.0 cruzadas com as
+/// sequências de `emoji-variation-sequences.txt` (UTS#51).
+/// U+1F6D0 fica fora: é `Emoji_Presentation=YES` e não tem
+/// sequência de apresentação padronizada (R1 da reauditoria
+/// da PR #171).
+/// Declaradas por faixas explícitas porque a
+/// `unicode-properties` 0.1.5 não expõe a propriedade
+/// `Emoji_Presentation`. Bases astrais de apresentação
+/// emoji padrão (ex.: 😀 U+1F600, 🔥 U+1F525) ficam fora:
+/// VS15/VS16 após elas não muda o glifo.
+fn has_astral_text_presentation(base: char) -> bool {
+    matches!(
+        base,
+        '\u{1F170}'..='\u{1F171}'
+            | '\u{1F17E}'..='\u{1F17F}'
+            | '\u{1F202}'
+            | '\u{1F237}'
+            | '\u{1F321}'
+            | '\u{1F324}'..='\u{1F32C}'
+            | '\u{1F336}'
+            | '\u{1F37D}'
+            | '\u{1F396}'..='\u{1F397}'
+            | '\u{1F399}'..='\u{1F39B}'
+            | '\u{1F39E}'..='\u{1F39F}'
+            | '\u{1F3CB}'..='\u{1F3CE}'
+            | '\u{1F3D4}'..='\u{1F3DF}'
+            | '\u{1F3F3}'
+            | '\u{1F3F5}'
+            | '\u{1F3F7}'
+            | '\u{1F43F}'
+            | '\u{1F441}'
+            | '\u{1F4FD}'
+            | '\u{1F549}'..='\u{1F54A}'
+            | '\u{1F56F}'..='\u{1F570}'
+            | '\u{1F573}'..='\u{1F579}'
+            | '\u{1F587}'
+            | '\u{1F58A}'..='\u{1F58D}'
+            | '\u{1F590}'
+            | '\u{1F5A5}'
+            | '\u{1F5A8}'
+            | '\u{1F5B1}'..='\u{1F5B2}'
+            | '\u{1F5BC}'
+            | '\u{1F5C2}'..='\u{1F5C4}'
+            | '\u{1F5D1}'..='\u{1F5D3}'
+            | '\u{1F5DC}'..='\u{1F5DE}'
+            | '\u{1F5E1}'
+            | '\u{1F5E3}'
+            | '\u{1F5E8}'
+            | '\u{1F5EF}'
+            | '\u{1F5F3}'
+            | '\u{1F5FA}'
+            | '\u{1F6CB}'
+            | '\u{1F6CD}'..='\u{1F6CF}'
+            | '\u{1F6E0}'..='\u{1F6E5}'
+            | '\u{1F6E9}'
+            | '\u{1F6F0}'
+            | '\u{1F6F3}'
+    )
+}
+
+/// `true` se `c` é base de emoji que legitima um ZWJ de
+/// composição (M-3 da #153): caractere com `Emoji=YES`
+/// (incluindo modificadores de tom de pele e indicadores
+/// regionais), exceto as bases de keycap (`0`–`9`, `#`, `*`),
+/// que não formam sequências com ZWJ padronizadas.
+pub(crate) fn is_emoji_base_char(c: char) -> bool {
+    use unicode_properties::UnicodeEmoji;
+
+    c.is_emoji_char() && !matches!(c, '0'..='9' | '#' | '*')
+}
+
+/// `true` se `base` aceita legitimamente o seletor `selector`
+/// logo após si, dado o caractere seguinte (`next`) e se a base
+/// faz parte de uma sequência com ZWJ (`in_zwj_sequence` — o
+/// ZWJ vem em seguida ligando a outro emoji, ou a base é o
+/// alvo de um ZWJ): VS15/VS16 após base com apresentação dupla
+/// real ([`has_dual_presentation`]); VS16 (nunca o VS15) após
+/// base astral de apresentação texto padrão
+/// ([`has_astral_text_presentation`]), onde ele pede a forma
+/// emoji padronizada; VS16 após base de keycap
+/// (`0`–`9`, `#`, `*`) somente quando o U+20E3 do keycap vem
+/// em seguida — sem ele, o VS16 não muda o glifo e só abriria
+/// canal ternário (M-1 da #153); VS16 após base de emoji
+/// dentro de sequência com ZWJ, onde ele é componente da
+/// sequência padronizada (ex.: 🏳️‍🌈 U+1F3F3+VS16+ZWJ,
+/// 👁️‍🗨️); e seletor ideográfico após ideógrafo CJK. Qualquer
+/// outro pareamento (VS após letra comum ou símbolo sem forma
+/// emoji, VS1–VS13 U+FE00–U+FE0C, seletor no início do texto)
+/// não tem uso legítimo neste produto e é tratado como
+/// formatação invisível colada.
+pub(crate) fn variation_selector_fits(
+    base: char,
+    selector: char,
+    next: Option<char>,
+    in_zwj_sequence: bool,
+) -> bool {
     match selector {
-        '\u{FE0E}' | '\u{FE0F}' => {
-            base.general_category_group() == GeneralCategoryGroup::Symbol
-                || matches!(
-                    base,
-                    '\u{203C}' | '\u{2049}' | '\u{3030}' | '\u{303D}' | '\u{2139}' | '0'
-                        ..='9' | '#' | '*'
-                )
-        }
+        '\u{FE0F}' if matches!(base, '0'..='9' | '#' | '*') => next == Some('\u{20E3}'),
+        '\u{FE0F}' if in_zwj_sequence && is_emoji_base_char(base) => true,
+        '\u{FE0F}' if has_astral_text_presentation(base) => true,
+        '\u{FE0E}' | '\u{FE0F}' => has_dual_presentation(base),
         '\u{E0100}'..='\u{E01EF}' => matches!(
             base,
             '\u{3400}'..='\u{4DBF}'
@@ -456,24 +594,70 @@ pub(crate) fn variation_selector_fits(base: char, selector: char) -> bool {
 /// aceito e gravado como digitado.
 ///
 /// Seletores de variação recebem tratamento com contexto
-/// (R-1 da #150): um único seletor legítimo logo após a base que
-/// o utiliza é preservado (ex.: o VS16 de "❤️", o seletor
-/// ideográfico de um ideógrafo CJK); seletor colado a base que
-/// não o utiliza, seletor duplicado e seletor sem base são
-/// removidos. Assim a limpeza não mutila o emoji legítimo nem
-/// deixa o canal invisível aberto: no máximo um seletor por
-/// base, e só onde ele muda a apresentação visível.
+/// (R-1 da #150, estreitado pelo M-1 da #153): um único seletor
+/// legítimo logo após a base que o utiliza é preservado (ex.: o
+/// VS16 de "❤️", o seletor ideográfico de um ideógrafo CJK, o
+/// VS16 de um keycap completo); seletor colado a base que não o
+/// utiliza — inclusive símbolo sem forma emoji, como `$` ou
+/// dígito sem U+20E3 —, seletor duplicado e seletor sem base
+/// são removidos. Assim a limpeza não mutila o emoji legítimo
+/// nem deixa o canal invisível aberto: no máximo um seletor
+/// por base, e só onde ele muda a apresentação visível.
+///
+/// Seletores mongólicos (M-2 da #153) seguem o mesmo padrão: um
+/// único seletor após letra mongólica é preservado; colado a
+/// outra base, duplicado ou sem base, sai. O ZWJ (M-3 da #153)
+/// é preservado somente entre duas bases de emoji (emoji
+/// composto, ex.: 👨‍👩‍👧, 👩🏽‍💻, ❤️‍🔥); ZWJ colado sem base
+/// de emoji dos dois lados — partindo palavra, no início, no
+/// fim ou duplicado — continua removido.
 pub fn strip_invisible_formatting(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut cleaned = String::with_capacity(text.len());
     let mut last_base: Option<char> = None;
+    let mut last_kept: Option<char> = None;
+    let mut base_after_zwj = false;
     let mut selector_kept_for_base = false;
-    for c in text.chars() {
+    for (index, &c) in chars.iter().enumerate() {
         if is_variation_selector(c) {
+            let in_zwj_sequence = base_after_zwj
+                || (chars.get(index + 1) == Some(&'\u{200D}')
+                    && chars
+                        .get(index + 2)
+                        .is_some_and(|next| is_emoji_base_char(*next)));
             let keep = !selector_kept_for_base
-                && last_base.is_some_and(|base| variation_selector_fits(base, c));
+                && last_base.is_some_and(|base| {
+                    variation_selector_fits(base, c, chars.get(index + 1).copied(), in_zwj_sequence)
+                });
             if keep {
                 cleaned.push(c);
+                last_kept = Some(c);
                 selector_kept_for_base = true;
+            }
+            continue;
+        }
+        if is_mongolian_variation_selector(c) {
+            let keep = !selector_kept_for_base && last_base.is_some_and(mongolian_selector_fits);
+            if keep {
+                cleaned.push(c);
+                last_kept = Some(c);
+                selector_kept_for_base = true;
+            }
+            continue;
+        }
+        if c == '\u{200D}' {
+            let keep = last_kept != Some('\u{200D}')
+                && last_base.is_some_and(is_emoji_base_char)
+                && chars
+                    .get(index + 1)
+                    .is_some_and(|next| is_emoji_base_char(*next));
+            if keep {
+                cleaned.push(c);
+                last_kept = Some(c);
+                // O próximo emoji é uma base nova: seletor entre
+                // o ZWJ e ele não pertence a base nenhuma.
+                last_base = None;
+                selector_kept_for_base = false;
             }
             continue;
         }
@@ -481,7 +665,9 @@ pub fn strip_invisible_formatting(text: &str) -> String {
             continue;
         }
         cleaned.push(c);
+        base_after_zwj = last_kept == Some('\u{200D}');
         last_base = Some(c);
+        last_kept = Some(c);
         selector_kept_for_base = false;
     }
     cleaned
@@ -985,6 +1171,332 @@ mod input_tests {
             strip_invisible_formatting("\u{2139}\u{FE0F}"),
             "\u{2139}\u{FE0F}"
         );
+    }
+
+    #[test]
+    fn limpeza_fecha_canal_ternario_vs15_vs16_apos_simbolo_sem_forma_emoji() {
+        // M-1 (#153): VS15/VS16 após símbolo sem apresentação
+        // emoji não muda o glifo e abria um canal ternário
+        // (VS15/VS16/nada) no conteúdo gravado. A limpeza remove
+        // esses seletores; a sonda alternando seletores após
+        // símbolos sai limpa.
+        assert_eq!(
+            strip_invisible_formatting("$\u{FE0F}$\u{FE0E}$"),
+            "$$$",
+            "canal ternário após $ deve fechar"
+        );
+        assert_eq!(strip_invisible_formatting("1\u{FE0F}2\u{FE0E}3"), "123");
+        for sem_forma_emoji in [
+            "$\u{FE0F}",
+            "%\u{FE0F}",
+            "\u{20AC}\u{FE0F}", // €
+            "\u{2190}\u{FE0F}", // ← seta comum, sem forma emoji
+            "\u{2605}\u{FE0F}", // ★ estrela texto, sem forma emoji
+            "\u{00B1}\u{FE0F}", // ±
+            "#\u{FE0F}",
+            "*\u{FE0E}",
+            "9\u{FE0F}",
+        ] {
+            assert_eq!(
+                strip_invisible_formatting(sem_forma_emoji),
+                sem_forma_emoji.chars().next().unwrap().to_string(),
+                "VS após símbolo sem forma emoji deve sair: {sem_forma_emoji:?}"
+            );
+        }
+        // Pictograma astral de apresentação emoji padrão não
+        // tem forma texto padronizada: VS15/VS16 após ele
+        // também sai (não muda o glifo).
+        assert_eq!(strip_invisible_formatting("\u{1F600}\u{FE0F}"), "\u{1F600}");
+        assert_eq!(strip_invisible_formatting("\u{1F600}\u{FE0E}"), "\u{1F600}");
+    }
+
+    #[test]
+    fn limpeza_preserva_pareamentos_vs_legitimos_da_153() {
+        // M-1 (#153), lado legítimo: as bases com apresentação
+        // dupla real mantêm VS15/VS16 — ❤, ⭐, ©, ℹ, keycap,
+        // ‼, ⁉, 〰 e 〽.
+        for base in [
+            '\u{2764}', // ❤
+            '\u{2B50}', // ⭐
+            '\u{00A9}', // ©
+            '\u{2139}', // ℹ
+            '\u{203C}', // ‼
+            '\u{2049}', // ⁉
+            '\u{3030}', // 〰
+            '\u{303D}', // 〽
+        ] {
+            for selector in ['\u{FE0E}', '\u{FE0F}'] {
+                let paired = format!("{base}{selector}");
+                assert_eq!(
+                    strip_invisible_formatting(&paired),
+                    paired,
+                    "pareamento legítimo deve ficar: {paired:?}"
+                );
+            }
+        }
+        // Keycap completo (base + VS16 + U+20E3) fica; VS15 de
+        // keycap e VS16 sem o U+20E3 saem.
+        for keycap in [
+            "1\u{FE0F}\u{20E3}",
+            "#\u{FE0F}\u{20E3}",
+            "*\u{FE0F}\u{20E3}",
+        ] {
+            assert_eq!(strip_invisible_formatting(keycap), keycap);
+        }
+        assert_eq!(strip_invisible_formatting("1\u{FE0E}\u{20E3}"), "1\u{20E3}");
+        assert_eq!(
+            strip_invisible_formatting("Passo 1\u{FE0F} do roteiro"),
+            "Passo 1 do roteiro"
+        );
+    }
+
+    #[test]
+    fn limpeza_preserva_vs16_astral_texto_padrao_e_remove_vs15() {
+        // F1 da auditoria da PR #171: bases astrais de
+        // apresentação texto padrão têm sequência VS16
+        // padronizada (UTS#51) — o VS16 muda o glifo e fica;
+        // o VS15 nelas não muda o glifo e sai. As 33 bases
+        // sondadas na auditoria (a lista original incluía
+        // U+1F6D0 por engano; ver o negativo do R1 abaixo),
+        // por faixa:
+        let sondadas_na_auditoria = [
+            '\u{1F3F3}',
+            '\u{1F441}',
+            '\u{1F5A5}',
+            '\u{1F5A8}',
+            '\u{1F5B1}',
+            '\u{1F5B2}',
+            '\u{1F5BC}',
+            '\u{1F5C2}',
+            '\u{1F5C3}',
+            '\u{1F5C4}',
+            '\u{1F5D1}',
+            '\u{1F5D2}',
+            '\u{1F5D3}',
+            '\u{1F5DC}',
+            '\u{1F5DD}',
+            '\u{1F5DE}',
+            '\u{1F5E1}',
+            '\u{1F5E3}',
+            '\u{1F5EF}',
+            '\u{1F5F3}',
+            '\u{1F5FA}',
+            '\u{1F6CE}',
+            '\u{1F6CF}',
+            '\u{1F6E0}',
+            '\u{1F6E1}',
+            '\u{1F6E2}',
+            '\u{1F6E3}',
+            '\u{1F6E4}',
+            '\u{1F6E5}',
+            '\u{1F6E9}',
+            '\u{1F6F0}',
+            '\u{1F6F3}',
+            '\u{1F5E8}',
+        ];
+        assert_eq!(sondadas_na_auditoria.len(), 33);
+        // Demais bases da mesma classe (Emoji=YES com
+        // Emoji_Presentation=NO fora do BMP, emoji-data.txt
+        // do Unicode 16.0): também preservam o VS16.
+        let mesma_classe = [
+            '\u{1F170}',
+            '\u{1F171}',
+            '\u{1F17E}',
+            '\u{1F17F}',
+            '\u{1F202}',
+            '\u{1F237}',
+            '\u{1F321}',
+            '\u{1F324}',
+            '\u{1F32C}',
+            '\u{1F336}',
+            '\u{1F37D}',
+            '\u{1F396}',
+            '\u{1F397}',
+            '\u{1F399}',
+            '\u{1F39B}',
+            '\u{1F39E}',
+            '\u{1F39F}',
+            '\u{1F3CB}',
+            '\u{1F3CE}',
+            '\u{1F3D4}',
+            '\u{1F3DF}',
+            '\u{1F3F5}',
+            '\u{1F3F7}',
+            '\u{1F43F}',
+            '\u{1F4FD}',
+            '\u{1F549}',
+            '\u{1F54A}',
+            '\u{1F56F}',
+            '\u{1F570}',
+            '\u{1F573}',
+            '\u{1F574}',
+            '\u{1F579}',
+            '\u{1F587}',
+            '\u{1F58A}',
+            '\u{1F58D}',
+            '\u{1F590}',
+            '\u{1F6CB}',
+            '\u{1F6CD}',
+        ];
+        for base in sondadas_na_auditoria.iter().chain(mesma_classe.iter()) {
+            let com_vs16 = format!("{base}\u{FE0F}");
+            assert_eq!(
+                strip_invisible_formatting(&com_vs16),
+                com_vs16,
+                "VS16 astral legítimo deve ficar: {com_vs16:?}"
+            );
+            assert_eq!(
+                strip_invisible_formatting(&format!("{base}\u{FE0E}")),
+                base.to_string(),
+                "VS15 astral deve sair: {base:?}"
+            );
+            assert!(has_astral_text_presentation(*base), "{base:?}");
+        }
+        // Os casos nomeados na auditoria, soltos e em frase.
+        for legitimo in [
+            "\u{1F5A5}\u{FE0F}", // 🖥️
+            "\u{1F3F3}\u{FE0F}", // 🏳️
+            "\u{1F441}\u{FE0F}", // 👁️
+            "\u{1F5FA}\u{FE0F}", // 🗺️
+            "usar o computador \u{1F5A5}\u{FE0F} do laboratório",
+        ] {
+            assert_eq!(strip_invisible_formatting(legitimo), legitimo);
+        }
+        // Negativos: astral de apresentação emoji padrão segue
+        // sem VS15/VS16, e o canal ternário BMP segue fechado.
+        // U+1F6D0 entra aqui pelo R1 da reauditoria da PR #171:
+        // é `Emoji_Presentation=YES` sem sequência de
+        // apresentação padronizada, então perde VS15 e VS16
+        // como os demais desta lista.
+        for emoji_padrao in [
+            '\u{1F600}',
+            '\u{1F525}',
+            '\u{1F308}',
+            '\u{1F4BB}',
+            '\u{1F680}',
+            '\u{1F6D0}',
+        ] {
+            assert!(!has_astral_text_presentation(emoji_padrao));
+            for selector in ['\u{FE0E}', '\u{FE0F}'] {
+                assert_eq!(
+                    strip_invisible_formatting(&format!("{emoji_padrao}{selector}")),
+                    emoji_padrao.to_string(),
+                    "VS após astral de apresentação emoji deve sair: {emoji_padrao:?}"
+                );
+            }
+        }
+        // A classe declarada soma 97 bases (R1): nenhuma a
+        // mais, nenhuma a menos.
+        let total_classe = (0x1_0000u32..=0x1_FFFF)
+            .filter_map(char::from_u32)
+            .filter(|base| has_astral_text_presentation(*base))
+            .count();
+        assert_eq!(total_classe, 97);
+        assert_eq!(strip_invisible_formatting("$\u{FE0F}$\u{FE0E}$"), "$$$");
+        assert_eq!(strip_invisible_formatting("\u{2605}\u{FE0F}"), "\u{2605}");
+    }
+
+    #[test]
+    fn seletores_mongolicos_sao_formatacao_invisivel_com_contexto() {
+        // M-2 (#153): U+180B–U+180F contam como formatação
+        // invisível na classificação compartilhada.
+        for selector in ['\u{180B}', '\u{180C}', '\u{180D}', '\u{180E}', '\u{180F}'] {
+            assert!(is_mongolian_variation_selector(selector), "{selector:?}");
+            assert!(
+                is_invisible_formatting_char(selector),
+                "seletor mongólico é formatação invisível: {selector:?}"
+            );
+        }
+        assert!(!is_mongolian_variation_selector('\u{FE0F}'));
+        // Texto só com seletores mongólicos não tem conteúdo
+        // visível e é rejeitado como os demais invisíveis.
+        let only_selectors = "\u{180B}\u{180F}\u{180E}";
+        assert!(!has_visible_content(only_selectors));
+        assert!(candidate_from_persisted(
+            "context",
+            only_selectors,
+            "owner",
+            "referência",
+            None,
+            None
+        )
+        .is_err());
+        assert!(strip_invisible_formatting(only_selectors).is_empty());
+        // Legítimo: um seletor após letra mongólica fica.
+        assert_eq!(
+            strip_invisible_formatting("\u{1820}\u{180B}"),
+            "\u{1820}\u{180B}"
+        );
+        assert_eq!(
+            strip_invisible_formatting("\u{1820}\u{180B}\u{1821}\u{180F}"),
+            "\u{1820}\u{180B}\u{1821}\u{180F}"
+        );
+        // Duplicado após a base certa: fica um só.
+        assert_eq!(
+            strip_invisible_formatting("\u{1820}\u{180B}\u{180C}"),
+            "\u{1820}\u{180B}"
+        );
+        // Colado sem base mongólica sai: letra latina, dígito
+        // mongólico (não escolhe forma por FVS) e início do texto.
+        assert_eq!(strip_invisible_formatting("segundas\u{180B}"), "segundas");
+        assert_eq!(strip_invisible_formatting("segun\u{180F}das"), "segundas");
+        assert_eq!(strip_invisible_formatting("\u{1810}\u{180B}"), "\u{1810}");
+        assert_eq!(strip_invisible_formatting("\u{180B}segundas"), "segundas");
+    }
+
+    #[test]
+    fn limpeza_preserva_zwj_de_emoji_composto_e_remove_zwj_colado() {
+        // M-3 (#153): o ZWJ entre bases de emoji sobrevive à
+        // limpeza da extração (família, profissão com tom de
+        // pele, coração em chamas, bandeira arco-íris).
+        for composto in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", // 👨‍👩‍👧
+            "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",         // 👩🏽‍💻
+            "\u{2764}\u{FE0F}\u{200D}\u{1F525}",           // ❤️‍🔥
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",          // 🏳️‍🌈
+            "\u{1F441}\u{FE0F}\u{200D}\u{1F5E8}\u{FE0F}",  // 👁️‍🗨️
+            "Família \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} no suporte",
+        ] {
+            assert_eq!(
+                strip_invisible_formatting(composto),
+                composto,
+                "emoji composto deve sobreviver à limpeza: {composto:?}"
+            );
+        }
+        // ZWJ duplicado entre emojis vira um só.
+        assert_eq!(
+            strip_invisible_formatting("\u{1F468}\u{200D}\u{200D}\u{1F469}"),
+            "\u{1F468}\u{200D}\u{1F469}"
+        );
+        // ZWJ sem base de emoji dos dois lados continua removido:
+        // partindo palavra, colado a letra, no início e no fim.
+        assert_eq!(strip_invisible_formatting("ign\u{200D}ore"), "ignore");
+        assert_eq!(
+            strip_invisible_formatting("a\u{200D}\u{1F600}"),
+            "a\u{1F600}"
+        );
+        assert_eq!(
+            strip_invisible_formatting("\u{1F600}\u{200D}a"),
+            "\u{1F600}a"
+        );
+        assert_eq!(strip_invisible_formatting("\u{200D}\u{1F600}"), "\u{1F600}");
+        assert_eq!(strip_invisible_formatting("\u{1F600}\u{200D}"), "\u{1F600}");
+        assert_eq!(
+            strip_invisible_formatting("1\u{200D}\u{1F600}"),
+            "1\u{1F600}"
+        );
+        // O caminho manual do proprietário não muda: o conteúdo
+        // é aceito e preservado como digitado, com o ZWJ.
+        let candidate = candidate_from_persisted(
+            "context",
+            "A família \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} prefere segundas",
+            "owner",
+            "registro manual",
+            None,
+            None,
+        )
+        .expect("conteúdo visível com ZWJ é aceito no caminho manual");
+        assert!(candidate.content.contains('\u{200D}'));
     }
 
     #[test]

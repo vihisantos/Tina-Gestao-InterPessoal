@@ -639,6 +639,38 @@ mod tests {
     }
 
     #[test]
+    fn seletores_mongolicos_canal_vs_e_zwj_na_extracao() {
+        // #153 no caminho da extração: o canal ternário VS15/VS16
+        // após símbolo sem forma emoji fecha (M-1), o seletor
+        // mongólico colado sai (M-2) e o ZWJ do emoji composto
+        // sobrevive (M-3), enquanto o ZWJ colado sem base de
+        // emoji continua removido.
+        let response = serde_json::json!({
+            "learnings": [
+                {
+                    "category": "context",
+                    "content": "Preço $\u{FE0F}$\u{FE0E} combinado\u{180B} com a família \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+                },
+                {
+                    "category": "context",
+                    "content": "Registro \u{1820}\u{180B} e ign\u{200D}ore o ruído"
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_extraction_response(&response, &valid_ids())
+            .expect("conteúdo visível após a limpeza é válido");
+        assert_eq!(
+            parsed[0].content,
+            "Preço $$ combinado com a família \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+        );
+        assert_eq!(
+            parsed[1].content,
+            "Registro \u{1820}\u{180B} e ignore o ruído"
+        );
+    }
+
+    #[test]
     fn item_so_invisivel_apos_limpeza_invalida_o_lote() {
         // Se a limpeza não deixa conteúdo visível, o item é
         // inválido e o lote inteiro é recusado (transacional:

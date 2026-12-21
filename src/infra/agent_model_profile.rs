@@ -1339,12 +1339,38 @@ fn head_has_unambiguous_verbal_morphology(token: &str) -> bool {
 /// artigo, o sujeito segue fechando ("grupo revisa
 /// relatórios" em início de cláusula não encontra
 /// determinante na varredura).
+///
+/// Extensão G6b (F1-residual13 da reauditoria 10, testada por
+/// execução na auditoria): a exclusão de todo token em -ao
+/// da transparência em -o também barrava o advérbio "então"
+/// antes de adjetivo pré-posto ("conforme a então vigente
+/// lista de relatórios" invertia em 13 frases) e o adjetivo
+/// em -el ("fiel", "cruel") e em -is ("grátis") encerravam a
+/// varredura pelo mesmo mecanismo. A exclusão em -o fica
+/// estreitada aos sufixos de nominalização -cao/-sao/-xao/
+/// -stao ("direção", "coordenação", "administração",
+/// "supervisão", "questão", "gestão", "sugestão" seguem
+/// fronteira; -stao é necessário porque "gestao"/"questao"
+/// não terminam em -sao), e -el e -is entram na
+/// transparência. O custo medido novo é o sujeito com
+/// artigo em -ão fora das nominalizações e em -el/-is ("o
+/// irmão revisa relatórios", "o capitão revisa relatórios",
+/// "o papel revisa relatórios", "o país revisa relatórios")
+/// virar falso negativo seguro com incerteza declarada —
+/// mesma família dos custos anteriores, restauração no
+/// desenho de cabeça da issue #172.
 fn is_adjectival_transparent_at_boundary(token: &str) -> bool {
     (token.ends_with('e') && token != "equipe" && token != "time")
-        || (token.ends_with('o') && !token.ends_with("ao"))
+        || (token.ends_with('o')
+            && !token.ends_with("cao")
+            && !token.ends_with("sao")
+            && !token.ends_with("xao")
+            && !token.ends_with("stao"))
         || token.ends_with("or")
         || token.ends_with("il")
+        || token.ends_with("el")
         || token.ends_with("es")
+        || token.ends_with("is")
         || token.ends_with("um")
         || token.ends_with("im")
 }
@@ -1361,10 +1387,13 @@ fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: us
         // (sujeito nominal), não ao da cabeça. Qualquer outro
         // token (adjetivo, particípio, advérbio curto, cabeça
         // homógrafa, token funcional) é transparente. O
-        // adjetivo pré-posto em -e/-o/-or/-il/-es/-um/-im e o
-        // advérbio em -mente também são transparentes aqui
-        // (F1-residual12), com "equipe"/"time" e os sujeitos
-        // em -ção preservados como fronteira.
+        // adjetivo pré-posto em -e/-o/-or/-il/-el/-es/-is/
+        // -um/-im, o advérbio em -mente e o advérbio "então"
+        // antes de adjetivo pré-posto também são
+        // transparentes aqui (F1-residual12 e F1-residual13,
+        // G6b), com "equipe"/"time" e os sujeitos em
+        // nominalização -cao/-sao/-xao/-stao preservados como
+        // fronteira.
         if is_content_noun(token)
             && token.chars().count() >= 3
             && !is_adjectival_transparent_at_boundary(token)
@@ -1408,12 +1437,15 @@ fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: us
 /// quando a varredura à esquerda não encontra determinante
 /// antes da fronteira de substantivo de conteúdo com ≥3
 /// letras (`determiner_bars_homograph_head`, com
-/// transparência adjetival em -e/-o/-or/-il/-es/-um/-im e
-/// -mente desde o F1-residual12): "conforme a pasta de
+/// transparência adjetival em -e/-o/-or/-il/-el/-es/-is/
+/// -um/-im e -mente desde o F1-residual12 e o advérbio
+/// "então" antes de adjetivo pré-posto desde o
+/// F1-residual13/G6b): "conforme a pasta de
 /// fotos", "na data de pagamentos", "a nova pasta de fotos",
 /// "a pasta nova de fotos", "conforme sua pasta de fotos",
-/// "conforme a seguinte lista de relatórios" e "conforme o
-/// novo sistema de fotos" são sintagmas nominais com
+/// "conforme a seguinte lista de relatórios", "conforme o
+/// novo sistema de fotos" e "conforme a então vigente lista
+/// de relatórios" são sintagmas nominais com
 /// determinante, não predicados, enquanto o sujeito nominal
 /// de fronteira ("a equipe revisa relatórios", "o time
 /// revisa relatórios", "a direção revisa relatórios") segue
@@ -1427,7 +1459,11 @@ fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: us
 /// funcionária revisa relatórios") e no sujeito com artigo
 /// em -or/-nte/-o ("o setor revisa relatórios", "o gerente
 /// revisa relatórios", "o diretor revisa relatórios", "o
-/// grupo revisa relatórios") — direção segura, nunca
+/// grupo revisa relatórios") e, desde o G6b, no sujeito com
+/// artigo em -ão fora das nominalizações e em -el/-is ("o
+/// irmão revisa relatórios", "o capitão revisa relatórios",
+/// "o papel revisa relatórios", "o país revisa relatórios")
+/// — direção segura, nunca
 /// inversão. Restaurar esses guardas e fechar o resíduo nu
 /// de ocorrência ("pasta de fotos" sem determinante) exige
 /// desenho de cabeça verbal (léxico de verbos de cargo),
@@ -3813,6 +3849,148 @@ mod recommendation_tests {
             "Não, o gerente revisa relatórios, analisa imagens",
             "Não, o diretor revisa relatórios, analisa imagens",
             "Não, o grupo revisa relatórios, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn inciso_com_entao_e_adjetivo_em_el_is_nao_vira_predicado() {
+        // F1-residual13 (reauditoria 10): a fronteira da
+        // varredura de determinante parava no advérbio
+        // "então" antes de adjetivo pré-posto ("conforme a
+        // então vigente lista de relatórios" invertia em 13
+        // frases) e no adjetivo em -el ("fiel", "cruel") e
+        // em -is ("grátis"), tratados como substantivo de
+        // conteúdo, e nunca alcançava o determinante. A
+        // extensão G6b da transparência adjetival
+        // (`is_adjectival_transparent_at_boundary`, testada
+        // por execução na auditoria: -o transparente exceto
+        // nominalizações -cao/-sao/-xao/-stao, mais -el e
+        // -is) fecha a subclasse: nenhum sinal visual é
+        // declarado contra a negação explícita. O resíduo
+        // nu sem determinante segue limite da issue #172,
+        // sem teste afirmando a inversão como comportamento
+        // desejado.
+        for responsibilities in [
+            // Grupo N1 — "então" antes de adjetivo pré-posto
+            // (-ao), adjetivo em -el e invariável em -is.
+            "Não, conforme a então vigente lista de relatórios, analisa imagens",
+            "Não, conforme a então vigente pasta de fotos, analisa imagens",
+            "Não, conforme a então atual lista de relatórios, analisa imagens",
+            "Não, conforme o então novo sistema de fotos, analisa imagens",
+            "Não, conforme a então seguinte lista de relatórios, analisa imagens",
+            "Não, conforme o vão sistema de fotos, analisa imagens",
+            "Não, conforme a fiel lista de relatórios, analisa imagens",
+            "Não, conforme a cruel lista de relatórios, analisa imagens",
+            "Não, conforme o cruel sistema de fotos, analisa imagens",
+            "Não, conforme a fiel e seguinte lista de relatórios, analisa imagens",
+            "Não, conforme a seguinte e fiel lista de relatórios, analisa imagens",
+            "Não, conforme a grátis lista de relatórios, analisa imagens",
+            // Grupo N3 — pilhas e aninhadas com "então".
+            "Não, conforme a então vigente e seguinte lista de relatórios, analisa imagens",
+            "Não, conforme a seguinte lista de relatórios da então vigente pasta de fotos, analisa imagens",
+            "Não, conforme a lista de relatórios da então vigente pasta de fotos, analisa imagens",
+            "Não, conforme a então vigente lista de relatórios da pasta de fotos, analisa imagens",
+            // Grupo N4 — cabeças novas com "então" e -el.
+            "Não, conforme a então vigente regra de fotos, analisa imagens",
+            "Não, conforme a então vigente rotina de fotos, analisa imagens",
+            "Não, conforme a então vigente tela de fotos, analisa imagens",
+            "Não, conforme a então vigente data de fotos, analisa imagens",
+            "Não, conforme o então vigente programa de fotos, analisa imagens",
+            "Não, conforme a fiel tela de imagens, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn sujeito_em_nominalizacao_continua_casando_e_sujeito_em_ao_el_is_vira_falso_negativo_seguro()
+    {
+        // Guardas da extensão G6b (reauditoria 10): os
+        // sujeitos em nominalização -cao/-sao/-xao/-stao
+        // ("direção", "coordenação", "administração",
+        // "supervisão", "questão", "gestão", "sugestão")
+        // seguem fronteira da varredura e fechando o
+        // predicado pelo complemento 1, inclusive com
+        // adjetivo antes ou depois do sujeito ("a grande
+        // gestão revisa relatórios" exige o -stao, porque
+        // "gestao" não termina em -sao).
+        for responsibilities in [
+            "Não, a direção revisa relatórios, analisa imagens",
+            "Não, a coordenação revisa relatórios, analisa imagens",
+            "Não, a coordenação geral revisa relatórios, analisa imagens",
+            "Não, a administração revisa relatórios, analisa imagens",
+            "Não, a supervisão revisa relatórios, analisa imagens",
+            "Não, a questão revisa relatórios, analisa imagens",
+            "Não, a gestão revisa relatórios, analisa imagens",
+            "Não, a grande gestão revisa relatórios, analisa imagens",
+            "Não, a nova gestão revisa relatórios, analisa imagens",
+            "Não, a sugestão revisa relatórios, analisa imagens",
+            "Não, a nova direção revisa relatórios, analisa imagens",
+            "Não, conforme a então vigente lista de relatórios, revisa relatórios, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(!recommendation.uncertain);
+        }
+
+        // Custo seguro novo do G6b, medido na reauditoria
+        // 10: sujeito com artigo em -ão fora das
+        // nominalizações e em -el/-is ("o irmão revisa
+        // relatórios", "o capitão revisa relatórios", "o
+        // papel revisa relatórios", "o país revisa
+        // relatórios") é transparente na fronteira, o
+        // artigo barra a cabeça e a cláusula vira falso
+        // negativo seguro — tier padrão, incerteza
+        // declarada e nenhum sinal visual afirmado contra
+        // o texto. É direção segura, nunca inversão, mesma
+        // família dos custos anteriores; a restauração
+        // desses sujeitos é o desenho de cabeça da issue
+        // #172.
+        for responsibilities in [
+            "Não, o irmão revisa relatórios, analisa imagens",
+            "Não, o capitão revisa relatórios, analisa imagens",
+            "Não, o papel revisa relatórios, analisa imagens",
+            "Não, o país revisa relatórios, analisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));

@@ -51,9 +51,9 @@ use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::core::memory::{
-    ensure_owner_source_kind, has_visible_content, is_variation_selector, normalize_optional,
-    strip_invisible_formatting, EmployeeMemoryEntry, MemoryCategory, MemorySourceKind,
-    MemoryStatus, NewMemoryCandidate,
+    ensure_owner_source_kind, has_visible_content, is_mongolian_variation_selector,
+    is_variation_selector, normalize_optional, strip_invisible_formatting, EmployeeMemoryEntry,
+    MemoryCategory, MemorySourceKind, MemoryStatus, NewMemoryCandidate,
 };
 use crate::error::{Result, TinaError};
 use crate::infra::audit::{begin_owner_write, commit_owner_write};
@@ -268,11 +268,16 @@ pub fn memories_unchanged(
 /// legítimo que a limpeza de conteúdo preserva (R-1 da #150):
 /// na chave, "❤️" e "❤" são o mesmo aprendizado, e nenhum
 /// seletor colado (U+FE0F repetido, U+E0100…) gera chave
-/// distinta para evadir a deduplicação.
+/// distinta para evadir a deduplicação. O mesmo vale para os
+/// seletores mongólicos (M-2 da #153) e para o ZWJ de emoji
+/// composto que a limpeza preserva (M-3 da #153): na chave,
+/// "👨‍👩‍👧" e "👨👩👧" são o mesmo aprendizado.
 pub fn normalize_memory_content(content: &str) -> String {
     strip_invisible_formatting(content)
         .chars()
-        .filter(|c| !is_variation_selector(*c))
+        .filter(|c| {
+            !is_variation_selector(*c) && !is_mongolian_variation_selector(*c) && *c != '\u{200D}'
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1537,6 +1542,45 @@ mod context_tests {
         // Texto visível diferente continua diferente.
         assert_ne!(
             normalize_memory_content("o cliente prefere segundas\u{FE0F}"),
+            normalize_memory_content("o cliente prefere terças")
+        );
+    }
+
+    #[test]
+    fn normalizacao_para_dedupe_remove_seletores_mongolicos_e_zwj() {
+        // M-2 (#153): seletor mongólico colado não gera chave
+        // distinta — nem colado a texto latino, nem o legítimo
+        // após letra mongólica (na chave, sai como os demais
+        // seletores).
+        for glued in [
+            "O cliente prefere segundas\u{180B}",
+            "O cliente prefere segun\u{180F}das",
+            "\u{180E}O cliente prefere segundas",
+        ] {
+            assert_eq!(
+                normalize_memory_content(glued),
+                normalize_memory_content("o cliente prefere segundas"),
+                "duplicata com seletor mongólico deve normalizar igual: {glued:?}"
+            );
+        }
+        assert_eq!(
+            normalize_memory_content("registro \u{1820}\u{180B} do cliente"),
+            normalize_memory_content("registro \u{1820} do cliente")
+        );
+        // M-3 (#153): o ZWJ que a limpeza preserva no emoji
+        // composto sai da chave — com e sem ZWJ, o mesmo
+        // aprendizado.
+        assert_eq!(
+            normalize_memory_content("família \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"),
+            normalize_memory_content("família \u{1F468}\u{1F469}\u{1F467}")
+        );
+        assert_eq!(
+            normalize_memory_content("família \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"),
+            normalize_memory_content("família \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}")
+        );
+        // Texto visível diferente continua diferente.
+        assert_ne!(
+            normalize_memory_content("o cliente prefere segundas\u{180B}"),
             normalize_memory_content("o cliente prefere terças")
         );
     }

@@ -635,11 +635,135 @@ const POSTPOSED_NEGATION_TOKENS: &[&str] = &["nao", "nunca", "jamais"];
 /// Tokens funcionais (artigos, preposições, pronomes e conjunções):
 /// nunca abrem um predicado novo depois de vírgula.
 const FUNCTION_TOKENS: &[&str] = &[
-    "e", "nem", "ou", "o", "a", "os", "as", "um", "uma", "uns", "umas", "de", "do", "da", "dos",
-    "das", "em", "no", "na", "nos", "nas", "com", "por", "pelo", "pela", "pelos", "pelas", "para",
-    "pra", "ao", "aos", "num", "numa", "nuns", "numas", "dum", "duma", "duns", "dumas", "que",
-    "como", "se", "lhe", "lhes", "seu", "sua", "seus", "suas", "este", "esta", "esse", "essa",
-    "isso", "isto",
+    "e",
+    "nem",
+    "ou",
+    "o",
+    "a",
+    "os",
+    "as",
+    "um",
+    "uma",
+    "uns",
+    "umas",
+    "de",
+    "do",
+    "da",
+    "dos",
+    "das",
+    "em",
+    "no",
+    "na",
+    "nos",
+    "nas",
+    "com",
+    "por",
+    "pelo",
+    "pela",
+    "pelos",
+    "pelas",
+    "para",
+    "pra",
+    "ao",
+    "aos",
+    "num",
+    "numa",
+    "nuns",
+    "numas",
+    "dum",
+    "duma",
+    "duns",
+    "dumas",
+    "que",
+    "como",
+    "se",
+    "lhe",
+    "lhes",
+    "seu",
+    "sua",
+    "seus",
+    "suas",
+    "este",
+    "esta",
+    "esse",
+    "essa",
+    "isso",
+    "isto",
+    // Possessivos e quantificadores/indefinidos prenominais
+    // (F1-residual11 da reauditoria 8): fora desta lista, formas
+    // em -a como "nossa", "cada", "outra" e "toda" funcionavam
+    // elas próprias como cabeça verbal espúria ("conforme nossa
+    // pasta de fotos" invertia a negação). Como tokens
+    // funcionais, nunca são cabeça nem substantivo de conteúdo;
+    // como determinantes (ver `is_determiner_token`), barram a
+    // cabeça homógrafa do sintagma nominal que introduzem.
+    "meu",
+    "minha",
+    "meus",
+    "minhas",
+    "teu",
+    "tua",
+    "teus",
+    "tuas",
+    "nosso",
+    "nossa",
+    "nossos",
+    "nossas",
+    "vosso",
+    "vossa",
+    "vossos",
+    "vossas",
+    "cada",
+    "todo",
+    "toda",
+    "todos",
+    "todas",
+    "qualquer",
+    "quaisquer",
+    "nenhum",
+    "nenhuma",
+    "nenhuns",
+    "nenhumas",
+    "algum",
+    "alguma",
+    "alguns",
+    "algumas",
+    "outro",
+    "outra",
+    "outros",
+    "outras",
+    "mesmo",
+    "mesma",
+    "mesmos",
+    "mesmas",
+    "proprio",
+    "propria",
+    "proprios",
+    "proprias",
+    "certo",
+    "certa",
+    "certos",
+    "certas",
+    "tal",
+    "tais",
+    "tanto",
+    "tanta",
+    "tantos",
+    "tantas",
+    "varios",
+    "varias",
+    "diversos",
+    "diversas",
+    "ambos",
+    "ambas",
+    "muito",
+    "muita",
+    "muitos",
+    "muitas",
+    "pouco",
+    "pouca",
+    "poucos",
+    "poucas",
 ];
 
 /// Formas do verbo ser/estar que a heurística de sufixo não cobre.
@@ -810,15 +934,106 @@ fn is_demonstrative_token(token: &str) -> bool {
             .is_some_and(|base| DEMONSTRATIVE_BASE_TOKENS.contains(&base))
 }
 
-/// Demonstrativo como determinante, nu ou contraído com
-/// preposição ("essa pasta de fotos", "nessa pasta de fotos"):
-/// cabeça homógrafa depois dele é nominal, como depois de
-/// artigo. O custo seguro é o sujeito pronominal demonstrativo
-/// ("essa revisa relatórios") virar falso negativo com
-/// incerteza declarada, nunca inversão; a cópula "esta" segue
-/// fechando como cabeça inequívoca antes de qualquer guarda.
+/// Possessivos e quantificadores/indefinidos prenominais
+/// (classes fechadas da gramática; texto já normalizado, sem
+/// acentos): introduzem sintagma nominal como o artigo
+/// ("conforme sua pasta de fotos", "conforme cada pasta de
+/// fotos", "conforme qualquer lista de relatórios"). Fora do
+/// conjunto de determinante, essas formas não barravam a
+/// cabeça homógrafa e as em -a ("nossa", "cada", "outra",
+/// "toda") viravam cabeça espúria (F1-residual11 da
+/// reauditoria 8). Os mesmos tokens estão em
+/// `FUNCTION_TOKENS`, para nunca serem cabeça nem substantivo
+/// de conteúdo.
+const POSSESSIVE_OR_QUANTIFIER_TOKENS: &[&str] = &[
+    "meu",
+    "minha",
+    "meus",
+    "minhas",
+    "teu",
+    "tua",
+    "teus",
+    "tuas",
+    "seu",
+    "sua",
+    "seus",
+    "suas",
+    "nosso",
+    "nossa",
+    "nossos",
+    "nossas",
+    "vosso",
+    "vossa",
+    "vossos",
+    "vossas",
+    "cada",
+    "todo",
+    "toda",
+    "todos",
+    "todas",
+    "qualquer",
+    "quaisquer",
+    "nenhum",
+    "nenhuma",
+    "nenhuns",
+    "nenhumas",
+    "algum",
+    "alguma",
+    "alguns",
+    "algumas",
+    "outro",
+    "outra",
+    "outros",
+    "outras",
+    "mesmo",
+    "mesma",
+    "mesmos",
+    "mesmas",
+    "proprio",
+    "propria",
+    "proprios",
+    "proprias",
+    "certo",
+    "certa",
+    "certos",
+    "certas",
+    "tal",
+    "tais",
+    "tanto",
+    "tanta",
+    "tantos",
+    "tantas",
+    "varios",
+    "varias",
+    "diversos",
+    "diversas",
+    "ambos",
+    "ambas",
+    "muito",
+    "muita",
+    "muitos",
+    "muitas",
+    "pouco",
+    "pouca",
+    "poucos",
+    "poucas",
+];
+
+/// Determinante de sintagma nominal: artigo/contração,
+/// demonstrativo nu ou contraído ("essa pasta de fotos",
+/// "nessa pasta de fotos") ou possessivo/quantificador
+/// prenominal ("sua pasta de fotos", "cada pasta de fotos").
+/// Cabeça homógrafa no sintagma que ele introduz é nominal,
+/// não verbo finito (ver a varredura em
+/// `determiner_bars_homograph_head`). O custo seguro é o
+/// sujeito pronominal demonstrativo ("essa revisa
+/// relatórios") virar falso negativo com incerteza declarada,
+/// nunca inversão; a cópula "esta" segue fechando como cabeça
+/// inequívoca antes de qualquer guarda.
 fn is_determiner_token(token: &str) -> bool {
-    ARTICLE_OR_CONTRACTION_TOKENS.contains(&token) || is_demonstrative_token(token)
+    ARTICLE_OR_CONTRACTION_TOKENS.contains(&token)
+        || is_demonstrative_token(token)
+        || POSSESSIVE_OR_QUANTIFIER_TOKENS.contains(&token)
 }
 
 /// Preposições "nuas" que governam complemento verbal ("trabalha
@@ -834,15 +1049,18 @@ const BARE_PREPOSITION_TOKENS: &[&str] = &[
 /// Artigos definidos e indefinidos e suas contrações com "de",
 /// "em", "por" e "a" (classe fechada da gramática; texto já
 /// normalizado, sem acentos — "à"/"às" viram "a"/"as"). Cabeça
-/// homógrafa imediatamente precedida de artigo é cabeça nominal
-/// de sintagma com determinante ("conforme a pasta de fotos",
-/// "na data de pagamentos"), não verbo finito: o complemento 1
-/// não fecha predicado nesse caso (F1-residual10 da reauditoria
-/// 7). O paradigma inclui as contrações plurais e as de "em" com
-/// indefinido ("nas", "pelas", "numa") para a mesma forma natural
-/// não reabrir a inversão só por trocar a contração. Advérbio
-/// antes da cabeça ("ainda revisa relatórios", "sempre revisa
-/// relatórios") não é artigo e não barra o complemento 1.
+/// homógrafa em sintagma nominal com determinante ("conforme a
+/// pasta de fotos", "na data de pagamentos") não é verbo
+/// finito: o complemento 1 não fecha predicado nesse caso
+/// (F1-residual10 da reauditoria 7; a varredura até o
+/// determinante, com adjetivo interveniente ou pós-posto, é o
+/// F1-residual11 da reauditoria 8 — ver
+/// `determiner_bars_homograph_head`). O paradigma inclui as
+/// contrações plurais e as de "em" com indefinido ("nas",
+/// "pelas", "numa") para a mesma forma natural não reabrir a
+/// inversão só por trocar a contração. Advérbio antes da cabeça
+/// ("ainda revisa relatórios", "sempre revisa relatórios") não
+/// é determinante e não barra o complemento 1.
 const ARTICLE_OR_CONTRACTION_TOKENS: &[&str] = &[
     "a", "o", "as", "os", "um", "uma", "uns", "umas", "da", "do", "das", "dos", "na", "no", "nas",
     "nos", "pela", "pelo", "pelas", "pelos", "ao", "aos", "num", "numa", "nuns", "numas", "dum",
@@ -1055,6 +1273,62 @@ fn head_has_unambiguous_verbal_morphology(token: &str) -> bool {
                 .any(|suffix| token.ends_with(suffix)))
 }
 
+/// A cabeça homógrafa em `head` está dentro de um sintagma
+/// nominal com determinante? Varre a cláusula para a esquerda
+/// a partir da cabeça: se um determinante (artigo/contração,
+/// demonstrativo, possessivo ou quantificador) aparece antes
+/// de qualquer substantivo de conteúdo com pelo menos 3
+/// letras, a cabeça é nominal e o complemento 1 não fecha
+/// (F1-residual11 da reauditoria 8, desenho G4b testado por
+/// execução na auditoria).
+///
+/// A guarda anterior olhava só o token imediatamente anterior
+/// à cabeça, e o sintagma nominal natural raramente tem o
+/// determinante colado nela: adjetivo pré-posto ("a nova
+/// pasta de fotos", "a referida lista de relatórios") ou
+/// pós-posto ("a pasta nova de fotos", "a lista citada de
+/// relatórios") interpõe um token em -a que virava cabeça
+/// espúria ou quebrava a imediatidade, invertendo a negação
+/// em 17 de 18 frases de falsificação. Na varredura, adjetivo,
+/// particípio, advérbio curto (menos de 3 letras, como "já" em
+/// "a já citada pasta") e cabeça homógrafa intervenientes são
+/// transparentes — nenhum deles é substantivo de conteúdo, por
+/// construção de `is_content_noun` —, e o determinante barra
+/// mesmo com esses tokens no caminho.
+///
+/// O substantivo de conteúdo com ≥3 letras é a fronteira que
+/// preserva o sujeito nominal de predicado retomado: em "a
+/// equipe revisa relatórios", "sua equipe revisa relatórios" e
+/// "a equipe nova revisa relatórios" a varredura encontra
+/// "equipe" antes do determinante e não barra. O custo medido
+/// é o sujeito nominal em -a com verbo retomado ("a
+/// funcionária revisa relatórios", "a funcionária cuida de
+/// fotos"): "funcionária" é homógrafa e transparente, o
+/// artigo barra, e a cláusula vira falso negativo seguro com
+/// incerteza declarada — direção segura, nunca inversão; a
+/// restauração é o desenho de cabeça da issue #172. Sem
+/// determinante no caminho (fragmento nu, "pasta de fotos"), a
+/// varredura não barra: esse resíduo segue como limite
+/// documentado da #172.
+fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: usize) -> bool {
+    for index in (start..head).rev() {
+        let token = segment.tokens[index].as_str();
+        if is_determiner_token(token) {
+            return true;
+        }
+        // Fronteira: substantivo de conteúdo com ≥3 letras
+        // encerra a varredura sem barrar — o determinante, se
+        // houver, pertence ao sintagma desse substantivo
+        // (sujeito nominal), não ao da cabeça. Qualquer outro
+        // token (adjetivo, particípio, advérbio curto, cabeça
+        // homógrafa, token funcional) é transparente.
+        if is_content_noun(token) && token.chars().count() >= 3 {
+            return false;
+        }
+    }
+    false
+}
+
 /// A cláusula `[start, end)` contém um predicado finito completo —
 /// cabeça verbal finita governando um complemento dentro da própria
 /// cláusula? É o teste estrutural que separa predicado retomado de
@@ -1076,27 +1350,33 @@ fn head_has_unambiguous_verbal_morphology(token: &str) -> bool {
 ///   conteúdo ("trabalha com textos").
 ///
 /// Estreitamento seguro contra cabeça nominal homógrafa
-/// (F1-residual9 da reauditoria 6 e F1-residual10 da reauditoria
-/// 7): substantivo terminado em "a" imita verbo de 3ª pessoa, e
-/// nem o sufixo nem o número do complemento distinguem objeto
-/// verbal de genitivo nominal — "forma de documentos" imita
-/// "organiza documentos" como "forma de trabalho" imitava
-/// "trabalha com textos". Por isso, cabeça homógrafa (sem
-/// morfologia verbal inequívoca) só fecha predicado pelo
-/// complemento 1, a ocorrência governada, e só quando não há
-/// artigo ou contração imediatamente antes dela dentro da
-/// cláusula: "conforme a pasta de fotos" e "na data de
-/// pagamentos" são sintagmas nominais com determinante, não
-/// predicados. Os complementos 2/3 ficam só para cabeça de
-/// morfologia verbal inequívoca (cópulas e
-/// -ou/-am/-aram/-eram/-iram/-iu); cabeça em -em segue sem fechar
-/// por 2/3. O custo medido é falso negativo seguro com incerteza
-/// declarada nos guardas que só fechavam por 2/3 ("trabalha com
-/// textos", "organiza documentos", "convida clientes") — direção
-/// segura, nunca inversão. Restaurar esses guardas e fechar o
-/// resíduo nu de ocorrência ("pasta de fotos" sem artigo) exige
-/// desenho de cabeça verbal (léxico de verbos de cargo), follow-up
-/// registrado na issue #172.
+/// (F1-residual9 da reauditoria 6, F1-residual10 da reauditoria
+/// 7 e F1-residual11 da reauditoria 8): substantivo terminado
+/// em "a" imita verbo de 3ª pessoa, e nem o sufixo nem o
+/// número do complemento distinguem objeto verbal de genitivo
+/// nominal — "forma de documentos" imita "organiza
+/// documentos" como "forma de trabalho" imitava "trabalha com
+/// textos". Por isso, cabeça homógrafa (sem morfologia verbal
+/// inequívoca) só fecha predicado pelo complemento 1, a
+/// ocorrência governada, e só quando a varredura à esquerda
+/// não encontra determinante antes de substantivo de conteúdo
+/// com ≥3 letras (`determiner_bars_homograph_head`):
+/// "conforme a pasta de fotos", "na data de pagamentos", "a
+/// nova pasta de fotos", "a pasta nova de fotos" e "conforme
+/// sua pasta de fotos" são sintagmas nominais com
+/// determinante, não predicados, enquanto o sujeito nominal
+/// de conteúdo ("a equipe revisa relatórios") segue fechando.
+/// Os complementos 2/3 ficam só para cabeça de morfologia
+/// verbal inequívoca (cópulas e -ou/-am/-aram/-eram/-iram/-iu);
+/// cabeça em -em segue sem fechar por 2/3. O custo medido é
+/// falso negativo seguro com incerteza declarada nos guardas
+/// que só fechavam por 2/3 ("trabalha com textos", "organiza
+/// documentos", "convida clientes") e no sujeito nominal em
+/// -a ("a funcionária revisa relatórios") — direção segura,
+/// nunca inversão. Restaurar esses guardas e fechar o resíduo
+/// nu de ocorrência ("pasta de fotos" sem determinante) exige
+/// desenho de cabeça verbal (léxico de verbos de cargo),
+/// follow-up registrado na issue #172.
 ///
 /// "regra geral", "dessa forma", "nessa hipótese", "data a
 /// urgência" e "agora" não têm cabeça com complemento: são inciso
@@ -1135,21 +1415,26 @@ fn clause_has_finite_predicate_head(
         // Complemento 1: ocorrência de termo sinal governada pela
         // cabeça — objeto depois dela ou frase que a inclui com o
         // objeto ("revisa relatórios", "organiza a agenda"). Para
-        // cabeça homógrafa, artigo ou contração imediatamente
-        // antes dela dentro da cláusula barra o fechamento:
-        // "conforme a pasta de fotos" e "segundo a lista de
-        // relatórios" são sintagmas nominais com determinante
-        // (F1-residual10). Advérbio antes da cabeça ("ainda revisa
-        // relatórios") não é artigo e segue fechando. Cabeça de
-        // morfologia verbal inequívoca não sofre a guarda.
-        let preceded_by_article = head > start && is_determiner_token(&segment.tokens[head - 1]);
+        // cabeça homógrafa, a varredura à esquerda barra o
+        // fechamento quando um determinante (artigo/contração,
+        // demonstrativo, possessivo ou quantificador) aparece
+        // antes de substantivo de conteúdo com ≥3 letras:
+        // "conforme a pasta de fotos", "a nova pasta de fotos",
+        // "a pasta nova de fotos" e "conforme sua pasta de
+        // fotos" são sintagmas nominais com determinante
+        // (F1-residual10/11). Advérbio antes da cabeça ("ainda
+        // revisa relatórios") e sujeito nominal de conteúdo ("a
+        // equipe revisa relatórios") não barram e seguem
+        // fechando. Cabeça de morfologia verbal inequívoca não
+        // sofre a guarda.
+        let barred_by_determiner = determiner_bars_homograph_head(segment, start, head);
         let governs_occurrence = occurrences.iter().any(|occurrence| {
             occurrence.segment == segment_index
                 && occurrence.start >= head
                 && occurrence.start < end
                 && occurrence.end > head + 1
         });
-        if governs_occurrence && (unambiguous_head || !preceded_by_article) {
+        if governs_occurrence && (unambiguous_head || !barred_by_determiner) {
             return true;
         }
         // Complementos 2/3 desligados para cabeça homógrafa
@@ -3163,6 +3448,140 @@ mod recommendation_tests {
             "Não, rotina de entrega, analisa imagens",
             "Não, forma de documento, analisa imagens",
             "Não, regra com exceção, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn inciso_nominal_com_adjetivo_ou_possessivo_nao_vira_predicado() {
+        // F1-residual11 (reauditoria 8): a guarda de determinante
+        // do complemento 1 só olhava o token imediatamente
+        // anterior à cabeça, e o sintagma nominal natural com
+        // determinante + adjetivo interveniente ou pós-posto, ou
+        // com possessivo/quantificador, invertia a negação em
+        // 17 de 18 frases ("conforme a nova pasta de fotos",
+        // "segundo a referida lista de relatórios", "conforme
+        // sua pasta de fotos", "conforme cada pasta de fotos" →
+        // VL com `uncertain=false`). A varredura à esquerda até
+        // o determinante antes de substantivo de conteúdo com
+        // ≥3 letras (adjetivo, particípio, advérbio curto e
+        // cabeça homógrafa transparentes) e os possessivos/
+        // quantificadores em `FUNCTION_TOKENS` fecham a
+        // subclasse: nenhum sinal visual é declarado contra a
+        // negação explícita. O resíduo nu sem determinante
+        // ("pasta de fotos") segue limite da issue #172, sem
+        // teste afirmando a inversão como comportamento
+        // desejado.
+        for responsibilities in [
+            // F3 — adjetivo interveniente ou pós-posto.
+            "Não, conforme a nova pasta de fotos, analisa imagens",
+            "Não, conforme a pasta nova de fotos, analisa imagens",
+            "Não, conforme a mesma pasta de fotos, analisa imagens",
+            "Não, conforme a própria pasta de fotos, analisa imagens",
+            "Não, segundo a referida lista de relatórios, analisa imagens",
+            "Não, na antiga pasta de fotos, analisa imagens",
+            "Não, conforme a pasta antiga de fotos, analisa imagens",
+            "Não, segundo a lista citada de relatórios, analisa imagens",
+            "Não, conforme a última lista de relatórios, analisa imagens",
+            "Não, conforme a nova pasta de fotos do setor, analisa imagens",
+            "Não, conforme a lista atual de relatórios, analisa imagens",
+            // F4 — possessivo ou quantificador como determinante.
+            "Não, conforme sua pasta de fotos, analisa imagens",
+            "Não, segundo sua lista de relatórios, analisa imagens",
+            "Não, conforme nossa pasta de fotos, analisa imagens",
+            "Não, conforme cada pasta de fotos, analisa imagens",
+            "Não, conforme outra pasta de fotos, analisa imagens",
+            "Não, conforme toda pasta de fotos, analisa imagens",
+            "Não, conforme qualquer pasta de fotos, analisa imagens",
+            // F6 — sondas de alargamento: advérbio curto e
+            // particípio entre o determinante e a cabeça.
+            "Não, conforme a já citada pasta de fotos, analisa imagens",
+            "Não, segundo a já referida lista de relatórios, analisa imagens",
+            "Não, segundo a acima citada lista de relatórios, analisa imagens",
+            // Paradigmas vizinhos da mesma classe fechada.
+            "Não, conforme nenhuma pasta de fotos, analisa imagens",
+            "Não, conforme qualquer lista de relatórios, analisa imagens",
+            "Não, conforme essa nova pasta de fotos, analisa imagens",
+            "Não, nessa antiga lista de relatórios, analisa imagens",
+            "Não, conforme meu arquivo de fotos, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn sujeito_nominal_de_conteudo_continua_casando_e_sujeito_em_a_vira_falso_negativo_seguro() {
+        // Sobreviventes da varredura G4b (reauditoria 8): o
+        // substantivo de conteúdo com ≥3 letras é a fronteira
+        // da varredura, então sujeito nominal de conteúdo com
+        // verbo retomado segue fechando o predicado pelo
+        // complemento 1, e o inciso com determinante seguido de
+        // predicado retomado segue consumindo a negação.
+        for responsibilities in [
+            "Não, a equipe revisa relatórios, analisa imagens",
+            "Não, sua equipe revisa relatórios, analisa imagens",
+            "Não, a equipe nova revisa relatórios, analisa imagens",
+            "Não, a nova equipe revisa relatórios, analisa imagens",
+            "Não, a equipe cuida de fotos, analisa imagens",
+            "Não, já revisa relatórios, analisa imagens",
+            "Não, conforme a pasta de fotos, revisa relatórios, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(!recommendation.uncertain);
+        }
+
+        // Custo seguro novo da varredura, medido na reauditoria
+        // 8: sujeito nominal em -a com verbo retomado ("a
+        // funcionária revisa relatórios") é homógrafo e
+        // transparente na varredura, o artigo barra a cabeça e
+        // a cláusula vira falso negativo seguro — tier padrão,
+        // incerteza declarada e nenhum sinal visual afirmado
+        // contra o texto. É direção segura, nunca inversão; a
+        // restauração desse sujeito é o desenho de cabeça da
+        // issue #172.
+        for responsibilities in [
+            "Não, a funcionária revisa relatórios, analisa imagens",
+            "Não, a funcionária cuida de fotos, analisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));

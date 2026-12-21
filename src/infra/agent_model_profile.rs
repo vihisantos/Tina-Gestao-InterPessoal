@@ -1310,6 +1310,45 @@ fn head_has_unambiguous_verbal_morphology(token: &str) -> bool {
 /// determinante no caminho (fragmento nu, "pasta de fotos"), a
 /// varredura não barra: esse resíduo segue como limite
 /// documentado da #172.
+///
+/// Transparência adjetival na fronteira (F1-residual12 da
+/// reauditoria 9, desenho G5 testado por execução na
+/// auditoria): o adjetivo pré-posto comum em -e ("seguinte",
+/// "presente", "grande"), em -o ("novo", "antigo"), em -or
+/// ("anterior", "maior"), em -il ("fácil"), em -es
+/// ("simples"), em -um ("comum") e em -im ("ruim"), e o
+/// advérbio em -mente antes de particípio ("recentemente
+/// criada"), são substantivos de conteúdo pela definição de
+/// `is_content_noun` e encerravam a varredura antes de ela
+/// alcançar o determinante: "conforme a seguinte lista de
+/// relatórios", "conforme a grande pasta de fotos" e
+/// "conforme o novo sistema de fotos" invertiam em 28 de 28
+/// frases de falsificação. Na fronteira, token com essas
+/// terminações é transparente e a varredura segue até o
+/// determinante. As exceções preservam os sujeitos
+/// documentados: "equipe" e "time" em -e e os sujeitos em
+/// -ção ("direção", "coordenação", "gestão", normalizados
+/// para "direcao"/"coordenacao"/"gestao") fora da
+/// transparência em -o seguem encerrando a varredura. O custo
+/// medido novo é o sujeito com artigo em -or/-nte/-o ("o
+/// setor revisa relatórios", "o gerente revisa relatórios",
+/// "o diretor revisa relatórios", "o grupo revisa
+/// relatórios") virar falso negativo seguro com incerteza
+/// declarada — mesma família do custo do sujeito em -a,
+/// restauração no desenho de cabeça da issue #172. Sem
+/// artigo, o sujeito segue fechando ("grupo revisa
+/// relatórios" em início de cláusula não encontra
+/// determinante na varredura).
+fn is_adjectival_transparent_at_boundary(token: &str) -> bool {
+    (token.ends_with('e') && token != "equipe" && token != "time")
+        || (token.ends_with('o') && !token.ends_with("ao"))
+        || token.ends_with("or")
+        || token.ends_with("il")
+        || token.ends_with("es")
+        || token.ends_with("um")
+        || token.ends_with("im")
+}
+
 fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: usize) -> bool {
     for index in (start..head).rev() {
         let token = segment.tokens[index].as_str();
@@ -1321,8 +1360,15 @@ fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: us
         // houver, pertence ao sintagma desse substantivo
         // (sujeito nominal), não ao da cabeça. Qualquer outro
         // token (adjetivo, particípio, advérbio curto, cabeça
-        // homógrafa, token funcional) é transparente.
-        if is_content_noun(token) && token.chars().count() >= 3 {
+        // homógrafa, token funcional) é transparente. O
+        // adjetivo pré-posto em -e/-o/-or/-il/-es/-um/-im e o
+        // advérbio em -mente também são transparentes aqui
+        // (F1-residual12), com "equipe"/"time" e os sujeitos
+        // em -ção preservados como fronteira.
+        if is_content_noun(token)
+            && token.chars().count() >= 3
+            && !is_adjectival_transparent_at_boundary(token)
+        {
             return false;
         }
     }
@@ -1351,30 +1397,39 @@ fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: us
 ///
 /// Estreitamento seguro contra cabeça nominal homógrafa
 /// (F1-residual9 da reauditoria 6, F1-residual10 da reauditoria
-/// 7 e F1-residual11 da reauditoria 8): substantivo terminado
-/// em "a" imita verbo de 3ª pessoa, e nem o sufixo nem o
-/// número do complemento distinguem objeto verbal de genitivo
-/// nominal — "forma de documentos" imita "organiza
-/// documentos" como "forma de trabalho" imitava "trabalha com
-/// textos". Por isso, cabeça homógrafa (sem morfologia verbal
-/// inequívoca) só fecha predicado pelo complemento 1, a
-/// ocorrência governada, e só quando a varredura à esquerda
-/// não encontra determinante antes de substantivo de conteúdo
-/// com ≥3 letras (`determiner_bars_homograph_head`):
-/// "conforme a pasta de fotos", "na data de pagamentos", "a
-/// nova pasta de fotos", "a pasta nova de fotos" e "conforme
-/// sua pasta de fotos" são sintagmas nominais com
+/// 7, F1-residual11 da reauditoria 8 e F1-residual12 da
+/// reauditoria 9): substantivo terminado em "a" imita verbo
+/// de 3ª pessoa, e nem o sufixo nem o número do complemento
+/// distinguem objeto verbal de genitivo nominal — "forma de
+/// documentos" imita "organiza documentos" como "forma de
+/// trabalho" imitava "trabalha com textos". Por isso, cabeça
+/// homógrafa (sem morfologia verbal inequívoca) só fecha
+/// predicado pelo complemento 1, a ocorrência governada, e só
+/// quando a varredura à esquerda não encontra determinante
+/// antes da fronteira de substantivo de conteúdo com ≥3
+/// letras (`determiner_bars_homograph_head`, com
+/// transparência adjetival em -e/-o/-or/-il/-es/-um/-im e
+/// -mente desde o F1-residual12): "conforme a pasta de
+/// fotos", "na data de pagamentos", "a nova pasta de fotos",
+/// "a pasta nova de fotos", "conforme sua pasta de fotos",
+/// "conforme a seguinte lista de relatórios" e "conforme o
+/// novo sistema de fotos" são sintagmas nominais com
 /// determinante, não predicados, enquanto o sujeito nominal
-/// de conteúdo ("a equipe revisa relatórios") segue fechando.
-/// Os complementos 2/3 ficam só para cabeça de morfologia
-/// verbal inequívoca (cópulas e -ou/-am/-aram/-eram/-iram/-iu);
-/// cabeça em -em segue sem fechar por 2/3. O custo medido é
-/// falso negativo seguro com incerteza declarada nos guardas
-/// que só fechavam por 2/3 ("trabalha com textos", "organiza
-/// documentos", "convida clientes") e no sujeito nominal em
-/// -a ("a funcionária revisa relatórios") — direção segura,
-/// nunca inversão. Restaurar esses guardas e fechar o resíduo
-/// nu de ocorrência ("pasta de fotos" sem determinante) exige
+/// de fronteira ("a equipe revisa relatórios", "o time
+/// revisa relatórios", "a direção revisa relatórios") segue
+/// fechando. Os complementos 2/3 ficam só para cabeça de
+/// morfologia verbal inequívoca (cópulas e
+/// -ou/-am/-aram/-eram/-iram/-iu); cabeça em -em segue sem
+/// fechar por 2/3. O custo medido é falso negativo seguro
+/// com incerteza declarada nos guardas que só fechavam por
+/// 2/3 ("trabalha com textos", "organiza documentos",
+/// "convida clientes"), no sujeito nominal em -a ("a
+/// funcionária revisa relatórios") e no sujeito com artigo
+/// em -or/-nte/-o ("o setor revisa relatórios", "o gerente
+/// revisa relatórios", "o diretor revisa relatórios", "o
+/// grupo revisa relatórios") — direção segura, nunca
+/// inversão. Restaurar esses guardas e fechar o resíduo nu
+/// de ocorrência ("pasta de fotos" sem determinante) exige
 /// desenho de cabeça verbal (léxico de verbos de cargo),
 /// follow-up registrado na issue #172.
 ///
@@ -1418,15 +1473,19 @@ fn clause_has_finite_predicate_head(
         // cabeça homógrafa, a varredura à esquerda barra o
         // fechamento quando um determinante (artigo/contração,
         // demonstrativo, possessivo ou quantificador) aparece
-        // antes de substantivo de conteúdo com ≥3 letras:
-        // "conforme a pasta de fotos", "a nova pasta de fotos",
-        // "a pasta nova de fotos" e "conforme sua pasta de
-        // fotos" são sintagmas nominais com determinante
-        // (F1-residual10/11). Advérbio antes da cabeça ("ainda
-        // revisa relatórios") e sujeito nominal de conteúdo ("a
-        // equipe revisa relatórios") não barram e seguem
-        // fechando. Cabeça de morfologia verbal inequívoca não
-        // sofre a guarda.
+        // antes da fronteira de substantivo de conteúdo com ≥3
+        // letras (com transparência adjetival em
+        // -e/-o/-or/-il/-es/-um/-im e -mente): "conforme a pasta
+        // de fotos", "a nova pasta de fotos", "a pasta nova de
+        // fotos", "conforme sua pasta de fotos", "conforme a
+        // seguinte lista de relatórios" e "conforme o novo
+        // sistema de fotos" são sintagmas nominais com
+        // determinante (F1-residual10/11/12). Advérbio antes da
+        // cabeça ("ainda revisa relatórios") e sujeito nominal
+        // de fronteira ("a equipe revisa relatórios", "o time
+        // revisa relatórios") não barram e seguem fechando.
+        // Cabeça de morfologia verbal inequívoca não sofre a
+        // guarda.
         let barred_by_determiner = determiner_bars_homograph_head(segment, start, head);
         let governs_occurrence = occurrences.iter().any(|occurrence| {
             occurrence.segment == segment_index
@@ -3582,6 +3641,178 @@ mod recommendation_tests {
         for responsibilities in [
             "Não, a funcionária revisa relatórios, analisa imagens",
             "Não, a funcionária cuida de fotos, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn inciso_nominal_com_adjetivo_preposto_em_e_o_or_nao_vira_predicado() {
+        // F1-residual12 (reauditoria 9): a fronteira da
+        // varredura de determinante parava no adjetivo
+        // pré-posto em -e/-o/-or/-il/-es/-um/-im (e no
+        // advérbio em -mente antes de particípio), tratado
+        // como substantivo de conteúdo, e nunca alcançava o
+        // determinante: "conforme a seguinte lista de
+        // relatórios", "conforme a presente lista de
+        // relatórios", "conforme a grande pasta de fotos" e
+        // "conforme o novo sistema de fotos" invertiam em 28
+        // de 28 frases, mais as sondas masculinas e aninhadas.
+        // A transparência adjetival na fronteira
+        // (`is_adjectival_transparent_at_boundary`, desenho G5
+        // testado por execução na auditoria) fecha a
+        // subclasse: nenhum sinal visual é declarado contra a
+        // negação explícita. O resíduo nu sem determinante
+        // ("pasta de fotos") segue limite da issue #172, sem
+        // teste afirmando a inversão como comportamento
+        // desejado.
+        for responsibilities in [
+            // Grupo C — adjetivo pré-posto em -e/-or/-il/-es e
+            // advérbio em -mente antes de particípio.
+            "Não, conforme a seguinte lista de relatórios, analisa imagens",
+            "Não, conforme a seguinte pasta de fotos, analisa imagens",
+            "Não, conforme a presente lista de relatórios, analisa imagens",
+            "Não, conforme a grande pasta de fotos, analisa imagens",
+            "Não, conforme a recente lista de relatórios, analisa imagens",
+            "Não, conforme a permanente lista de relatórios, analisa imagens",
+            "Não, conforme a corrente pasta de fotos, analisa imagens",
+            "Não, conforme a vigente lista de relatórios, analisa imagens",
+            "Não, conforme a correspondente pasta de fotos, analisa imagens",
+            "Não, conforme a importante lista de relatórios, analisa imagens",
+            "Não, conforme a anterior lista de relatórios, analisa imagens",
+            "Não, conforme a maior pasta de fotos, analisa imagens",
+            "Não, conforme a menor lista de relatórios, analisa imagens",
+            "Não, conforme a melhor lista de relatórios, analisa imagens",
+            "Não, conforme a simples pasta de fotos, analisa imagens",
+            "Não, conforme a fácil lista de relatórios, analisa imagens",
+            "Não, conforme a recentemente criada pasta de fotos, analisa imagens",
+            "Não, conforme a anteriormente citada lista de relatórios, analisa imagens",
+            "Não, conforme a muito grande pasta de fotos, analisa imagens",
+            "Não, conforme cada grande pasta de fotos, analisa imagens",
+            "Não, conforme sua seguinte lista de relatórios, analisa imagens",
+            "Não, conforme essa presente lista de relatórios, analisa imagens",
+            "Não, conforme a grande origem de fotos, analisa imagens",
+            "Não, conforme a seguinte forma de fotos, analisa imagens",
+            "Não, conforme a seguinte pasta e lista de relatórios, analisa imagens",
+            "Não, conforme a pasta e a seguinte lista de relatórios, analisa imagens",
+            "Não, conforme a seguinte lista de imagens, analisa imagens",
+            "Não, conforme a presente pasta de fotos, analisa imagens",
+            // Sondas masculinas e vizinhas — adjetivo em -o,
+            // -um e -e fora de -nte.
+            "Não, conforme o novo sistema de fotos, analisa imagens",
+            "Não, conforme o antigo sistema de relatórios, analisa imagens",
+            "Não, conforme o novo programa de fotos, analisa imagens",
+            "Não, conforme o grande sistema de fotos, analisa imagens",
+            "Não, conforme o seguinte sistema de fotos, analisa imagens",
+            "Não, conforme seu novo sistema de fotos, analisa imagens",
+            "Não, conforme a comum lista de relatórios, analisa imagens",
+            "Não, conforme a breve lista de relatórios, analisa imagens",
+            "Não, conforme a livre pasta de fotos, analisa imagens",
+            // Sondas aninhadas — genitivo com adjetivo
+            // pré-posto e o adjetivo em -im.
+            "Não, conforme a lista de relatórios da seguinte pasta de fotos, analisa imagens",
+            "Não, conforme a pasta de fotos da seguinte lista de relatórios, analisa imagens",
+            "Não, conforme a ruim lista de relatórios, analisa imagens",
+            "Não, conforme a seguinte lista de relatórios da pasta de fotos, analisa imagens",
+            // Variantes da mesma classe: adjetivo empilhado e
+            // advérbio em -mente com outro particípio.
+            "Não, conforme o novo grande sistema de fotos, analisa imagens",
+            "Não, conforme a anteriormente referida pasta de fotos, analisa imagens",
+            "Não, segundo a presente pasta de fotos, analisa imagens",
+            "Não, conforme a seguinte caixa de fotos, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn sujeito_equipe_time_e_sufixo_ao_continuam_casando_e_sujeito_em_or_nte_o_vira_falso_negativo_seguro(
+    ) {
+        // Guardas da transparência adjetival (reauditoria 9):
+        // "equipe" e "time" em -e e os sujeitos em -ção
+        // ("direção", "coordenação", "gestão") são fronteira
+        // da varredura e seguem fechando o predicado pelo
+        // complemento 1, inclusive com adjetivo antes ou
+        // depois do sujeito. O inciso com adjetivo pré-posto
+        // seguido de predicado retomado segue consumindo a
+        // negação, e o sujeito em -o sem artigo segue
+        // fechando, porque a varredura não encontra
+        // determinante.
+        for responsibilities in [
+            "Não, a equipe revisa relatórios, analisa imagens",
+            "Não, sua equipe revisa relatórios, analisa imagens",
+            "Não, a nova equipe revisa relatórios, analisa imagens",
+            "Não, a grande equipe revisa relatórios, analisa imagens",
+            "Não, a equipe grande revisa relatórios, analisa imagens",
+            "Não, a equipe nova revisa relatórios, analisa imagens",
+            "Não, a equipe cuida de fotos, analisa imagens",
+            "Não, o time revisa relatórios, analisa imagens",
+            "Não, a direção revisa relatórios, analisa imagens",
+            "Não, a coordenação revisa relatórios, analisa imagens",
+            "Não, a gestão revisa relatórios, analisa imagens",
+            "Não, grupo revisa relatórios, analisa imagens",
+            "Não, conforme a seguinte lista de relatórios, revisa relatórios, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(!recommendation.uncertain);
+        }
+
+        // Custo seguro novo da transparência adjetival,
+        // medido na reauditoria 9: sujeito com artigo em
+        // -or/-nte/-o ("o setor revisa relatórios", "o
+        // gerente revisa relatórios", "o diretor revisa
+        // relatórios", "o grupo revisa relatórios") é
+        // transparente na fronteira, o artigo barra a cabeça
+        // e a cláusula vira falso negativo seguro — tier
+        // padrão, incerteza declarada e nenhum sinal visual
+        // afirmado contra o texto. É direção segura, nunca
+        // inversão, mesma família do custo do sujeito em -a;
+        // a restauração desses sujeitos é o desenho de
+        // cabeça da issue #172.
+        for responsibilities in [
+            "Não, o setor revisa relatórios, analisa imagens",
+            "Não, o gerente revisa relatórios, analisa imagens",
+            "Não, o diretor revisa relatórios, analisa imagens",
+            "Não, o grupo revisa relatórios, analisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));

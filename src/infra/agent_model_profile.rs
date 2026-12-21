@@ -637,8 +637,9 @@ const POSTPOSED_NEGATION_TOKENS: &[&str] = &["nao", "nunca", "jamais"];
 const FUNCTION_TOKENS: &[&str] = &[
     "e", "nem", "ou", "o", "a", "os", "as", "um", "uma", "uns", "umas", "de", "do", "da", "dos",
     "das", "em", "no", "na", "nos", "nas", "com", "por", "pelo", "pela", "pelos", "pelas", "para",
-    "pra", "ao", "aos", "que", "como", "se", "lhe", "lhes", "seu", "sua", "seus", "suas", "este",
-    "esta", "esse", "essa", "isso", "isto",
+    "pra", "ao", "aos", "num", "numa", "nuns", "numas", "dum", "duma", "duns", "dumas", "que",
+    "como", "se", "lhe", "lhes", "seu", "sua", "seus", "suas", "este", "esta", "esse", "essa",
+    "isso", "isto",
 ];
 
 /// Formas do verbo ser/estar que a heurística de sufixo não cobre.
@@ -794,18 +795,30 @@ const IRREGULAR_PARTICIPLE_TOKENS: &[&str] = &[
 /// por morfologia — base, "d"+base e "n"+base — impede que um
 /// demonstrativo contraído pareça verbo finito pelo sufixo "a"
 /// (F1-residual7 da reauditoria 5).
+const DEMONSTRATIVE_BASE_TOKENS: &[&str] = &[
+    "esse", "essa", "esses", "essas", "este", "esta", "estes", "estas", "aquele", "aquela",
+    "aqueles", "aquelas", "isso", "isto", "aquilo",
+];
+
 fn is_demonstrative_token(token: &str) -> bool {
-    const BASES: &[&str] = &[
-        "esse", "essa", "esses", "essas", "este", "esta", "estes", "estas", "aquele", "aquela",
-        "aqueles", "aquelas", "isso", "isto", "aquilo",
-    ];
-    BASES.contains(&token)
+    DEMONSTRATIVE_BASE_TOKENS.contains(&token)
         || token
             .strip_prefix('d')
-            .is_some_and(|base| BASES.contains(&base))
+            .is_some_and(|base| DEMONSTRATIVE_BASE_TOKENS.contains(&base))
         || token
             .strip_prefix('n')
-            .is_some_and(|base| BASES.contains(&base))
+            .is_some_and(|base| DEMONSTRATIVE_BASE_TOKENS.contains(&base))
+}
+
+/// Demonstrativo como determinante, nu ou contraído com
+/// preposição ("essa pasta de fotos", "nessa pasta de fotos"):
+/// cabeça homógrafa depois dele é nominal, como depois de
+/// artigo. O custo seguro é o sujeito pronominal demonstrativo
+/// ("essa revisa relatórios") virar falso negativo com
+/// incerteza declarada, nunca inversão; a cópula "esta" segue
+/// fechando como cabeça inequívoca antes de qualquer guarda.
+fn is_determiner_token(token: &str) -> bool {
+    ARTICLE_OR_CONTRACTION_TOKENS.contains(&token) || is_demonstrative_token(token)
 }
 
 /// Preposições "nuas" que governam complemento verbal ("trabalha
@@ -816,6 +829,24 @@ fn is_demonstrative_token(token: &str) -> bool {
 const BARE_PREPOSITION_TOKENS: &[&str] = &[
     "com", "de", "em", "por", "para", "pra", "sobre", "sob", "entre", "apos", "antes", "durante",
     "desde", "ate",
+];
+
+/// Artigos definidos e indefinidos e suas contrações com "de",
+/// "em", "por" e "a" (classe fechada da gramática; texto já
+/// normalizado, sem acentos — "à"/"às" viram "a"/"as"). Cabeça
+/// homógrafa imediatamente precedida de artigo é cabeça nominal
+/// de sintagma com determinante ("conforme a pasta de fotos",
+/// "na data de pagamentos"), não verbo finito: o complemento 1
+/// não fecha predicado nesse caso (F1-residual10 da reauditoria
+/// 7). O paradigma inclui as contrações plurais e as de "em" com
+/// indefinido ("nas", "pelas", "numa") para a mesma forma natural
+/// não reabrir a inversão só por trocar a contração. Advérbio
+/// antes da cabeça ("ainda revisa relatórios", "sempre revisa
+/// relatórios") não é artigo e não barra o complemento 1.
+const ARTICLE_OR_CONTRACTION_TOKENS: &[&str] = &[
+    "a", "o", "as", "os", "um", "uma", "uns", "umas", "da", "do", "das", "dos", "na", "no", "nas",
+    "nos", "pela", "pelo", "pelas", "pelos", "ao", "aos", "num", "numa", "nuns", "numas", "dum",
+    "duma", "duns", "dumas",
 ];
 
 /// Pronomes indefinidos/neutros: não são objeto nominal de predicado
@@ -1024,18 +1055,6 @@ fn head_has_unambiguous_verbal_morphology(token: &str) -> bool {
                 .any(|suffix| token.ends_with(suffix)))
 }
 
-/// Substantivo de conteúdo no plural genérico ("textos",
-/// "documentos", "clientes", "fotos"): é a forma canônica do
-/// objeto verbal em texto de cargo. O complemento de um sintagma
-/// nominal de inciso vem no singular ou em massa ("forma de
-/// trabalho", "regra de ouro", "data limite"); exigir plural nos
-/// complementos 2/3 de cabeça homógrafa separa objeto verbal de
-/// genitivo/aposição nominal por morfologia de número, sem lista
-/// de palavras (F1-residual9 da reauditoria 6).
-fn is_plural_content_noun(token: &str) -> bool {
-    is_content_noun(token) && token.chars().count() >= 4 && token.ends_with('s')
-}
-
 /// A cláusula `[start, end)` contém um predicado finito completo —
 /// cabeça verbal finita governando um complemento dentro da própria
 /// cláusula? É o teste estrutural que separa predicado retomado de
@@ -1052,23 +1071,32 @@ fn is_plural_content_noun(token: &str) -> bool {
 ///   depois de preposição ("ao analisar relatórios") é adjunto,
 ///   não cabeça;
 /// - complemento governado: ocorrência de termo sinal como objeto
-///   da cabeça ("organiza documentos"), substantivo de conteúdo
+///   da cabeça ("revisa relatórios"), substantivo de conteúdo
 ///   colado ("analisa textos") ou preposição nua + substantivo de
 ///   conteúdo ("trabalha com textos").
 ///
-/// Os complementos 2/3 são estreitados contra cabeça nominal
-/// homógrafa (F1-residual9 da reauditoria 6): substantivo terminado
-/// em "a" imita verbo de 3ª pessoa ("forma de trabalho" imita
-/// "trabalha com textos"), e o sufixo sozinho não distingue. Com
-/// cabeça de morfologia verbal inequívoca ou ocorrência governada
-/// (complemento 1), qualquer substantivo de conteúdo fecha; com
-/// cabeça homógrafa, só fecha substantivo de conteúdo no plural
-/// genérico, a forma canônica do objeto verbal em texto de cargo,
-/// enquanto o genitivo/aposição nominal do inciso vem no singular
-/// ("trabalho", "ouro", "pagamento", "limite"). Objeto singular
-/// de cabeça homógrafa ("organiza documento") vira inciso e cai
-/// no falso negativo seguro com incerteza declarada (família do
-/// F9), nunca em inversão.
+/// Estreitamento seguro contra cabeça nominal homógrafa
+/// (F1-residual9 da reauditoria 6 e F1-residual10 da reauditoria
+/// 7): substantivo terminado em "a" imita verbo de 3ª pessoa, e
+/// nem o sufixo nem o número do complemento distinguem objeto
+/// verbal de genitivo nominal — "forma de documentos" imita
+/// "organiza documentos" como "forma de trabalho" imitava
+/// "trabalha com textos". Por isso, cabeça homógrafa (sem
+/// morfologia verbal inequívoca) só fecha predicado pelo
+/// complemento 1, a ocorrência governada, e só quando não há
+/// artigo ou contração imediatamente antes dela dentro da
+/// cláusula: "conforme a pasta de fotos" e "na data de
+/// pagamentos" são sintagmas nominais com determinante, não
+/// predicados. Os complementos 2/3 ficam só para cabeça de
+/// morfologia verbal inequívoca (cópulas e
+/// -ou/-am/-aram/-eram/-iram/-iu); cabeça em -em segue sem fechar
+/// por 2/3. O custo medido é falso negativo seguro com incerteza
+/// declarada nos guardas que só fechavam por 2/3 ("trabalha com
+/// textos", "organiza documentos", "convida clientes") — direção
+/// segura, nunca inversão. Restaurar esses guardas e fechar o
+/// resíduo nu de ocorrência ("pasta de fotos" sem artigo) exige
+/// desenho de cabeça verbal (léxico de verbos de cargo), follow-up
+/// registrado na issue #172.
 ///
 /// "regra geral", "dessa forma", "nessa hipótese", "data a
 /// urgência" e "agora" não têm cabeça com complemento: são inciso
@@ -1103,36 +1131,44 @@ fn clause_has_finite_predicate_head(
         if infinitive && head > start {
             return false;
         }
+        let unambiguous_head = head_has_unambiguous_verbal_morphology(token);
         // Complemento 1: ocorrência de termo sinal governada pela
         // cabeça — objeto depois dela ou frase que a inclui com o
-        // objeto ("organizar documentos").
+        // objeto ("revisa relatórios", "organiza a agenda"). Para
+        // cabeça homógrafa, artigo ou contração imediatamente
+        // antes dela dentro da cláusula barra o fechamento:
+        // "conforme a pasta de fotos" e "segundo a lista de
+        // relatórios" são sintagmas nominais com determinante
+        // (F1-residual10). Advérbio antes da cabeça ("ainda revisa
+        // relatórios") não é artigo e segue fechando. Cabeça de
+        // morfologia verbal inequívoca não sofre a guarda.
+        let preceded_by_article = head > start && is_determiner_token(&segment.tokens[head - 1]);
         let governs_occurrence = occurrences.iter().any(|occurrence| {
             occurrence.segment == segment_index
                 && occurrence.start >= head
                 && occurrence.start < end
                 && occurrence.end > head + 1
         });
-        if governs_occurrence {
+        if governs_occurrence && (unambiguous_head || !preceded_by_article) {
             return true;
         }
-        // Complementos 2/3 estreitados contra cabeça nominal
-        // homógrafa (F1-residual9): cabeça inequívoca fecha com
-        // qualquer substantivo de conteúdo; cabeça homógrafa
-        // ("forma", "regra", "data") só fecha com plural genérico,
-        // a forma do objeto verbal, e não com o singular do
-        // genitivo/aposição nominal ("forma de trabalho"). Cabeça
-        // em -em nunca fecha por aqui: -em sozinho não é verbo
-        // finito genuíno (mesma leitura de `cluster_path_blocked`)
-        // e substantivos comerciais em -em ("origem", "margem")
-        // são cabeças nominais plausíveis de inciso.
-        let unambiguous_head = head_has_unambiguous_verbal_morphology(token);
-        let closes_with_content = |candidate: &str| {
-            if unambiguous_head {
-                is_content_noun(candidate)
-            } else {
-                !token.ends_with("em") && is_plural_content_noun(candidate)
-            }
-        };
+        // Complementos 2/3 desligados para cabeça homógrafa
+        // (F1-residual10): o plural genérico do complemento não
+        // separa objeto verbal de genitivo nominal ("forma de
+        // documentos" imita "organiza documentos"), então só
+        // cabeça de morfologia verbal inequívoca fecha por objeto
+        // colado ou preposição nua + conteúdo. Cabeça em -em
+        // também segue sem fechar por aqui: -em sozinho não é
+        // verbo finito genuíno (mesma leitura de
+        // `cluster_path_blocked`) e substantivos comerciais em
+        // -em ("origem", "margem") são cabeças nominais plausíveis
+        // de inciso. Guardas de cabeça homógrafa que só fechavam
+        // por 2/3 viram falso negativo seguro com incerteza
+        // declarada; a restauração é o follow-up da issue #172.
+        if !unambiguous_head {
+            return false;
+        }
+        let closes_with_content = |candidate: &str| is_content_noun(candidate);
         // Complemento 2: objeto direto colado ("analisa textos").
         // Artigo no caminho não conta ("data a urgência" é sintagma
         // nominal de inciso, não predicado).
@@ -1140,7 +1176,7 @@ fn clause_has_finite_predicate_head(
             return true;
         }
         // Complemento 3: preposição nua + substantivo de conteúdo
-        // ("trabalha com textos", "cuida de fotos"), pulando
+        // ("trabalhou com textos", cabeça inequívoca), pulando
         // artigos entre a preposição e o substantivo.
         if head + 1 < end && BARE_PREPOSITION_TOKENS.contains(&segment.tokens[head + 1].as_str()) {
             return (head + 2..end)
@@ -1224,22 +1260,22 @@ struct TermOccurrence {
 /// abertura ("regra geral", "dessa forma", "nessa hipótese", "data
 /// a urgência", "qualquer que seja…") — salvo se contiver um
 /// predicado finito completo, cabeça verbal governando um
-/// complemento dentro da cláusula ("trabalha com textos",
-/// "organiza documentos", "revisa relatórios que chegam"): nesse
+/// complemento dentro da cláusula ("revisa relatórios",
+/// "cuida de fotos", "revisa relatórios que chegam"): nesse
 /// caso é o predicado retomado e consome o escopo. A decisão não
 /// depende mais do sufixo da palavra de abertura, que classificava
 /// demonstrativos e adverbiais em "a" como verbo e invertia a
 /// negação (F1-residual7). Cláusulas seguintes passam pelo mesmo
 /// teste, preservando o predicado retomado depois de um inciso
-/// ("Não, em hipótese alguma, organiza documentos, analisa
+/// ("Não, em hipótese alguma, revisa relatórios, analisa
 /// imagens"). Depois que um verbo ou termo consumiu o escopo fora
 /// de inciso, a vírgula seguinte abre predicado ou lista, não
 /// inciso. Sem a vírgula de abertura, o texto antes da vírgula de
 /// fechamento recebe o mesmo tratamento quando também não contém
 /// predicado finito completo ("Não regra geral, analisa imagens",
 /// "Não qualquer que seja a situação, analisa imagens"); com
-/// predicado completo, consome ("Não trabalha com textos, analisa
-/// imagens", "não se trabalha com textos, analisa imagens").
+/// predicado completo, consome ("Não revisa relatórios, analisa
+/// imagens", "não se revisa relatórios, analisa imagens").
 ///
 /// Tokens dentro de um inciso não contam como consumo para a quebra
 /// de predicado: substantivos de inciso como "circunstância",
@@ -2524,10 +2560,14 @@ mod recommendation_tests {
     fn positivos_apos_inciso_e_predicado_novo_continuam_casando() {
         // Guardas do F1-residual2: excluir o inciso do consumo não
         // pode derrubar predicado novo real depois do inciso nem o
-        // positivo sem inciso.
+        // positivo sem inciso. As frases usam predicado retomado
+        // por ocorrência governada (complemento 1), que sobrevive
+        // ao estreitamento do F1-residual10; as variantes com
+        // "trabalha com textos" viraram falso negativo seguro e
+        // estão no teste próprio, com follow-up na issue #172.
         for responsibilities in [
-            "Não trabalha com textos, analisa imagens",
-            "Não, em hipótese alguma, trabalha com textos, analisa imagens",
+            "Não revisa relatórios, analisa imagens",
+            "Não, em hipótese alguma, revisa relatórios, analisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
@@ -2632,13 +2672,19 @@ mod recommendation_tests {
 
     #[test]
     fn guardas_do_redesenho_de_inciso_continuam_casando() {
-        // Guardas da regra posicional: cláusula com finito estrito
-        // não vira inciso e o predicado retomado continua consumindo.
+        // Guardas da regra posicional: cláusula com predicado
+        // finito completo não vira inciso e o predicado retomado
+        // continua consumindo. Sobrevivem ao estreitamento do
+        // F1-residual10 os predicados por ocorrência governada e
+        // o consumo verbal anterior à abertura do inciso ("Não
+        // trabalha com textos, qualquer que seja o caso, ...": o
+        // verbo antes da vírgula já consumiu o escopo, então a
+        // cláusula seguinte não abre inciso).
         for responsibilities in [
-            "Não, trabalha com textos, analisa imagens",
-            "Não, em hipótese alguma, organiza documentos, analisa imagens",
+            "Não, revisa relatórios, analisa imagens",
+            "Não, em hipótese alguma, cuida de fotos, analisa imagens",
             "Não trabalha com textos, qualquer que seja o caso, analisa imagens",
-            "Não, qualquer que seja o caso, organiza documentos, analisa imagens",
+            "Não, qualquer que seja o caso, revisa relatórios, analisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
@@ -2877,13 +2923,16 @@ mod recommendation_tests {
     fn predicado_retomado_com_relativa_continua_casando() {
         // F8 (reauditoria 5): relativa dentro do predicado retomado
         // não pode transformar a cláusula em inciso; a cabeça já
-        // governou o complemento antes do "que".
+        // governou o complemento antes do "que". As frases usam
+        // ocorrência governada ou cabeça inequívoca, que
+        // sobrevivem ao estreitamento do F1-residual10; as
+        // variantes de cabeça homógrafa com complemento 2/3
+        // ("analisa textos que chegam") viraram falso negativo
+        // seguro no teste próprio (follow-up na issue #172).
         for responsibilities in [
-            "Não, organiza documentos, analisa imagens",
-            "Não, trabalha com textos que chegam, analisa imagens",
-            "Não, organiza documentos que chegam, analisa imagens",
             "Não, revisa relatórios que chegam, analisa imagens",
-            "Não, analisa textos que chegam, revisa imagens",
+            "Não, cuida de fotos que chegam, analisa imagens",
+            "Não, organizou documentos que chegam, analisa imagens",
             "Não, qualquer que seja o caso, revisa relatórios que chegam, analisa imagens",
         ] {
             let recommendation =
@@ -2985,21 +3034,27 @@ mod recommendation_tests {
     }
 
     #[test]
-    fn predicado_retomado_com_objeto_plural_ou_cabeca_inequivoca_continua_casando() {
-        // Guardas do estreitamento do F1-residual9: objeto no
-        // plural genérico fecha predicado de cabeça homógrafa, e
-        // cabeça de morfologia verbal inequívoca fecha até com
-        // objeto singular.
+    fn predicado_retomado_por_ocorrencia_ou_cabeca_inequivoca_continua_casando() {
+        // Guardas sobreviventes do estreitamento do
+        // F1-residual10 (reauditoria 7): cabeça homógrafa fecha
+        // predicado pela ocorrência governada (complemento 1,
+        // "revisa relatórios", "cuida de fotos", "organiza a
+        // agenda"), inclusive com advérbio antes da cabeça
+        // ("ainda revisa relatórios" — advérbio não é artigo);
+        // cabeça de morfologia verbal inequívoca segue fechando
+        // pelos complementos 2/3, até com objeto singular
+        // ("organizou documento", "trabalhou com textos").
         for responsibilities in [
-            "Não, trabalha com textos, analisa imagens",
-            "Não, organiza documentos, analisa imagens",
             "Não, revisa relatórios, analisa imagens",
-            "Não, analisa textos que chegam, revisa imagens",
             "Não, cuida de fotos, analisa imagens",
-            "Não, convida clientes, analisa imagens",
-            "Não, duvida de clientes, analisa imagens",
+            "Não, organiza agenda, analisa imagens",
+            "Não, organiza a agenda, analisa imagens",
+            "Não, sempre revisa relatórios, analisa imagens",
+            "Não, ainda revisa relatórios, analisa imagens",
             "Não, organizou documento, analisa imagens",
             "Não, analisou texto, revisa imagens",
+            "Não, trabalhou com textos, analisa imagens",
+            "Não, organizou documentos, analisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
@@ -3012,7 +3067,126 @@ mod recommendation_tests {
     }
 
     #[test]
-    fn positivos_de_contraste_e_predicado_novo_continuam_casando() {
+    fn guardas_de_complemento_2_3_viram_falso_negativo_seguro() {
+        // Custo medido do estreitamento do F1-residual10
+        // (reauditoria 7): guardas de cabeça homógrafa que só
+        // fechavam pelos complementos 2/3 (objeto colado ou
+        // preposição nua + conteúdo) deixam de consumir a negação
+        // e caem no falso negativo seguro — tier padrão com
+        // incerteza declarada e nenhum sinal visual afirmado
+        // contra o texto. É direção segura, nunca inversão. A
+        // restauração desses guardas exige desenho de cabeça
+        // verbal e é o follow-up da issue #172.
+        for responsibilities in [
+            "Não, trabalha com textos, analisa imagens",
+            "Não, organiza documentos, analisa imagens",
+            "Não, analisa textos que chegam, revisa imagens",
+            "Não, convida clientes, analisa imagens",
+            "Não, duvida de clientes, analisa imagens",
+            "Não, cuida de clientes, analisa imagens",
+            "Não trabalha com textos, analisa imagens",
+            "Não, em hipótese alguma, trabalha com textos, analisa imagens",
+            "Não, em hipótese alguma, organiza documentos, analisa imagens",
+            "Não, qualquer que seja o caso, organiza documentos, analisa imagens",
+            "Não, trabalha com textos que chegam, analisa imagens",
+            "Não, organiza documentos que chegam, analisa imagens",
+            "Não, trabalha com textos, costuma analisar imagens",
+            // Família do F9, mesmo destino seguro: objeto singular
+            // ou não nominal de cabeça homógrafa.
+            "Não, organiza material, analisa imagens",
+            "Não, cuida de tudo, analisa imagens",
+            "Não, trabalha com texto, analisa imagens",
+            "Não, convida cliente, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn inciso_nominal_com_complemento_plural_nao_vira_predicado() {
+        // F1-residual10 (reauditoria 7): inciso nominal com
+        // complemento no plural genérico ("data de pagamentos",
+        // "rotina de entregas") imitava objeto verbal pelos
+        // complementos 2/3 e invertia a negação em fraseado
+        // natural de texto de cargo. Com os complementos 2/3
+        // desligados para cabeça homógrafa e a guarda de artigo
+        // no complemento 1, a classe fecha: nenhum sinal visual
+        // é declarado contra a negação explícita. As formas com
+        // artigo/contração e demonstrativo cobrem a guarda do
+        // complemento 1 ("conforme a pasta de fotos", "nessa
+        // pasta de fotos"). O resíduo nu de ocorrência ("pasta
+        // de fotos" sem determinante) segue como limite
+        // documentado do follow-up da issue #172, sem teste
+        // afirmando a inversão como comportamento desejado.
+        for responsibilities in [
+            "Não, na data de pagamentos, analisa imagens",
+            "Não, conforme a rotina de entregas, analisa imagens",
+            "Não, conforme a lista de documentos, analisa imagens",
+            "Não, segundo a regra de exceções, analisa imagens",
+            "Não, na forma de entregas, analisa imagens",
+            "Não, pela regra com exceções, analisa imagens",
+            "Não, data de pagamentos, analisa imagens",
+            "Não, rotina de entregas, analisa imagens",
+            "Não, regra de exceções, analisa imagens",
+            "Não, forma de entregas, analisa imagens",
+            "Não, lista de documentos, analisa imagens",
+            "Não, sala de reuniões, analisa imagens",
+            "Não, forma de documentos, analisa imagens",
+            "Não data de pagamentos, analisa imagens",
+            "Não, em nenhuma circunstância, data de pagamentos, analisa imagens",
+            "Não, conforme a pasta de fotos, analisa imagens",
+            "Não, segundo a lista de relatórios, analisa imagens",
+            "Não, na pasta de fotos, analisa imagens",
+            "Não, nas pastas de fotos, analisa imagens",
+            "Não, pelas listas de relatórios, analisa imagens",
+            "Não, numa pasta de fotos, analisa imagens",
+            "Não, nessa pasta de fotos, analisa imagens",
+            "Não, essa pasta de fotos, analisa imagens",
+            // Controles singulares do F1-residual9, seguem seguros.
+            "Não, data de pagamento, analisa imagens",
+            "Não, rotina de entrega, analisa imagens",
+            "Não, forma de documento, analisa imagens",
+            "Não, regra com exceção, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn positivos_de_contraste_e_consumo_continuam_casando() {
         // Critério de aceitação do F1-residual: alargar o alcance da
         // negação não pode derrubar os positivos já verdes.
         // Contraste com "mas" preserva o positivo (sonda P3).
@@ -3029,7 +3203,13 @@ mod recommendation_tests {
         );
         assert!(!contrast.uncertain);
 
-        // Vírgula com predicado novo preserva o positivo (sonda P10).
+        // Sonda P10 após o estreitamento do F1-residual10: o
+        // primeiro "analisa textos" é cabeça homógrafa com objeto
+        // colado (complemento 2) e não consome mais a negação,
+        // então a sonda cai no falso negativo seguro — tier
+        // padrão, incerteza declarada e nenhum sinal visual
+        // afirmado. Restaurar o P10 é parte do follow-up de
+        // desenho de cabeça verbal da issue #172.
         let new_predicate = recommend_agent_model(&signals(
             2,
             1,
@@ -3039,9 +3219,13 @@ mod recommendation_tests {
         ));
         assert_eq!(
             new_predicate.recommended_model_id,
-            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+            "nvidia/nemotron-3.5-lightning-30b-a3b"
         );
-        assert!(!new_predicate.uncertain);
+        assert!(new_predicate.uncertain);
+        assert!(!new_predicate
+            .signals_used
+            .iter()
+            .any(|signal| signal.contains("necessidade visual detectados")));
 
         // O primeiro termo consome a negação e o complexo continua
         // positivo (sonda P14).

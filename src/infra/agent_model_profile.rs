@@ -1359,6 +1359,24 @@ fn head_has_unambiguous_verbal_morphology(token: &str) -> bool {
 /// virar falso negativo seguro com incerteza declarada —
 /// mesma família dos custos anteriores, restauração no
 /// desenho de cabeça da issue #172.
+///
+/// Ajuste G6c (F1-residual14 da reauditoria 11, testado por
+/// execução na auditoria): o adjetivo pré-posto "bom" (-om)
+/// e "mau" (-au) encerrava a varredura antes do
+/// determinante ("conforme o bom sistema de fotos"
+/// invertia em 5 frases) e o adjetivo em -eu ("o europeu
+/// sistema de fotos") pelo mesmo mecanismo. -om, -au e -eu
+/// entram na transparência. O custo medido novo é o
+/// sujeito com artigo em -om/-au/-eu ("o europeu revisa
+/// relatórios", "o judeu revisa relatórios", "o cupom
+/// revisa relatórios", "o grau revisa relatórios") virar
+/// falso negativo seguro com incerteza declarada — mesma
+/// família dos custos anteriores, restauração no desenho
+/// de cabeça da issue #172. Após esse ajuste, as
+/// terminações restantes de modificador pré-posto natural
+/// estão cobertas; o que resta é a classe nu da #172,
+/// custos seguros e frases contrived/marcadas nomeadas
+/// ("são" por cópula, "cristão" em -stao, "aqui", "menos").
 fn is_adjectival_transparent_at_boundary(token: &str) -> bool {
     (token.ends_with('e') && token != "equipe" && token != "time")
         || (token.ends_with('o')
@@ -1373,6 +1391,9 @@ fn is_adjectival_transparent_at_boundary(token: &str) -> bool {
         || token.ends_with("is")
         || token.ends_with("um")
         || token.ends_with("im")
+        || token.ends_with("om")
+        || token.ends_with("au")
+        || token.ends_with("eu")
 }
 
 fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: usize) -> bool {
@@ -1388,10 +1409,11 @@ fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: us
         // token (adjetivo, particípio, advérbio curto, cabeça
         // homógrafa, token funcional) é transparente. O
         // adjetivo pré-posto em -e/-o/-or/-il/-el/-es/-is/
-        // -um/-im, o advérbio em -mente e o advérbio "então"
-        // antes de adjetivo pré-posto também são
-        // transparentes aqui (F1-residual12 e F1-residual13,
-        // G6b), com "equipe"/"time" e os sujeitos em
+        // -um/-im/-om/-au/-eu, o advérbio em -mente e o
+        // advérbio "então" antes de adjetivo pré-posto
+        // também são transparentes aqui (F1-residual12,
+        // F1-residual13/G6b e F1-residual14/G6c), com
+        // "equipe"/"time" e os sujeitos em
         // nominalização -cao/-sao/-xao/-stao preservados como
         // fronteira.
         if is_content_noun(token)
@@ -1438,9 +1460,10 @@ fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: us
 /// antes da fronteira de substantivo de conteúdo com ≥3
 /// letras (`determiner_bars_homograph_head`, com
 /// transparência adjetival em -e/-o/-or/-il/-el/-es/-is/
-/// -um/-im e -mente desde o F1-residual12 e o advérbio
-/// "então" antes de adjetivo pré-posto desde o
-/// F1-residual13/G6b): "conforme a pasta de
+/// -um/-im/-om/-au/-eu e -mente desde o F1-residual12, o
+/// advérbio "então" antes de adjetivo pré-posto desde o
+/// F1-residual13/G6b e o adjetivo "bom"/"mau"/-eu desde o
+/// F1-residual14/G6c): "conforme a pasta de
 /// fotos", "na data de pagamentos", "a nova pasta de fotos",
 /// "a pasta nova de fotos", "conforme sua pasta de fotos",
 /// "conforme a seguinte lista de relatórios", "conforme o
@@ -1459,10 +1482,14 @@ fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: us
 /// funcionária revisa relatórios") e no sujeito com artigo
 /// em -or/-nte/-o ("o setor revisa relatórios", "o gerente
 /// revisa relatórios", "o diretor revisa relatórios", "o
-/// grupo revisa relatórios") e, desde o G6b, no sujeito com
+/// grupo revisa relatórios"), desde o G6b no sujeito com
 /// artigo em -ão fora das nominalizações e em -el/-is ("o
 /// irmão revisa relatórios", "o capitão revisa relatórios",
 /// "o papel revisa relatórios", "o país revisa relatórios")
+/// e, desde o G6c, no sujeito com artigo em -om/-au/-eu
+/// ("o europeu revisa relatórios", "o judeu revisa
+/// relatórios", "o cupom revisa relatórios", "o grau revisa
+/// relatórios")
 /// — direção segura, nunca
 /// inversão. Restaurar esses guardas e fechar o resíduo nu
 /// de ocorrência ("pasta de fotos" sem determinante) exige
@@ -3991,6 +4018,95 @@ mod recommendation_tests {
             "Não, o capitão revisa relatórios, analisa imagens",
             "Não, o papel revisa relatórios, analisa imagens",
             "Não, o país revisa relatórios, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn inciso_com_bom_mau_e_adjetivo_em_eu_nao_vira_predicado() {
+        // F1-residual14 (reauditoria 11): o adjetivo
+        // pré-posto "bom" (-om) e "mau" (-au) era
+        // substantivo de conteúdo fora da transparência
+        // adjetival, encerrava a varredura de determinante
+        // antes do artigo e invertia a recomendação em 5
+        // frases ("conforme o bom sistema de fotos"); o
+        // adjetivo em -eu ("o europeu sistema de fotos")
+        // invertia pelo mesmo mecanismo. O ajuste G6c
+        // (testado por execução na auditoria) soma -om,
+        // -au e -eu à transparência: nenhum sinal visual é
+        // declarado contra a negação explícita. O resíduo
+        // nu sem determinante segue limite da issue #172,
+        // sem teste afirmando a inversão como comportamento
+        // desejado.
+        for responsibilities in [
+            "Não, conforme o bom sistema de fotos, analisa imagens",
+            "Não, conforme o mau sistema de fotos, analisa imagens",
+            "Não, conforme o bom programa de fotos, analisa imagens",
+            "Não, conforme o bom e novo sistema de fotos, analisa imagens",
+            "Não, conforme o novo e bom sistema de fotos, analisa imagens",
+            "Não, conforme o europeu sistema de fotos, analisa imagens",
+            "Não, conforme o então bom sistema de fotos, analisa imagens",
+            "Não, conforme o bom então sistema de fotos, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn sujeito_em_om_au_eu_vira_falso_negativo_seguro() {
+        // Custo seguro novo do ajuste G6c (F1-residual14 da
+        // reauditoria 11), medido na auditoria: o sujeito
+        // com artigo em -om/-au/-eu ("o europeu revisa
+        // relatórios", "o judeu revisa relatórios", "o
+        // cupom revisa relatórios", "o grau revisa
+        // relatórios") é transparente na fronteira, o
+        // artigo barra a cabeça e a cláusula vira falso
+        // negativo seguro — tier padrão, incerteza
+        // declarada e nenhum sinal visual afirmado contra
+        // o texto. É direção segura, nunca inversão, mesma
+        // família dos custos do G5/G6b; a restauração
+        // desses sujeitos é o desenho de cabeça da issue
+        // #172.
+        for responsibilities in [
+            "Não, o europeu revisa relatórios, analisa imagens",
+            "Não, o judeu revisa relatórios, analisa imagens",
+            "Não, o cupom revisa relatórios, analisa imagens",
+            "Não, o grau revisa relatórios, analisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));

@@ -55,10 +55,11 @@ use super::professional_records::ProfessionalRecordRepository;
 use crate::core::authorization::Operation;
 use crate::core::memory::{has_visible_content, strip_invisible_formatting};
 use crate::core::performance::{
-    criterion_from_persisted, evidence_from_persisted, review_draft_from_persisted,
-    validate_criterion_key, validate_iso_date, ValidatedCriterion, ValidatedEvidence,
-    ValidatedReviewDraft,
+    criterion_from_persisted, evidence_from_persisted, prontuario_fact_summary,
+    review_draft_from_persisted, validate_criterion_key, validate_iso_date, ValidatedCriterion,
+    ValidatedEvidence, ValidatedReviewDraft,
 };
+use crate::core::prontuario::OriginStatus;
 use crate::error::{Result, TinaError};
 
 /// Máximo de fatos exibidos ao modelo por geração. As contagens
@@ -270,18 +271,30 @@ async fn gather_facts(
             "claimed" => "declaração registrada",
             other => other,
         };
+        // O resumo factual é o mesmo texto exibido ao modelo e
+        // persistido como descrição da evidência: registro legado
+        // sem origem comprovável declara "origem não comprovada"
+        // nos dois (issue #156), sem atribuir o fato à empresa
+        // custodiante como se ela fosse a origem.
+        let origin_status =
+            OriginStatus::from_persisted(&record.origin_status).ok_or_else(|| {
+                TinaError::Validation(format!(
+                    "estado de origem de registro do prontuário desconhecido: {}",
+                    record.origin_status
+                ))
+            })?;
         raw.push(RawFact {
             source_rank: 0,
             kind: EvidenceKind::ProntuarioRecord,
             evidence_ref: record.id.clone(),
             occurred_on: day.clone(),
             summary: truncate_chars(
-                &format!(
-                    "Registro do prontuário ({}, {}) de {}: {}",
+                &prontuario_fact_summary(
                     prontuario_category_label(&record.category),
                     status_label,
-                    day,
-                    record.description
+                    &day,
+                    &record.description,
+                    origin_status,
                 ),
                 MAX_FACT_SUMMARY_CHARS,
             ),

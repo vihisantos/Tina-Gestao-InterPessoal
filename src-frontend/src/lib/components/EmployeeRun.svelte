@@ -1,5 +1,8 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import Card from './Card.svelte';
+  import Badge from './Badge.svelte';
+  import Button from './Button.svelte';
   let {
     employeeId,
     companyId,
@@ -16,6 +19,27 @@
   }
   type Assignment = { skill_id: string; name: string; version: number };
   type Profile = { nvidia_model_id: string; revision: number };
+  type Recommendation = {
+    employee_id: string;
+    company_id: string;
+    department_id: string;
+    position_id: string;
+    recommended_model_id: string;
+    tier: string;
+    justification: string;
+    signals_used: string[];
+    alternatives: { nvidia_model_id: string; reason: string }[];
+    uncertain: boolean;
+  };
+  const TIER_LABELS: Record<string, string> = {
+    visao: 'Visão',
+    'raciocinio-complexo': 'Raciocínio complexo',
+    leve: 'Leve e rápido',
+    'operacional-padrao': 'Operacional padrão'
+  };
+  function tierLabel(tier: string) {
+    return TIER_LABELS[tier] ?? tier;
+  }
   let task = $state('');
   let requireReview = $state(false);
   let awaitingReview = $state(false);
@@ -28,6 +52,12 @@
   let approval = $state<Profile | null>(null);
   let approving = $state(false);
   let approvalError = $state('');
+  let recommendation = $state<Recommendation | null>(null);
+  let recommending = $state(false);
+  let recommendationError = $state('');
+  // Escopo resolvido pelo backend junto com a recomendação; quando o
+  // proprietário usa a recomendação, a aprovação usa este escopo fresco.
+  let approvalScope = $state<{ companyId: string; departmentId: string; positionId: string } | null>(null);
   // Nomes das habilidades aplicadas, resolvidos pela biblioteca do
   // funcionário (o resultado da execução só carrega id + versão).
   let skillNames = $state<Record<string, string>>({});
@@ -52,6 +82,9 @@
       error = '';
       approval = null;
       approvalError = '';
+      recommendation = null;
+      recommendationError = '';
+      approvalScope = null;
     }
     return () => { generation++; };
   });
@@ -73,8 +106,34 @@
     } catch (cause) { if (current === generation) error = String(cause); }
     finally { if (current === generation) busy = false; }
   }
+  async function requestRecommendation() {
+    if (recommending || !employeeId) return;
+    const current = generation;
+    recommending = true; recommendationError = '';
+    try {
+      // O backend resolve escopo e sinais a partir do funcionário; a
+      // recomendação é só uma sugestão e não aprova nada.
+      const response = await invoke<Recommendation>('chat_recommend_agent_model', { employeeId });
+      if (current === generation) recommendation = response;
+    } catch (cause) {
+      if (current === generation) recommendationError = `Não foi possível obter a recomendação: ${String(cause)}`;
+    } finally { if (current === generation) recommending = false; }
+  }
+  function useRecommendation() {
+    if (!recommendation) return;
+    // Pré-preenche o fluxo de aprovação existente; o proprietário pode
+    // trocar o modelo e editar a justificativa antes de aprovar.
+    modelId = recommendation.recommended_model_id;
+    justification = 'Recomendação da Tina aceita para este cargo após revisar os sinais.';
+    approvalScope = {
+      companyId: recommendation.company_id,
+      departmentId: recommendation.department_id,
+      positionId: recommendation.position_id
+    };
+  }
   async function approveModel() {
-    const ready = employeeId && companyId && departmentId && positionId
+    const scope = approvalScope ?? { companyId, departmentId, positionId };
+    const ready = employeeId && scope.companyId && scope.departmentId && scope.positionId
       && modelId.trim() && justification.trim();
     if (approving || !ready) return;
     const current = generation;
@@ -84,9 +143,9 @@
       // envia apenas a hierarquia observada, o modelo e a justificativa.
       const response = await invoke<Profile>('chat_approve_agent_model', {
         employeeId,
-        companyId,
-        departmentId,
-        positionId,
+        companyId: scope.companyId,
+        departmentId: scope.departmentId,
+        positionId: scope.positionId,
         nvidiaModelId: modelId.trim(),
         justification: justification.trim()
       });
@@ -94,6 +153,7 @@
         approval = response;
         modelId = '';
         justification = '';
+        approvalScope = null;
       }
     } catch (cause) {
       if (current === generation) approvalError = `Não foi possível aprovar o modelo: ${String(cause)}`;
@@ -103,6 +163,27 @@
 <section aria-label="Aprovação do modelo NVIDIA">
   <h3>Aprovar modelo executável</h3>
   <p>A execução usa somente o perfil NVIDIA aprovado para este funcionário no contexto autenticado. O modelo legado cadastrado no funcionário nunca é usado para executar tarefas.</p>
+  <Card title="Recomendação da Tina">
+    {#snippet badge()}
+      {#if recommendation}<Badge tone={recommendation.uncertain ? 'default' : 'ok'}>{recommendation.uncertain ? 'Com incerteza' : tierLabel(recommendation.tier)}</Badge>{/if}
+    {/snippet}
+    <p>A Tina recomenda um modelo NVIDIA a partir do cargo, das responsabilidades e das ferramentas permitidas deste funcionário. A recomendação é só uma sugestão: nada é aprovado até você aprovar abaixo.</p>
+    <Button variant="secondary" onclick={requestRecommendation} disabled={recommending || approving}>{recommending ? 'Recomendando…' : 'Pedir recomendação'}</Button>
+    {#if recommendationError}<p role="alert">{recommendationError}</p>{/if}
+    {#if recommendation}
+      <p role="status">Modelo recomendado: <strong>{recommendation.recommended_model_id}</strong> ({tierLabel(recommendation.tier)}).</p>
+      <p>{recommendation.justification}</p>
+      <p>Sinais considerados:</p>
+      <ul>
+        {#each recommendation.signals_used as signal}<li>{signal}</li>{/each}
+      </ul>
+      <p>Por que não os demais modelos:</p>
+      <ul>
+        {#each recommendation.alternatives as alternative}<li>{alternative.nvidia_model_id}: {alternative.reason}</li>{/each}
+      </ul>
+      <Button onclick={useRecommendation} disabled={approving}>Usar modelo recomendado</Button>
+    {/if}
+  </Card>
   <label>Modelo NVIDIA<input bind:value={modelId} maxlength={200} disabled={approving} placeholder="ID do modelo NIM aprovado" /></label>
   <label>Justificativa<textarea bind:value={justification} maxlength={1000} disabled={approving} rows={2}></textarea></label>
   <button type="button" onclick={approveModel} disabled={approving || !modelId.trim() || !justification.trim()}>{approving ? 'Aprovando…' : 'Aprovar modelo'}</button>

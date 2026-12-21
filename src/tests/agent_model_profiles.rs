@@ -1142,3 +1142,141 @@ async fn tina_app_approval_requires_unlocked_owner_session_and_audits_outcome() 
     drop(app);
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn tina_app_recommendation_is_suggestion_only_and_scoped_to_installation() {
+    let path = std::env::temp_dir().join(format!(
+        "tina-agent-profile-recommend-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let app = crate::TinaApp::initialize_at(&path, "app-recommend-install", "app-recommend-owner")
+        .await
+        .unwrap();
+    let pool = app.database().pool();
+
+    // Funcionário sem sinais cadastrados (cargo padrão, sem descrição,
+    // sem responsabilidades, sem ferramentas).
+    let (company, department, position, employee) = seed_employee(
+        app.database(),
+        "app-recommend-install",
+        "Empresa",
+        "Departamento",
+        "Cargo",
+        "Agente",
+    )
+    .await;
+
+    // Sessão bloqueada nega a recomendação.
+    assert!(app.owner_recommend_agent_model(&employee).await.is_err());
+
+    app.unlock_owner_for_test().unwrap();
+
+    // Sem sinais suficientes: tier padrão conservador com incerteza
+    // declarada, escopo resolvido pelo backend e nenhuma aprovação gravada.
+    let uncertain = app.owner_recommend_agent_model(&employee).await.unwrap();
+    assert_eq!(
+        uncertain.recommended_model_id,
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+    );
+    assert!(uncertain.uncertain);
+    assert_eq!(uncertain.company_id, company);
+    assert_eq!(uncertain.department_id, department);
+    assert_eq!(uncertain.position_id, position);
+    assert_eq!(uncertain.employee_id, employee);
+    assert!(!uncertain.signals_used.is_empty());
+    assert_eq!(uncertain.alternatives.len(), 3);
+    let persisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_model_profiles")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(persisted, 0, "recomendação não pode gravar aprovação");
+    assert!(app
+        .approved_agent_model_for_employee(&employee)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Com responsabilidades visuais cadastradas, a recomendação passa a
+    // ser a variante VL, ainda sem gravar aprovação.
+    sqlx::query("UPDATE employees SET responsibilities = ? WHERE id = ?")
+        .bind("Analisar imagens e fotos de documentos dos clientes")
+        .bind(&employee)
+        .execute(pool)
+        .await
+        .unwrap();
+    let visual = app.owner_recommend_agent_model(&employee).await.unwrap();
+    assert_eq!(
+        visual.recommended_model_id,
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    );
+    assert_eq!(visual.tier, "visao");
+    assert!(!visual.uncertain);
+    let persisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_model_profiles")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(persisted, 0);
+
+    // O proprietário aprova junto usando o escopo e o modelo
+    // recomendados: só então a aprovação persiste.
+    let approved = app
+        .owner_approve_agent_model(
+            &visual.employee_id,
+            &visual.company_id,
+            &visual.department_id,
+            &visual.position_id,
+            &visual.recommended_model_id,
+            "recomendação aceita pelo proprietário",
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved.revision, 1);
+    assert_eq!(
+        approved.nvidia_model_id,
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    );
+
+    // Funcionário de outra instalação no mesmo banco não vaza: a
+    // recomendação nega sem revelar o escopo alheio.
+    InstallationRepository::new(pool)
+        .create_with_id("app-recommend-other", "app-recommend-other", "other-owner")
+        .await
+        .unwrap();
+    let (_, _, _, other_employee) = seed_employee(
+        app.database(),
+        "app-recommend-other",
+        "Empresa Alheia",
+        "Departamento Alheio",
+        "Cargo Alheio",
+        "Agente Alheio",
+    )
+    .await;
+    assert!(app
+        .owner_recommend_agent_model(&other_employee)
+        .await
+        .is_err());
+    assert!(app
+        .owner_recommend_agent_model("funcionario-inexistente")
+        .await
+        .is_err());
+
+    // Funcionário inativo também não recebe recomendação.
+    sqlx::query("UPDATE employees SET status = 'inactive', is_active = 0 WHERE id = ?")
+        .bind(&employee)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(app.owner_recommend_agent_model(&employee).await.is_err());
+
+    // Bloquear a sessão volta a negar.
+    sqlx::query("UPDATE employees SET status = 'active', is_active = 1 WHERE id = ?")
+        .bind(&employee)
+        .execute(pool)
+        .await
+        .unwrap();
+    app.lock_owner().unwrap();
+    assert!(app.owner_recommend_agent_model(&employee).await.is_err());
+
+    drop(app);
+    let _ = std::fs::remove_file(path);
+}

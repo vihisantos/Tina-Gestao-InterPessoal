@@ -3415,6 +3415,28 @@ impl TinaApp {
         Ok(content)
     }
 
+    /// Estado vigente de uma revisão para a tela de origem
+    /// distinguir o desfecho quando a leitura de entrega falha
+    /// (issue #160, item UX): sem esta distinção, uma falha
+    /// transitória com a revisão aprovada seria afirmada como
+    /// encerramento sem entrega. Só o estado é devolvido — nenhum
+    /// conteúdo retido passa por aqui.
+    pub async fn owner_execution_review_state(
+        &self,
+        review_id: &str,
+    ) -> Result<crate::core::execution_review::ReviewState> {
+        self.require_owner(Operation::Read)?;
+        let state = infra::execution_review::review_state(
+            self.database.pool(),
+            &self.config.installation_id,
+            review_id,
+        )
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("revisão não encontrada nesta instalação".into()))?;
+        self.require_owner(Operation::Read)?;
+        Ok(state)
+    }
+
     /// Quadro de supervisão do Comando Central (issue #158):
     /// presença por estado e fila aguardando aprovação em toda a
     /// instalação, derivados dos registros reais.

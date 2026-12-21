@@ -48,7 +48,11 @@
 //! como registro do trabalho executado — evento e entrega podem
 //! divergir nessa corrida extrema, mas a entrega continua
 //! fail-closed e o encerramento grava o seu `denied` pelo caminho
-//! que o encerrou (item m3, mesma classe do limite F9 do gateway:
+//! que o encerrou — uma única vez, inclusive sob concorrência: a
+//! gravação do `denied` de encerramento é serializada no processo
+//! no ponto único de gravação, cobrindo também a fila genérica de
+//! suspensão/desligamento (item n2). O item m3 é da mesma classe
+//! do limite F9 do gateway:
 //! fechar a divergência por completo exigiria outbox entre evento
 //! e entrega). Um registro retido com digest divergente aparece
 //! isolado e bloqueado na fila da empresa, sem derrubar as demais
@@ -82,8 +86,9 @@ use crate::error::{Result, TinaError};
 use crate::infra::agent_audit_chain::digest_payload;
 use crate::infra::agent_credentials::active_credential_for_employee;
 use crate::infra::agent_execution::{
-    digest_from_hex, digest_hex, minimized_digest, record_execution_organizational,
-    record_outcome_with_digest, AuditEventRecorder, ExecutionRequest,
+    build_input_with_digest, digest_from_hex, digest_hex, minimized_digest,
+    record_execution_organizational, record_outcome_with_digest, AuditEventRecorder,
+    ExecutionRequest,
 };
 use crate::infra::operational_state::{DelegationScope, OperationalStateService};
 
@@ -633,6 +638,34 @@ pub async fn get_review(
     record.map(ReviewRecord::into_review).transpose()
 }
 
+/// Estado vigente de uma revisão, sem ler o conteúdo retido.
+/// Existe para a tela de origem distinguir o desfecho quando a
+/// leitura de entrega falha (issue #160, item UX): falha
+/// transitória com revisão aprovada não é encerramento sem
+/// entrega, e só um `rejected` confirmado autoriza afirmar o
+/// encerramento. Não expõe conteúdo — nem de registro com digest
+/// divergente, cujo estado continua legível para a tela orientar
+/// a conferência na supervisão.
+pub async fn review_state(
+    pool: &SqlitePool,
+    installation_id: &str,
+    review_id: &str,
+) -> Result<Option<ReviewState>> {
+    let state: Option<String> = sqlx::query_scalar(
+        "SELECT r.state FROM employee_execution_reviews r \
+         JOIN employees e ON e.id = r.employee_id \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies c ON c.id = d.company_id \
+         WHERE r.id = ? AND r.installation_id = ? AND c.id = r.company_id",
+    )
+    .bind(review_id)
+    .bind(installation_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(state.and_then(|value| ReviewState::from_db(&value)))
+}
+
 /// Revisão ativa (`pending`/`deciding`) do funcionário no escopo.
 pub async fn active_review_for_employee(
     pool: &SqlitePool,
@@ -784,6 +817,32 @@ pub async fn delivered_content(
     Ok(review.retained_content)
 }
 
+/// Marcador estruturado dos motivos do evento `denied` de
+/// encerramento pelo sistema: todo motivo gravado por
+/// [`record_system_close_event`] começa com este prefixo, e a
+/// deduplicação casa o prefixo exato (nunca uma substring solta no
+/// meio do texto) junto de tarefa e digest exatos (issue #160,
+/// itens n2 e F4 da auditoria da PR #175).
+const SYSTEM_CLOSE_EVENT_REASON_PREFIX: &str = "revisão encerrada pelo sistema:";
+
+/// Serializa a gravação do `denied` de encerramento pelo sistema
+/// no processo (issue #160, item n2). A reconferência de estado, a
+/// deduplicação e a gravação formam um check-then-act: sem
+/// serialização, duas chamadas concorrentes para o mesmo
+/// encerramento passam as duas verificações antes de qualquer
+/// gravação e duplicam o evento. Todos os chamadores passam por
+/// [`record_system_close_event`] — os caminhos da decisão (já sob
+/// a trava do item m2) e a fila genérica de suspensão/
+/// desligamento em `lib.rs`, que não está sob aquela trava —,
+/// então a trava aqui, no ponto único de gravação, cobre todos.
+/// Como no m2, a Tina é desktop de processo único e os
+/// encerramentos são raros: uma única trava assíncrona basta, e as
+/// guardas transacionais do banco continuam valendo.
+fn system_close_event_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Registra, em melhor esforço, o evento `denied` de um
 /// encerramento pelo sistema (suspensão, desligamento ou aprovação
 /// tardia bloqueada). Assinado quando há credencial ativa; caso
@@ -798,8 +857,27 @@ pub async fn delivered_content(
 /// recusada pelo responsável nunca ganha um `denied` de
 /// encerramento — e uma única vez: se um `denied` de encerramento
 /// pelo sistema já existir para esta tarefa e digest (assinado ou
-/// organizacional), nada é gravado de novo.
+/// organizacional), nada é gravado de novo. Reconferência,
+/// deduplicação e gravação rodam sob a trava de
+/// [`system_close_event_lock`], então a unicidade vale também sob
+/// concorrência (decisão que encerra pelo sistema × suspensão
+/// pela fila genérica), não só no caso sequencial.
 pub async fn record_system_close_event(
+    pool: &SqlitePool,
+    installation_id: &str,
+    owner_id: &str,
+    review: &ExecutionReview,
+    reason: &str,
+    recorder: &dyn AuditEventRecorder,
+) {
+    let _close_guard = system_close_event_lock().lock().await;
+    record_system_close_event_serialized(pool, installation_id, owner_id, review, reason, recorder)
+        .await
+}
+
+/// Corpo da gravação do `denied` de encerramento, executado sob a
+/// trava de [`system_close_event_lock`].
+async fn record_system_close_event_serialized(
     pool: &SqlitePool,
     installation_id: &str,
     owner_id: &str,
@@ -830,6 +908,17 @@ pub async fn record_system_close_event(
     if system_close_denied_already_recorded(pool, review, &digest).await {
         return;
     }
+    // O motivo gravado sempre carrega o marcador de encerramento
+    // pelo sistema: é ele que a deduplicação reconhece, junto de
+    // tarefa e digest exatos. Todos os chamadores atuais já usam
+    // motivos com o prefixo; a normalização mantém a invariante
+    // para qualquer chamador futuro.
+    let reason = if reason.starts_with(SYSTEM_CLOSE_EVENT_REASON_PREFIX) {
+        reason.to_string()
+    } else {
+        format!("{SYSTEM_CLOSE_EVENT_REASON_PREFIX} {reason}")
+    };
+    let reason = reason.as_str();
     let reviewer_id = OperationalStateService::new(pool)
         .resolve_responsibility(&review.employee_id, &review.company_id)
         .await
@@ -843,19 +932,52 @@ pub async fn record_system_close_event(
         .map(|credential| credential.id);
     match credential_id {
         Some(credential_id) => {
-            let _ = record_outcome_with_digest(
-                pool,
-                installation_id,
-                &review.employee_id,
-                &credential_id,
-                &request,
-                &reviewer_id,
-                "denied",
-                Some(reason),
-                digest,
-                recorder,
-            )
-            .await;
+            // A gravação assinada disputa a cabeça da cadeia com
+            // qualquer outro evento do mesmo funcionário gravado
+            // ao mesmo tempo (ex.: o `executed` da decisão que a
+            // suspensão interrompeu): quem perde a corrida recebe
+            // erro de elo anterior e nada é gravado. Sem nova
+            // tentativa, o encerramento ficaria só no fallback
+            // organizacional — ou sem rastro reconhecível pela
+            // deduplicação. A tentativa é repetida de forma
+            // limitada, reconferindo a deduplicação entre elas (a
+            // gravação pode ter pousado mesmo com erro posterior,
+            // ex.: falha ao atualizar a âncora); esgotadas as
+            // tentativas, o rastro fica na trilha organizacional
+            // com o marcador no início do motivo.
+            let mut recorded = false;
+            for _ in 0..3 {
+                let input =
+                    build_input_with_digest(&request, &reviewer_id, "denied", Some(reason), digest);
+                match recorder
+                    .record(pool, installation_id, &credential_id, input)
+                    .await
+                {
+                    Ok(_) => {
+                        recorded = true;
+                        break;
+                    }
+                    Err(_) => {
+                        if system_close_denied_already_recorded(pool, review, &digest).await {
+                            recorded = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !recorded {
+                record_execution_organizational(
+                    pool,
+                    installation_id,
+                    &review.employee_id,
+                    &request,
+                    "denied",
+                    &format!(
+                        "{SYSTEM_CLOSE_EVENT_REASON_PREFIX} registro assinado do encerramento falhou; {reason}"
+                    ),
+                )
+                .await;
+            }
         }
         None => {
             record_execution_organizational(
@@ -872,56 +994,64 @@ pub async fn record_system_close_event(
 }
 
 /// `true` quando um `denied` de encerramento pelo sistema já foi
-/// gravado para esta revisão (mesma tarefa e digest de payload,
-/// motivo de encerramento pelo sistema): assinado na cadeia de
-/// auditoria ou organizacional no fallback sem assinatura. Um
-/// `denied` de recusa do responsável não conta — ele registra
-/// outra decisão; a duplicidade evitada aqui é a de dois
-/// encerramentos pelo sistema gravando o mesmo evento (issue
-/// #160, item n2).
+/// gravado para esta revisão: assinado na cadeia de auditoria ou
+/// organizacional no fallback sem assinatura. O casamento é exato
+/// — funcionário, tarefa e digest de payload idênticos e motivo
+/// começando com o marcador [`SYSTEM_CLOSE_EVENT_REASON_PREFIX`]
+/// — e procura qualquer evento correspondente, não só o mais
+/// recente: um `denied` posterior com outro motivo (ex.: recusa
+/// do responsável registrada depois) não esconde o encerramento
+/// já gravado. Um `denied` de recusa do responsável não conta —
+/// ele registra outra decisão; a duplicidade evitada aqui é a de
+/// dois encerramentos pelo sistema gravando o mesmo evento (issue
+/// #160, item n2). Na trilha organizacional o digest não é
+/// persistido nos metadados; a identidade exata ali é a tarefa
+/// (UUID por execução) com o marcador presente no motivo — no
+/// início, como esta gravação escreve, ou embutido após a nota de
+/// falha do fallback organizacional genérico, que preserva o
+/// motivo original depois do prefixo dele.
 async fn system_close_denied_already_recorded(
     pool: &SqlitePool,
     review: &ExecutionReview,
     payload_digest: &[u8; 32],
 ) -> bool {
-    let signed: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT ev.reason FROM agent_audit_events ev \
+    let signed: Option<bool> = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_audit_events ev \
          JOIN agent_credentials cred ON cred.id = ev.credential_id \
          WHERE cred.employee_id = ? AND ev.task_id = ? AND ev.outcome = 'denied' \
            AND ev.payload_digest = ? \
-         ORDER BY ev.rowid DESC LIMIT 1",
+           AND substr(ev.reason, 1, length(?)) = ?)",
     )
     .bind(&review.employee_id)
     .bind(&review.task_id)
     .bind(payload_digest.as_slice())
+    .bind(SYSTEM_CLOSE_EVENT_REASON_PREFIX)
+    .bind(SYSTEM_CLOSE_EVENT_REASON_PREFIX)
     .fetch_optional(pool)
     .await
     .ok()
-    .flatten()
     .flatten();
-    if signed
-        .as_deref()
-        .is_some_and(|reason| reason.contains("encerrada pelo sistema"))
-    {
+    if signed == Some(true) {
         return true;
     }
-    let organizational: Option<i64> = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM organizational_audit_events \
+    let organizational: Option<bool> = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM organizational_audit_events \
          WHERE installation_id = ? AND entity_type = 'agent_execution' \
            AND entity_id = ? AND action = ? AND outcome = 'denied' \
            AND json_extract(metadata_json, '$.task_id') = ? \
            AND json_extract(metadata_json, '$.signed_outcome') = 'denied' \
-           AND json_extract(metadata_json, '$.reason') LIKE '%encerrada pelo sistema%'",
+           AND instr(json_extract(metadata_json, '$.reason'), ?) > 0)",
     )
     .bind(&review.installation_id)
     .bind(&review.employee_id)
     .bind(&review.action)
     .bind(&review.task_id)
+    .bind(SYSTEM_CLOSE_EVENT_REASON_PREFIX)
     .fetch_optional(pool)
     .await
     .ok()
     .flatten();
-    organizational.is_some_and(|count| count > 0)
+    organizational == Some(true)
 }
 
 /// Evento assinado já gravado para a tarefa neste resultado, quando

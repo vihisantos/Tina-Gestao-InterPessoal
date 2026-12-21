@@ -13,6 +13,7 @@ import {
   deliveredReviewContent,
   employeeExecutionReview,
   employeeOperationalHistory,
+  executionReviewState,
   employeeResponsibility,
   hasVisibleContent,
   isValidTransitionReason,
@@ -497,6 +498,10 @@ describe('revisão de execução (issue #158)', () => {
     expect(invokeMock).toHaveBeenCalledWith('delivered_review_content', {
       reviewId: 'rev-1'
     });
+    await executionReviewState('rev-1');
+    expect(invokeMock).toHaveBeenCalledWith('execution_review_state', {
+      reviewId: 'rev-1'
+    });
   });
 
   it('classifica o retorno da revisão à tela de origem', () => {
@@ -511,12 +516,53 @@ describe('revisão de execução (issue #158)', () => {
     expect(
       classifyReviewReturn({ ...base, deliveredContent: { answer: 'Aprovado.' } })
     ).toBe('approved');
-    expect(classifyReviewReturn({ ...base, deliveredLookupFailed: true })).toBe('closed');
     expect(classifyReviewReturn({ ...base, activeLookupFailed: true })).toBe('blocked');
-    // Revisão ativa de outra execução não é a aguardada: sem
-    // conteúdo entregue, o desfecho é encerramento sem entrega.
+    // Encerramento sem entrega só com o estado rejeitado
+    // confirmado pelo backend.
     expect(
-      classifyReviewReturn({ ...base, activeReviewId: 'rev-9', deliveredLookupFailed: true })
+      classifyReviewReturn({
+        ...base,
+        deliveredLookupFailed: true,
+        decisionState: 'rejected'
+      })
     ).toBe('closed');
+    // Revisão ativa de outra execução não é a aguardada: com o
+    // estado rejeitado confirmado, o desfecho é encerramento.
+    expect(
+      classifyReviewReturn({
+        ...base,
+        activeReviewId: 'rev-9',
+        deliveredLookupFailed: true,
+        decisionState: 'rejected'
+      })
+    ).toBe('closed');
+    // Falha transitória da leitura de entrega com a revisão
+    // aprovada não vira encerramento: bloqueia sem afirmar o
+    // desfecho, mantendo a verificação disponível.
+    expect(
+      classifyReviewReturn({
+        ...base,
+        deliveredLookupFailed: true,
+        decisionState: 'approved'
+      })
+    ).toBe('blocked');
+    // Sem estado confirmado (consulta do estado falhou ou não
+    // rodou), a falha de entrega também não afirma encerramento.
+    expect(classifyReviewReturn({ ...base, deliveredLookupFailed: true })).toBe('blocked');
+    expect(
+      classifyReviewReturn({
+        ...base,
+        deliveredLookupFailed: true,
+        decisionStateLookupFailed: true
+      })
+    ).toBe('blocked');
+    // Estado ainda pendente no backend continua pendente.
+    expect(
+      classifyReviewReturn({
+        ...base,
+        deliveredLookupFailed: true,
+        decisionState: 'deciding'
+      })
+    ).toBe('pending');
   });
 });

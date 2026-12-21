@@ -3,7 +3,9 @@
   import {
     classifyReviewReturn,
     deliveredReviewContent,
-    employeeExecutionReview
+    employeeExecutionReview,
+    executionReviewState,
+    type ExecutionReviewState
   } from '$lib/supervision';
   let {
     employeeId,
@@ -111,13 +113,26 @@
         delivered = await deliveredReviewContent(reviewId);
       } catch { deliveredLookupFailed = true; }
     }
+    // Sem entrega legível, o estado vigente distingue o desfecho:
+    // só `rejected` confirmado vira encerramento sem entrega;
+    // falha transitória com revisão aprovada mantém a verificação
+    // disponível em vez de afirmar um encerramento falso.
+    let decisionState: ExecutionReviewState | null = null;
+    let decisionStateLookupFailed = false;
+    if (deliveredLookupFailed) {
+      try {
+        decisionState = await executionReviewState(reviewId);
+      } catch { decisionStateLookupFailed = true; }
+    }
     if (current !== generation) return;
     const state = classifyReviewReturn({
       activeReviewId,
       activeLookupFailed,
       pendingReviewId: reviewId,
       deliveredContent: delivered,
-      deliveredLookupFailed
+      deliveredLookupFailed,
+      decisionState,
+      decisionStateLookupFailed
     });
     if (state === 'approved') {
       const run = delivered as Result;

@@ -182,6 +182,7 @@ struct ActiveReviewRecord {
     audit_event_id: Option<String>,
     action: String,
     retained_content_json: String,
+    retained_digest: String,
 }
 
 /// Escopo de uma delegação vinculada em relação à empresa de uma
@@ -757,7 +758,7 @@ impl<'a> OperationalStateService<'a> {
         installation_id: &str,
     ) -> Result<std::collections::HashSet<String>> {
         let active: Vec<ActiveReviewRecord> = sqlx::query_as(
-            "SELECT r.id, r.employee_id, r.company_id,                     d.company_id AS current_company_id, r.state,                     r.task_id, r.payload_digest, r.delegation_id,                     r.audit_event_id, r.action, r.retained_content_json              FROM employee_execution_reviews r              JOIN employees e ON e.id = r.employee_id              JOIN positions p ON p.id = e.position_id              JOIN departments d ON d.id = p.department_id              JOIN companies c ON c.id = d.company_id              WHERE c.installation_id = ? AND r.state IN ('pending', 'deciding')              ORDER BY r.created_at, r.id",
+            "SELECT r.id, r.employee_id, r.company_id,                     d.company_id AS current_company_id, r.state,                     r.task_id, r.payload_digest, r.delegation_id,                     r.audit_event_id, r.action, r.retained_content_json,                     r.retained_digest              FROM employee_execution_reviews r              JOIN employees e ON e.id = r.employee_id              JOIN positions p ON p.id = e.position_id              JOIN departments d ON d.id = p.department_id              JOIN companies c ON c.id = d.company_id              WHERE c.installation_id = ? AND r.state IN ('pending', 'deciding')              ORDER BY r.created_at, r.id",
         )
         .bind(installation_id)
         .fetch_all(self.pool)
@@ -887,6 +888,28 @@ impl<'a> OperationalStateService<'a> {
             }
         };
 
+        // Conteúdo retido adulterado nunca conclui a decisão
+        // registrada (issue #160, itens m5 e F3 da auditoria da PR
+        // #175): sem esta conferência, a recuperação concluiria a
+        // aprovação e gravaria `success` organizacional para um
+        // conteúdo que a entrega bloquearia pelo digest. O
+        // tratamento é o do caminho de integridade: encerramento
+        // pelo sistema, sem entrega, liberando o funcionário.
+        let retained_digest_matches = crate::infra::agent_execution::digest_hex(
+            &crate::infra::agent_audit_chain::digest_payload(
+                review.retained_content_json.as_bytes(),
+            ),
+        ) == review.retained_digest
+            && serde_json::from_str::<serde_json::Value>(&review.retained_content_json).is_ok();
+        if !retained_digest_matches {
+            self.close_review_in_recovery(
+                review,
+                "Encerrada pelo sistema na recuperação: o conteúdo retido divergiu do digest registrado na retenção; resultado retido não entregue.",
+            )
+            .await;
+            return Ok(true);
+        }
+
         let snapshot = self
             .current_state(&review.employee_id, &review.current_company_id)
             .await?;
@@ -945,7 +968,7 @@ impl<'a> OperationalStateService<'a> {
             )
             .await?;
         }
-        sqlx::query(
+        let concluded = sqlx::query(
             "UPDATE employee_execution_reviews              SET state = ?,                  decision_reason = 'Decisão concluída na recuperação após reinício: o evento assinado da decisão já estava gravado.',                  decided_by = 'owner', decided_at = datetime('now')              WHERE id = ? AND state = 'deciding'",
         )
         .bind(if approved { "approved" } else { "rejected" })
@@ -956,8 +979,14 @@ impl<'a> OperationalStateService<'a> {
         // na recuperação (issue #160, item m4): o evento nasce na
         // conclusão da decisão registrada, como na decisão do
         // proprietário — sucesso na aprovação, negado na recusa.
-        // Melhor esforço: a decisão já pousou e a entrega continua
-        // conferida pelo digest a cada leitura.
+        // Melhor esforço, mas só com a conclusão efetiva: se o
+        // UPDATE não afetou a linha (outra operação decidiu no
+        // meio do caminho), nenhum evento é gravado por esta
+        // recuperação. O digest do conteúdo já foi conferido
+        // acima, antes das transições.
+        if concluded.rows_affected() != 1 {
+            return Ok(false);
+        }
         let retained_content: serde_json::Value =
             serde_json::from_str(&review.retained_content_json).unwrap_or(serde_json::Value::Null);
         let installation_id: Option<String> = sqlx::query_scalar(

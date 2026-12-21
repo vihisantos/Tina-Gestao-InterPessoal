@@ -703,6 +703,7 @@ fn main() {
             commands::list_company_execution_reviews,
             commands::decide_execution_review,
             commands::delivered_review_content,
+            commands::execution_review_state,
             commands::supervision_central_metrics
         ])
         .run(tauri::generate_context!())

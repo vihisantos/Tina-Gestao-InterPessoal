@@ -597,17 +597,34 @@ export function deliveredReviewContent(reviewId: string): Promise<unknown> {
   return invoke<unknown>('delivered_review_content', { reviewId });
 }
 
+/** Estado vigente da revisão, sem conteúdo retido. */
+export type ExecutionReviewState = 'pending' | 'deciding' | 'approved' | 'rejected';
+
+/**
+ * Estado vigente da revisão pelo command dedicado: distingue o
+ * desfecho quando a leitura de entrega falha, para a tela de
+ * origem não afirmar encerramento sem entrega diante de uma
+ * falha transitória com a revisão aprovada.
+ */
+export function executionReviewState(reviewId: string): Promise<ExecutionReviewState> {
+  return invoke<ExecutionReviewState>('execution_review_state', { reviewId });
+}
+
 /** Desfecho da revisão para a tela de execução de origem. */
 export type ReviewReturnState = 'pending' | 'approved' | 'closed' | 'blocked';
 
 /**
  * Classifica o retorno da revisão à tela de origem (issue #160,
  * item UX): revisão ainda ativa é pendente; sem revisão ativa, o
- * conteúdo entregue presente é aprovação e a ausência dele é
- * encerramento sem entrega (recusa ou encerramento pelo sistema).
- * Falha ao consultar a revisão ativa é tratada como bloqueada: a
- * tela orienta conferir na supervisão em vez de inventar um
- * desfecho.
+ * conteúdo entregue presente é aprovação. Encerramento sem
+ * entrega só é afirmado com o estado `rejected` confirmado pelo
+ * backend: se a leitura de entrega falhar, o estado vigente
+ * decide — `rejected` é encerramento, `pending`/`deciding`
+ * continua pendente e `approved` com entrega ilegível é falha
+ * transitória, tratada como bloqueada (a tela orienta conferir
+ * na supervisão e mantém a verificação disponível, em vez de
+ * afirmar um desfecho falso e descartar a revisão). Falha ao
+ * consultar a revisão ativa ou o estado também é bloqueada.
  */
 export function classifyReviewReturn(input: {
   activeReviewId: string | null;
@@ -615,11 +632,18 @@ export function classifyReviewReturn(input: {
   pendingReviewId: string;
   deliveredContent: unknown;
   deliveredLookupFailed: boolean;
+  decisionState?: ExecutionReviewState | null;
+  decisionStateLookupFailed?: boolean;
 }): ReviewReturnState {
   if (input.activeLookupFailed) return 'blocked';
   if (input.activeReviewId === input.pendingReviewId) return 'pending';
   if (!input.deliveredLookupFailed && input.deliveredContent != null) return 'approved';
-  return 'closed';
+  if (input.decisionStateLookupFailed) return 'blocked';
+  if (input.decisionState === 'rejected') return 'closed';
+  if (input.decisionState === 'pending' || input.decisionState === 'deciding') {
+    return 'pending';
+  }
+  return 'blocked';
 }
 
 /** Empresas da instalação, pelo command já existente. */

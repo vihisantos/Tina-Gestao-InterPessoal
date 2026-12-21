@@ -185,6 +185,7 @@ describe('EmployeeRun', () => {
       if (command === 'delivered_review_content') {
         return Promise.reject(new Error('conteúdo retido só é entregue após a aprovação'));
       }
+      if (command === 'execution_review_state') return Promise.resolve('rejected');
       return Promise.resolve(undefined);
     });
     const view = render(EmployeeRun, props());
@@ -200,6 +201,46 @@ describe('EmployeeRun', () => {
       expect(view.getByText(/revisão foi encerrada sem entrega/)).toBeTruthy()
     );
     expect(view.queryByText('Cargos listados.')).toBeNull();
+  });
+
+  it('falha transitória da entrega não afirma encerramento nem descarta a revisão', async () => {
+    let deliveryAvailable = false;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'run_employee') {
+        return Promise.resolve({ status: 'awaitingReview', reviewId: 'rev-1' });
+      }
+      if (command === 'employee_execution_review') return Promise.resolve(null);
+      if (command === 'delivered_review_content') {
+        return deliveryAvailable
+          ? Promise.resolve(runResult)
+          : Promise.reject(new Error('sessão do proprietário bloqueada'));
+      }
+      if (command === 'execution_review_state') return Promise.resolve('approved');
+      return Promise.resolve(undefined);
+    });
+    const view = render(EmployeeRun, props());
+    await fireEvent.input(view.getByLabelText('Instrução'), { target: { value: 'Prepare o relatório' } });
+    await fireEvent.click(view.getByLabelText(/Exigir revisão do responsável/));
+    await fireEvent.click(view.getByRole('button', { name: 'Executar tarefa' }));
+    await waitFor(() =>
+      expect(view.getByText(/Resultado aguardando revisão/)).toBeTruthy()
+    );
+
+    await fireEvent.click(view.getByRole('button', { name: 'Verificar decisão da revisão' }));
+    await waitFor(() =>
+      expect(view.getByText(/Não foi possível conferir a revisão agora/)).toBeTruthy()
+    );
+    expect(view.queryByText(/revisão foi encerrada sem entrega/)).toBeNull();
+    expect(view.queryByText('Cargos listados.')).toBeNull();
+
+    // A verificação continua disponível: quando a leitura volta,
+    // a resposta aprovada aparece na tela de origem.
+    deliveryAvailable = true;
+    await fireEvent.click(view.getByRole('button', { name: 'Verificar decisão da revisão' }));
+    await waitFor(() =>
+      expect(view.getByText(/Revisão aprovada: o resultado foi entregue/)).toBeTruthy()
+    );
+    expect(view.getByText('Cargos listados.')).toBeTruthy();
   });
 
   it('não envia aprovação sem o contexto organizacional completo', async () => {

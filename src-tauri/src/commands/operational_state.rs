@@ -446,6 +446,23 @@ pub async fn delivered_review_content(
         .map_err(user_facing_error)
 }
 
+/// Estado vigente de uma revisão (`pending`, `deciding`,
+/// `approved` ou `rejected`), sem conteúdo retido: permite à tela
+/// de origem distinguir falha transitória da leitura de entrega
+/// de um encerramento sem entrega confirmado (issue #160, item
+/// UX).
+#[tauri::command]
+pub async fn execution_review_state(
+    state: State<'_, TinaApp>,
+    review_id: String,
+) -> Result<String, String> {
+    state
+        .owner_execution_review_state(&review_id)
+        .await
+        .map(|review_state| review_state.as_str().to_string())
+        .map_err(user_facing_error)
+}
+
 /// Linha da fila de aprovação do Comando Central.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

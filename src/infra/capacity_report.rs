@@ -364,6 +364,7 @@ pub async fn list_capacity_reports_for_supervisor(
          JOIN employees emp ON emp.id = r.employee_id \
          LEFT JOIN employees sup ON sup.id = r.supervisor_id \
          WHERE r.installation_id = ? AND r.supervisor_id = ? \
+           AND r.handling = 'escalated_to_supervisor' \
            AND (? = 0 OR r.state = 'open') \
          ORDER BY r.created_at, r.rowid"
     ))

@@ -262,6 +262,18 @@ async fn falha_transitoria_nao_gera_contratacao_e_resolve_por_retry() {
     assert_eq!(report.handling, ReportHandling::TransientRetry);
     assert!(report.reason.is_transient());
 
+    // Transitório não escala: mesmo com supervisor resolvido no
+    // registro, ele não entra na fila do supervisor.
+    let supervisor_queue = capacity_report::list_capacity_reports_for_supervisor(
+        fixture.app.database().pool(),
+        INSTALLATION,
+        &fixture.supervisor,
+        true,
+    )
+    .await
+    .expect("fila do supervisor");
+    assert!(supervisor_queue.is_empty());
+
     // Contratação sobre transitório é rejeitada no caminho do
     // proprietário e não altera o reporte.
     let hiring = fixture

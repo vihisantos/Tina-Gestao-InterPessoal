@@ -40,7 +40,8 @@ fn user_facing_error(error: TinaError) -> String {
         | TinaError::Io(_)
         | TinaError::Config(_)
         | TinaError::TomlParse(_)
-        | TinaError::TomlWrite(_) => {
+        | TinaError::TomlWrite(_)
+        | TinaError::Other(_) => {
             "Não foi possível concluir a operação de reporte de incapacidade. Tente novamente."
                 .to_string()
         }

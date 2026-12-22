@@ -110,32 +110,28 @@ async fn check_tool_or_signal(
 
 /// Identidade estável da tarefa preservada para o reporte
 /// automático, derivada de instalação + funcionário + texto da
-/// tarefa normalizado + motivo.
+/// tarefa normalizado. O motivo da falha **não** entra na
+/// identidade: a mesma tarefa que falha por motivos diferentes
+/// (ex.: falta de ferramenta numa tentativa, limite de
+/// capacidade noutra) é a mesma tarefa e mantém um único reporte
+/// aberto — a primeira detecção vence e as seguintes devolvem a
+/// ocorrência existente, sem nova linha nem novo evento.
 ///
 /// A execução experimental não tem entidade de tarefa persistida
 /// (cada tentativa ganha um UUID novo no gateway), então sem uma
 /// identidade estável um retry da mesma tarefa duplicaria a
-/// ocorrência. Com ela, repetir a mesma tarefa que falha pelo
-/// mesmo motivo devolve o reporte aberto existente; resolvido o
-/// reporte, uma nova tentativa pode registrar outro. Tarefa com
-/// redação diferente é outra tarefa — não há deduplicação
-/// semântica. O texto da tarefa não entra no identificador, só o
-/// digest.
-fn automatic_task_id(
-    installation_id: &str,
-    employee_id: &str,
-    task: &str,
-    kind: ExecutionFailureKind,
-) -> String {
+/// ocorrência. Com ela, repetir a mesma tarefa devolve o reporte
+/// aberto existente; resolvido o reporte, uma nova tentativa pode
+/// registrar outro. Tarefa com redação diferente é outra tarefa —
+/// não há deduplicação semântica. O texto da tarefa não entra no
+/// identificador, só o digest.
+fn automatic_task_id(installation_id: &str, employee_id: &str, task: &str) -> String {
     let normalized = task.split_whitespace().collect::<Vec<_>>().join(" ");
-    let reason = crate::core::capacity_report::reason_for_execution_failure(kind);
     let mut hash = Sha256::new();
-    hash.update(b"tina/capacity-report/runtime-task/v1\0");
+    hash.update(b"tina/capacity-report/runtime-task/v2\0");
     hash.update(installation_id.as_bytes());
     hash.update(b"\0");
     hash.update(employee_id.as_bytes());
-    hash.update(b"\0");
-    hash.update(reason.as_str().as_bytes());
     hash.update(b"\0");
     hash.update(normalized.as_bytes());
     let digest = hash.finalize();
@@ -990,7 +986,7 @@ impl crate::TinaApp {
                     failure.context_summary,
                     super::agent_execution::minimize_reason(task)
                 );
-                let task_id = automatic_task_id(installation, employee, task, failure.kind);
+                let task_id = automatic_task_id(installation, employee, task);
                 // Falha transitória retorna `Ok(None)` aqui: nenhum
                 // reporte nasce. Incapacidade real grava (ou devolve
                 // a ocorrência aberta do retry). Se o registro em si

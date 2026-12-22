@@ -24,7 +24,8 @@
 //!
 //! [`file_automatic_capacity_report`] é o caminho do runtime: só
 //! incapacidade real detectada em ponto estruturado do executor
-//! vira reporte (idempotente em retries da mesma tarefa/falha);
+//! vira reporte (idempotente em retries da mesma tarefa, qualquer
+//! que seja o motivo detectado na nova tentativa);
 //! falha transitória/técnica não gera reporte algum.
 //!
 //! [`resolve_capacity_report`] é o caminho do proprietário:
@@ -230,11 +231,13 @@ pub async fn file_capacity_report(
 /// trigger, cujos metadados não carregam contexto nem evidências.
 ///
 /// **Idempotência em retries:** se já houver reporte aberto do
-/// mesmo funcionário para a mesma tarefa **e o mesmo motivo**, ele
-/// é devolvido como está, sem nova linha nem novo evento — repetir
-/// a execução que falha igual não duplica a ocorrência enquanto ela
-/// aguarda resolução. Reporte aberto da mesma tarefa com motivo
-/// diferente continua rejeitado, como no caminho manual. A
+/// mesmo funcionário para a mesma tarefa, ele é devolvido como
+/// está, sem nova linha nem novo evento — repetir a execução não
+/// duplica a ocorrência enquanto ela aguarda resolução, mesmo que
+/// a nova tentativa falhe por motivo diferente: um reporte aberto
+/// por tarefa, e a primeira detecção (motivo, contexto e
+/// evidências) é a que fica para o supervisor resolver. No caminho
+/// manual, duplicado aberto continua rejeitado. A
 /// conferência roda dentro da transação `BEGIN IMMEDIATE`, então
 /// retries concorrentes também se serializam sobre um único
 /// reporte aberto (o índice único parcial da migration 039 é a
@@ -267,7 +270,7 @@ async fn file_capacity_report_inner(
     employee_id: &str,
     report: &ValidatedCapacityReport,
     owner_actor: Option<&str>,
-    dedupe_open_same_reason: bool,
+    dedupe_open_report: bool,
 ) -> Result<CapacityReport> {
     let mut tx = match owner_actor {
         Some(owner_id) => begin_owner_write_immediate(pool, installation_id, owner_id).await?,
@@ -307,20 +310,29 @@ async fn file_capacity_report_inner(
         ));
     }
 
-    let duplicate: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, reason_code FROM agent_capacity_reports \
-         WHERE employee_id = ? AND task_id = ? AND state = 'open'",
+    // Escopada por instalação como o restante do arquivo (defesa
+    // em profundidade). Não escopar por empresa: o índice único
+    // parcial da 039 é por funcionário+tarefa, então um aberto de
+    // empresa anterior (transferência) precisa ser encontrado aqui
+    // — senão a inserção colidiria com o índice em vez de devolver
+    // ou rejeitar limpo.
+    let duplicate: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM agent_capacity_reports \
+         WHERE installation_id = ? AND employee_id = ? \
+           AND task_id = ? AND state = 'open'",
     )
+    .bind(installation_id)
     .bind(employee_id)
     .bind(&report.task_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((existing_id, existing_reason)) = duplicate {
-        // Retry automático da mesma tarefa/falha: devolve a
-        // ocorrência aberta como está, sem duplicar linha nem
-        // evento de auditoria. Motivo diferente não é o mesmo
-        // reporte e segue rejeitado.
-        if dedupe_open_same_reason && existing_reason == report.reason.as_str() {
+    if let Some((existing_id,)) = duplicate {
+        // Retry automático da mesma tarefa: devolve a ocorrência
+        // aberta como está, sem duplicar linha nem evento de
+        // auditoria, mesmo que a nova tentativa tenha falhado por
+        // motivo diferente — um reporte aberto por tarefa, a
+        // primeira detecção vence. O caminho manual rejeita.
+        if dedupe_open_report {
             let existing = fetch_report(&mut tx, installation_id, &existing_id).await?;
             match owner_actor {
                 Some(_) => commit_owner_write(tx, installation_id).await?,

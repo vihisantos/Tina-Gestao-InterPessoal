@@ -3,8 +3,9 @@
 //!
 //! Cobrem: ferramenta requerida por habilidade vigente sem
 //! concessão gera reporte automático ao supervisor hierárquico com
-//! a tarefa preservada e sem inferência; retry da mesma tarefa que
-//! falha igual não duplica a ocorrência; falha transitória de
+//! a tarefa preservada e sem inferência; retry da mesma tarefa não
+//! duplica a ocorrência, nem quando a nova tentativa falha por
+//! motivo diferente (um reporte aberto por tarefa); falha transitória de
 //! inferência não gera reporte; `finish_reason` estruturado
 //! `length`/`content_filter` gera reporte de capacidade/política;
 //! sucesso não gera reporte; isolamento entre empresas e
@@ -252,7 +253,7 @@ impl Fixture {
 /// Incapacidade real detectada pelo runtime (habilidade vigente
 /// requer ferramenta sem concessão) gera reporte automático ao
 /// supervisor hierárquico, preservando a tarefa, sem inferência e
-/// sem duplicar em retry da mesma tarefa/falha.
+/// sem duplicar em retry da mesma tarefa.
 #[tokio::test]
 async fn falta_de_ferramenta_gera_reporte_automatico_sem_duplicar_no_retry() {
     let fixture = Fixture::new("missing-tool").await;
@@ -451,9 +452,9 @@ async fn finish_reason_estruturado_gera_reporte_de_capacidade_e_politica() {
 }
 
 /// Registro automático direto: transitório não grava linha,
-/// incapacidade é idempotente na mesma tarefa/motivo, motivo
-/// diferente na mesma tarefa é rejeitado e outra instalação não
-/// registra nem enxerga o reporte.
+/// incapacidade é idempotente na mesma tarefa (inclusive com
+/// motivo diferente na nova tentativa, que devolve a ocorrência
+/// aberta) e outra instalação não registra nem enxerga o reporte.
 #[tokio::test]
 async fn registro_automatico_idempotente_e_isolado() {
     let fixture = Fixture::new("direct").await;
@@ -504,24 +505,31 @@ async fn registro_automatico_idempotente_e_isolado() {
     assert_eq!(retry.id, first.id, "mesma ocorrência, sem duplicar");
     assert_eq!(fixture.reports().await.len(), 1);
 
-    // Mesma tarefa, motivo diferente: não é o mesmo reporte.
+    // Mesma tarefa, motivo diferente: um reporte aberto por
+    // tarefa — devolve a ocorrência existente (primeira detecção
+    // vence), sem nova linha.
     let other_reason = DetectedExecutionFailure {
         kind: ExecutionFailureKind::CapacityLimit,
         context_summary: "Limite de capacidade atingido durante a tarefa.".into(),
         evidence: vec!["finish_reason do provedor: length".into()],
     };
-    assert!(
-        capacity_report::file_automatic_capacity_report(
-            pool,
-            INSTALLATION,
-            &fixture.employee,
-            "tarefa-direta-1",
-            &other_reason,
-        )
-        .await
-        .is_err(),
-        "motivo diferente na mesma tarefa aberta é rejeitado"
+    let second_reason = capacity_report::file_automatic_capacity_report(
+        pool,
+        INSTALLATION,
+        &fixture.employee,
+        "tarefa-direta-1",
+        &other_reason,
+    )
+    .await
+    .expect("segundo motivo não é erro")
+    .expect("devolve a ocorrência aberta");
+    assert_eq!(second_reason.id, first.id, "mesma ocorrência aberta");
+    assert_eq!(
+        second_reason.reason,
+        CapacityReason::MissingTool,
+        "primeira detecção vence"
     );
+    assert_eq!(fixture.reports().await.len(), 1, "sem nova linha");
 
     // Outra instalação: não registra para este funcionário nem
     // enxerga o reporte existente.
@@ -551,6 +559,82 @@ async fn registro_automatico_idempotente_e_isolado() {
     .expect("fila escopada");
     assert!(foreign_queue.is_empty());
     assert_eq!(fixture.reports().await.len(), 1, "nada vazou nem duplicou");
+
+    fixture.cleanup().await;
+}
+
+/// Mesma tarefa pelo runtime falhando por motivos diferentes em
+/// tentativas distintas mantém um único reporte aberto: a
+/// identidade da tarefa não inclui o motivo, a primeira detecção
+/// vence e a segunda tentativa não cria linha nem evento novo.
+#[tokio::test]
+async fn mesma_tarefa_motivos_diferentes_um_unico_reporte_aberto() {
+    let fixture = Fixture::new("same-task-other-reason").await;
+    let task = "Produza o relatório completo do trimestre.";
+
+    // Primeira tentativa: limite de capacidade (`length`).
+    let fake = FakeComplete::new(vec![finish_response("length")]);
+    fixture
+        .app
+        .run_employee_with(
+            &fixture.employee,
+            task,
+            &fixture.recorder,
+            complete_closure(fake),
+        )
+        .await
+        .expect_err("resposta incompleta falha a execução");
+    let reports = fixture.reports().await;
+    assert_eq!(reports.len(), 1, "primeira detecção gera o reporte");
+    assert_eq!(reports[0].report.reason, CapacityReason::Capacity);
+    let first_id = reports[0].report.id.clone();
+
+    // Segunda tentativa da mesma tarefa, agora falhando por falta
+    // de ferramenta (habilidade vigente sem concessão, antes de
+    // qualquer inferência): nenhum reporte novo nasce.
+    fixture.assign_skill_requiring_tool().await;
+    let fake = FakeComplete::new(vec![]);
+    let error = fixture
+        .app
+        .run_employee_with(
+            &fixture.employee,
+            task,
+            &fixture.recorder,
+            complete_closure(fake.clone()),
+        )
+        .await
+        .expect_err("sem concessão, a execução é recusada");
+    assert!(
+        matches!(error, TinaError::PermissionDenied(_)),
+        "segundo motivo é falta de ferramenta: {error}"
+    );
+    assert_eq!(fake.calls(), 0, "nenhuma inferência sem a ferramenta");
+
+    let reports = fixture.reports().await;
+    assert_eq!(
+        reports.len(),
+        1,
+        "mesma tarefa com motivo diferente não abre segundo reporte"
+    );
+    assert_eq!(reports[0].report.id, first_id, "mesma ocorrência aberta");
+    assert_eq!(
+        reports[0].report.reason,
+        CapacityReason::Capacity,
+        "primeira detecção vence"
+    );
+    assert_eq!(reports[0].report.state, ReportState::Open);
+
+    // Um único evento de registro: a segunda tentativa não gravou
+    // linha nem evento.
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT metadata_json FROM organizational_audit_events \
+         WHERE entity_id = ? AND action = 'capacity_report_filed' ORDER BY rowid",
+    )
+    .bind(&fixture.employee)
+    .fetch_all(fixture.app.database().pool())
+    .await
+    .expect("auditoria do reporte automático");
+    assert_eq!(events.len(), 1, "um evento de registro: {events:?}");
 
     fixture.cleanup().await;
 }

@@ -3509,6 +3509,104 @@ impl TinaApp {
         Ok(metrics)
     }
 
+    /// Porta de sessão para os commands IPC de escrita de reportes
+    /// de incapacidade: a sessão é conferida (com negação auditada)
+    /// antes da validação dos valores recebidos, no padrão de
+    /// [`Self::ensure_owner_review_write`]. Os métodos `owner_*`
+    /// reconferem a sessão ao executar.
+    pub async fn ensure_owner_capacity_write(&self, subject_id: &str, action: &str) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "capacity_report",
+                subject_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registra um reporte de incapacidade para um funcionário
+    /// (issues #31 e #22), pelo caminho do proprietário.
+    ///
+    /// O supervisor gravado é resolvido pela cadeia hierárquica
+    /// real no backend e a classe de tratamento deriva do motivo:
+    /// falha técnica transitória vira nova tentativa com espera e
+    /// nunca fundamenta contratação; incapacidade real escala ao
+    /// supervisor. A tarefa é preservada — nenhuma transição
+    /// operacional acontece neste registro.
+    pub async fn owner_file_capacity_report(
+        &self,
+        employee_id: &str,
+        report: &crate::core::ValidatedCapacityReport,
+    ) -> Result<crate::core::CapacityReport> {
+        self.require_owner(Operation::Write)?;
+        self.owner_employee_company_id(employee_id).await?;
+        let filed = infra::capacity_report::file_capacity_report(
+            self.database.pool(),
+            &self.config.installation_id,
+            employee_id,
+            report,
+            Some(&self.config.owner_uuid),
+        )
+        .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(filed)
+    }
+
+    /// Fila de reportes de incapacidade de uma empresa da
+    /// instalação, do mais antigo ao mais novo.
+    pub async fn owner_company_capacity_reports(
+        &self,
+        company_id: &str,
+        only_open: bool,
+    ) -> Result<Vec<crate::core::CapacityQueueEntry>> {
+        self.require_owner(Operation::Read)?;
+        let belongs = infra::CompanyRepository::new(self.database.pool())
+            .belongs_to_installation(company_id, &self.config.installation_id)
+            .await?;
+        if !belongs {
+            return Err(TinaError::Unauthorized("empresa fora da instalação".into()));
+        }
+        let entries = infra::capacity_report::list_capacity_reports_by_company(
+            self.database.pool(),
+            &self.config.installation_id,
+            company_id,
+            only_open,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(entries)
+    }
+
+    /// Resolve um reporte de incapacidade aberto (issues #31 e
+    /// #22). A resolução é validada contra a classe do reporte:
+    /// erro transitório não gera proposta de contratação.
+    pub async fn owner_resolve_capacity_report(
+        &self,
+        report_id: &str,
+        resolution_code: &str,
+        resolution_note: Option<&str>,
+    ) -> Result<crate::core::CapacityReport> {
+        self.require_owner(Operation::Write)?;
+        let resolved = infra::capacity_report::resolve_capacity_report(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            report_id,
+            resolution_code,
+            resolution_note,
+        )
+        .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(resolved)
+    }
+
     /// Estado operacional atual de um funcionário (issue #61).
     pub async fn owner_employee_operational_state(
         &self,

@@ -733,3 +733,136 @@ export function verifyAgentAuditHistory(
 ): Promise<AuditHistoryVerification> {
   return invoke<AuditHistoryVerification>('verify_agent_audit_history', { employeeId });
 }
+
+/** Motivo de um reporte de incapacidade (issues #31 e #22). */
+export type CapacityReasonCode =
+  | 'missing_skill'
+  | 'missing_tool'
+  | 'policy_denied'
+  | 'technical_failure'
+  | 'capacity';
+
+/** Classe de tratamento derivada do motivo no backend. */
+export type CapacityHandling = 'escalated_to_supervisor' | 'transient_retry';
+
+/** Código de resolução de um reporte de incapacidade. */
+export type CapacityResolutionCode =
+  | 'reassigned'
+  | 'trained'
+  | 'tool_granted'
+  | 'policy_clarified'
+  | 'hiring_requested'
+  | 'retry_succeeded'
+  | 'dismissed';
+
+/** Reporte de incapacidade na fila de supervisão. */
+export type CapacityReport = {
+  reportId: string;
+  employeeId: string;
+  employeeName: string;
+  supervisorId: string | null;
+  supervisorName: string | null;
+  taskId: string;
+  reasonCode: CapacityReasonCode;
+  reasonLabel: string;
+  handling: CapacityHandling;
+  contextSummary: string;
+  evidence: string[];
+  state: 'open' | 'resolved';
+  resolutionCode: CapacityResolutionCode | null;
+  resolutionNote: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+};
+
+/** Motivos selecionáveis ao registrar um reporte, com rótulos. */
+export const CAPACITY_REASONS: { code: CapacityReasonCode; label: string }[] = [
+  { code: 'missing_skill', label: 'Falta de habilidade' },
+  { code: 'missing_tool', label: 'Falta de ferramenta' },
+  { code: 'policy_denied', label: 'Política negou a ação' },
+  { code: 'technical_failure', label: 'Falha técnica transitória' },
+  { code: 'capacity', label: 'Limite de capacidade' }
+];
+
+/**
+ * Resoluções oferecidas para a classe do reporte. Erro transitório
+ * não gera proposta de contratação: só nova tentativa bem-sucedida
+ * ou encerramento sem ação. Incapacidade escalada não se encerra
+ * como nova tentativa. O backend valida a mesma regra.
+ */
+export function capacityResolutionOptions(
+  handling: CapacityHandling
+): { code: CapacityResolutionCode; label: string }[] {
+  if (handling === 'transient_retry') {
+    return [
+      { code: 'retry_succeeded', label: 'Nova tentativa concluiu a tarefa' },
+      { code: 'dismissed', label: 'Encerrar sem ação' }
+    ];
+  }
+  return [
+    { code: 'reassigned', label: 'Redistribuir a tarefa' },
+    { code: 'trained', label: 'Atribuir a habilidade faltante' },
+    { code: 'tool_granted', label: 'Conceder a ferramenta' },
+    { code: 'policy_clarified', label: 'Esclarecer a política' },
+    { code: 'hiring_requested', label: 'Registrar fundamento para requisição de contratação' },
+    { code: 'dismissed', label: 'Encerrar sem ação' }
+  ];
+}
+
+/** Rótulo de quem responde pelo reporte na fila. */
+export function capacityResponsibleLabel(report: CapacityReport): string {
+  return report.supervisorName
+    ? `Supervisor: ${report.supervisorName}`
+    : 'Responsabilidade do proprietário (sem supervisor elegível)';
+}
+
+/** Fila de reportes de incapacidade da empresa. */
+export function listCompanyCapacityReports(
+  companyId: string,
+  onlyOpen: boolean
+): Promise<CapacityReport[]> {
+  return invoke<CapacityReport[]>('list_company_capacity_reports', {
+    companyId,
+    onlyOpen
+  });
+}
+
+/**
+ * Registra um reporte de incapacidade. O supervisor gravado é o
+ * resolvido pela cadeia real no backend; nenhum campo do pedido
+ * declara supervisor, empresa ou classe.
+ */
+export function fileCapacityReport(
+  employeeId: string,
+  request: {
+    taskId: string;
+    reasonCode: CapacityReasonCode;
+    contextSummary: string;
+    evidence: string[];
+  }
+): Promise<CapacityReport> {
+  return invoke<CapacityReport>('file_capacity_report', { employeeId, request });
+}
+
+/** Resolve um reporte aberto com o código escolhido. */
+export function resolveCapacityReport(
+  reportId: string,
+  resolutionCode: CapacityResolutionCode,
+  resolutionNote: string | null
+): Promise<CapacityReport> {
+  return invoke<CapacityReport>('resolve_capacity_report', {
+    reportId,
+    request: { resolutionCode, resolutionNote }
+  });
+}
+
+/** Rótulos dos códigos de resolução para a fila e o histórico. */
+export const CAPACITY_RESOLUTION_LABELS: Record<CapacityResolutionCode, string> = {
+  reassigned: 'Tarefa redistribuída',
+  trained: 'Habilidade atribuída',
+  tool_granted: 'Ferramenta concedida',
+  policy_clarified: 'Política esclarecida',
+  hiring_requested: 'Fundamento para requisição de contratação registrado',
+  retry_succeeded: 'Nova tentativa concluiu a tarefa',
+  dismissed: 'Encerrado sem ação'
+};

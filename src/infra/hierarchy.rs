@@ -190,7 +190,10 @@ impl HierarchyRepository {
         Ok(row.map(Into::into))
     }
 
-    /// Busca funcionário (qualquer status) dentro da empresa.
+    /// Busca candidato a superior dentro da empresa: cargo,
+    /// departamento e empresa ativos (C1 da #169, mesma cadeia da
+    /// criação de funcionário); o status do próprio funcionário é
+    /// conferido pelo chamador, com a mesma mensagem de indisponível.
     pub(crate) async fn find_in_company(
         conn: &mut SqliteConnection,
         employee_id: &str,
@@ -203,7 +206,9 @@ impl HierarchyRepository {
             FROM employees e
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON c.id = d.company_id
             WHERE e.id = ? AND d.company_id = ?
+              AND p.status = 'active' AND d.status = 'active' AND c.status = 'active'
             "#,
         )
         .bind(employee_id)

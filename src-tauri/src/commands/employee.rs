@@ -284,41 +284,6 @@ pub async fn reactivate_employee(
 // Funções auxiliares de validação (backend apenas)
 // ---------------------------------------------------------------------------
 
-struct PositionCompanyInfo {
-    company_id: String,
-}
-
-/// Valida que o cargo existe, está ativo e pertence à instalação.
-/// Retorna o company_id do cargo.
-async fn get_position_company_and_validate(
-    db: &tina::AuthorizedOwnerDatabase<'_>,
-    position_id: &str,
-    installation_id: &str,
-) -> Result<PositionCompanyInfo, String> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        r#"
-        SELECT c.id, c.installation_id
-        FROM positions p
-        JOIN departments d ON p.department_id = d.id
-        JOIN companies c ON d.company_id = c.id
-        WHERE p.id = ? AND p.status = 'active' AND d.status = 'active' AND c.status = 'active'
-        "#,
-    )
-    .bind(position_id)
-    .fetch_optional(db.pool())
-    .await
-    .map_err(|e| tina::TinaError::Database(e).ipc_message("funcionários"))?;
-
-    let (company_id, inst_id) =
-        row.ok_or_else(|| tina::error::IPC_NOT_FOUND_MESSAGE.to_string())?;
-
-    if inst_id != installation_id {
-        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
-    }
-
-    Ok(PositionCompanyInfo { company_id })
-}
-
 /// Valida que a empresa pertence à instalação
 async fn company_belongs_to_installation(
     db: &tina::AuthorizedOwnerDatabase<'_>,
@@ -352,29 +317,4 @@ async fn department_belongs_to_installation(
     .map_err(|e| tina::TinaError::Database(e).ipc_message("funcionários"))?;
 
     Ok(count > 0)
-}
-
-/// Obtém o company_id de um funcionário via cadeia completa, validando instalação
-async fn get_employee_company_id(
-    db: &tina::AuthorizedOwnerDatabase<'_>,
-    employee_id: &str,
-    installation_id: &str,
-) -> Result<String, String> {
-    let row: Option<String> = sqlx::query_scalar(
-        r#"
-        SELECT c.id
-        FROM employees e
-        JOIN positions p ON e.position_id = p.id
-        JOIN departments d ON p.department_id = d.id
-        JOIN companies c ON d.company_id = c.id
-        WHERE e.id = ? AND c.installation_id = ? AND c.status = 'active'
-        "#,
-    )
-    .bind(employee_id)
-    .bind(installation_id)
-    .fetch_optional(db.pool())
-    .await
-    .map_err(|e| tina::TinaError::Database(e).ipc_message("funcionários"))?;
-
-    row.ok_or_else(|| tina::error::IPC_NOT_FOUND_MESSAGE.to_string())
 }

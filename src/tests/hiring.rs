@@ -731,6 +731,29 @@ async fn guards_de_banco_isolamento_hired_e_perfil() {
     .execute(pool)
     .await
     .expect("funcionário manual legítimo");
+    // R1: hired com model_config divergente do modelo proposto
+    // na requisição: barrado.
+    sqlx::query("UPDATE employees SET model_config = 'modelo-divergente' WHERE id = ?")
+        .bind(manual_id)
+        .execute(pool)
+        .await
+        .expect("divergir model_config");
+    assert!(sqlx::query(
+        "UPDATE hiring_requests SET status = 'hired', \
+         owner_decision_at = datetime('now'), hired_employee_id = ? \
+         WHERE id = ?",
+    )
+    .bind(manual_id)
+    .bind(&request.id)
+    .execute(pool)
+    .await
+    .is_err());
+    sqlx::query("UPDATE employees SET model_config = ? WHERE id = ?")
+        .bind(&request.proposed_model_id)
+        .bind(manual_id)
+        .execute(pool)
+        .await
+        .expect("restaurar model_config");
     sqlx::query(
         "UPDATE hiring_requests SET status = 'hired', \
          owner_decision_at = datetime('now'), hired_employee_id = ? \
@@ -765,6 +788,25 @@ async fn guards_de_banco_isolamento_hired_e_perfil() {
         .await
         .is_err());
     }
+    // R1: perfil com CV divergente do aprovado (mesmo nome e
+    // fictitious, conteúdo diverso): barrado.
+    let mut divergent_cv = request.candidate_cv.clone();
+    divergent_cv["position"] = serde_json::Value::String("Cargo Inventado".into());
+    assert!(sqlx::query(
+        "INSERT INTO employee_hiring_profiles \
+           (employee_id, hiring_request_id, installation_id, company_id, \
+            candidate_name, candidate_cv_json) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(manual_id)
+    .bind(&request.id)
+    .bind(INSTALLATION)
+    .bind(&fixture.company)
+    .bind(&request.candidate_name)
+    .bind(divergent_cv.to_string())
+    .execute(pool)
+    .await
+    .is_err());
     // Perfil exato passa.
     sqlx::query(
         "INSERT INTO employee_hiring_profiles \

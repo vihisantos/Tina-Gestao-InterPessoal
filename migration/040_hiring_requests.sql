@@ -184,9 +184,10 @@ END;
 -- ainda aberto e escalado no mesmo escopo, cargo/departamento/
 -- empresa ativos na cadeia da requisição, supervisor (quando
 -- houver) ativo na mesma empresa e funcionário contratado ativo,
--- do cargo, do supervisor e com o nome final da requisição —
--- SQL cru não contrata funcionário de outra empresa nem sobre
--- fundamento já resolvido.
+-- do cargo, do supervisor, com o nome final da requisição e com
+-- o modelo proposto nela — SQL cru não contrata funcionário de
+-- outra empresa, com modelo divergente nem sobre fundamento já
+-- resolvido.
 CREATE TRIGGER IF NOT EXISTS hiring_requests_guard_update
 BEFORE UPDATE ON hiring_requests
 WHEN NEW.id IS NOT OLD.id
@@ -236,6 +237,7 @@ WHEN NEW.id IS NOT OLD.id
           AND e.status = 'active'
           AND e.name = NEW.candidate_name
           AND e.supervisor_id IS NEW.supervisor_id
+          AND e.model_config = NEW.proposed_model_id
      ))
   OR (NEW.status = 'hired' AND NEW.supervisor_id IS NOT NULL
       AND NOT EXISTS (
@@ -273,9 +275,10 @@ END;
 -- Vínculo do currículo persistido: só nasce de requisição já
 -- `hired`, para exatamente o funcionário contratado dela, com
 -- instalação/empresa coincidentes, nome final da requisição e do
--- funcionário e currículo fictício declarado com esse nome. SQL
--- cru não anexa currículo a requisição pendente, a funcionário
--- qualquer nem a empresa divergente.
+-- funcionário e o currículo aprovado nela (só o nome pode
+-- refletir a edição do proprietário na aprovação). SQL cru não
+-- anexa currículo a requisição pendente, a funcionário qualquer,
+-- a empresa divergente nem com conteúdo diverso do aprovado.
 CREATE TRIGGER IF NOT EXISTS employee_hiring_profiles_guard_insert
 BEFORE INSERT ON employee_hiring_profiles
 WHEN NOT EXISTS (
@@ -293,6 +296,8 @@ WHEN NOT EXISTS (
       AND json_extract(NEW.candidate_cv_json, '$.fictitious') = 1
       AND json_extract(NEW.candidate_cv_json, '$.name')
           = NEW.candidate_name
+      AND json_remove(NEW.candidate_cv_json, '$.name')
+          = json_remove(h.candidate_cv_json, '$.name')
 )
 BEGIN
     SELECT RAISE(ABORT, 'hiring profile scope mismatch');

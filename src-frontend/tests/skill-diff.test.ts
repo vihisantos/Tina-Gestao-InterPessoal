@@ -1,4 +1,6 @@
+import { fireEvent, render } from '@testing-library/svelte';
 import { describe, expect, it } from 'vitest';
+import SkillVersionDiff from '../src/lib/components/SkillVersionDiff.svelte';
 import { comparableSkills, diffSkillVersions, parseSkillManifest } from '../src/lib/skill-diff';
 import type { SkillLibraryEntry } from '../src/lib/skills';
 
@@ -134,6 +136,111 @@ describe('diffSkillVersions', () => {
   it('manifesto ilegível não inventa passos', () => {
     const diff = diffSkillVersions(entry({ manifest: 'não é json' }), entry({ version: 2 }));
     expect(diff.steps.map((step) => step.kind)).toEqual(['added', 'added']);
+  });
+});
+
+describe('resumo e bordas do manifesto (A2-A4)', () => {
+  it('mudança só de ferramentas/status aparece em otherChanges, sem 0/0/0 enganoso', () => {
+    const diff = diffSkillVersions(
+      entry({ required_tools: ['chat.send'] }),
+      entry({ version: 2, status: 'retired', required_tools: ['files.write'] })
+    );
+    expect(diff.summary).toEqual({ added: 0, removed: 0, changed: 0 });
+    expect(diff.otherChanges).toEqual(['status', 'ferramentas requeridas']);
+    expect(diff.identical).toBe(false);
+  });
+
+  it('passo não-texto torna o manifesto ilegível, sem filtrar em silêncio', () => {
+    const manifest = JSON.stringify({ steps: ['Abrir', 42], preconditions: ['Cliente'] });
+    expect(parseSkillManifest(manifest)).toEqual({
+      steps: [],
+      preconditions: [],
+      inputSchema: null,
+      outputSchema: null
+    });
+  });
+
+  it('passos são aparados, brancos descartados e steps vazio não cai para procedure', () => {
+    expect(
+      parseSkillManifest(JSON.stringify({ steps: ['  Abrir  ', '   ', 'Responder'] })).steps
+    ).toEqual(['Abrir', 'Responder']);
+    expect(
+      parseSkillManifest(JSON.stringify({ steps: [], procedure: 'Texto único' })).steps
+    ).toEqual([]);
+  });
+
+  it('schema como texto JSON equivale ao mesmo objeto', () => {
+    const before = entry({
+      manifest: JSON.stringify({ steps: [], input_schema: '{"type":"object"}' })
+    });
+    const after = entry({
+      version: 2,
+      manifest: JSON.stringify({ steps: [], input_schema: { type: 'object' } })
+    });
+    const diff = diffSkillVersions(before, after);
+    expect(diff.inputSchema?.changed).toBe(false);
+    expect(diff.identical).toBe(true);
+  });
+});
+
+describe('SkillVersionDiff (componente)', () => {
+  const atendimentoV1 = entry({ version: 1 });
+  const atendimentoV3 = entry({
+    version: 3,
+    manifest: JSON.stringify({ steps: ['Abrir o chamado', 'Responder em até 1 hora'] })
+  });
+  const cobrancaV1 = entry({ skill_id: 's2', name: 'Cobrança', version: 1 });
+  const cobrancaV2 = entry({
+    skill_id: 's2',
+    name: 'Cobrança',
+    version: 2,
+    required_tools: ['files.write']
+  });
+
+  function selects(container: HTMLElement): HTMLSelectElement[] {
+    return [...container.querySelectorAll('select')];
+  }
+
+  it('seletores nascem com as versões do diff exibido (A1)', () => {
+    const view = render(SkillVersionDiff, {
+      props: { skills: [atendimentoV1, atendimentoV3, cobrancaV1, cobrancaV2] }
+    });
+    const [skill, before, after] = selects(view.container);
+    expect(skill.value).toBe('s1');
+    expect(before.value).toBe('1');
+    expect(before.selectedIndex).toBeGreaterThanOrEqual(0);
+    expect(after.value).toBe('3');
+    expect(after.selectedIndex).toBeGreaterThanOrEqual(0);
+    expect(view.getByRole('status').textContent).toContain('Da versão 1 para a 3');
+  });
+
+  it('trocar de habilidade sincroniza os seletores e o resumo (A1/A2)', async () => {
+    const view = render(SkillVersionDiff, {
+      props: { skills: [atendimentoV1, atendimentoV3, cobrancaV1, cobrancaV2] }
+    });
+    await fireEvent.change(selects(view.container)[0], { target: { value: 's2' } });
+    const [, before, after] = selects(view.container);
+    expect(before.value).toBe('1');
+    expect(after.value).toBe('2');
+    const status = view.getByRole('status').textContent ?? '';
+    expect(status).toContain('Da versão 1 para a 2');
+    // Só ferramentas mudaram: resumo nomeia a mudança, sem 0/0/0.
+    expect(status).toContain('mudou: ferramentas requeridas');
+    expect(status).not.toContain('0 item');
+  });
+
+  it('recarregamento sem a versão selecionada mostra o fallback do diff (A1)', async () => {
+    const view = render(SkillVersionDiff, {
+      props: { skills: [atendimentoV1, atendimentoV3] }
+    });
+    await fireEvent.change(selects(view.container)[1], { target: { value: '3' } });
+    expect(selects(view.container)[1].value).toBe('3');
+    const atendimentoV2 = entry({ version: 2 });
+    await view.rerender({ skills: [atendimentoV1, atendimentoV2] });
+    const [, before, after] = selects(view.container);
+    expect(before.value).toBe('1');
+    expect(after.value).toBe('2');
+    expect(view.getByRole('status').textContent).toContain('versões 1 e 2 são idênticas');
   });
 });
 

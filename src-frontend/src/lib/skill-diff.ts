@@ -57,6 +57,12 @@ export interface SkillVersionDiff {
   outputSchema: FieldDiff | null;
   /** Contagem de itens adicionados/removidos/alterados (passos + pré-condições). */
   summary: { added: number; removed: number; changed: number };
+  /**
+   * Rótulos pt-BR das mudanças fora de passos/pré-condições (campos,
+   * ferramentas, schemas), para o resumo nunca ler "0/0/0" quando
+   * só elas mudaram.
+   */
+  otherChanges: string[];
 }
 
 interface ParsedManifest {
@@ -68,10 +74,13 @@ interface ParsedManifest {
 
 function stringList(value: unknown): string[] {
   if (Array.isArray(value)) {
-    return value.filter((item): item is string => typeof item === 'string');
+    return value
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
   }
   if (typeof value === 'string' && value.trim().length > 0) {
-    return [value];
+    return [value.trim()];
   }
   return [];
 }
@@ -92,14 +101,28 @@ function stableStringify(value: unknown): string {
 
 function schemaText(value: unknown): string | null {
   if (value === undefined || value === null) return null;
-  return typeof value === 'string' ? value : stableStringify(value);
+  if (typeof value === 'string') {
+    // Schema gravado como texto JSON equivale ao mesmo objeto:
+    // normaliza para não contar como alteração (A4).
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (parsed !== null && typeof parsed === 'object') return stableStringify(parsed);
+    } catch {
+      // Texto livre: compara como está.
+    }
+    return value;
+  }
+  return stableStringify(value);
 }
 
 /**
- * Leitura tolerante do manifesto, espelhando o backend: `steps` é a
- * lista de passos; sem ela, `procedure`/`instructions` é o texto
- * único do procedimento. Manifesto ilegível vira listas vazias,
- * sem inventar conteúdo.
+ * Leitura do manifesto espelhando o backend (`parse_manifest`):
+ * `steps` em array tem precedência (inclusive vazio, sem cair para
+ * `procedure`), passo não-texto torna o manifesto ilegível
+ * (fail-closed, sem filtrar em silêncio) e passos são aparados com
+ * brancos descartados. Sem array `steps`, `procedure`/`instructions`
+ * é o texto único. Manifesto ilegível vira listas vazias, sem
+ * inventar conteúdo.
  */
 export function parseSkillManifest(manifest: string): ParsedManifest {
   let parsed: Record<string, unknown> = {};
@@ -111,8 +134,13 @@ export function parseSkillManifest(manifest: string): ParsedManifest {
   } catch {
     // Manifesto ilegível: diff mostra ausência, não conteúdo inventado.
   }
-  let steps = stringList(parsed.steps);
-  if (steps.length === 0) {
+  let steps: string[];
+  if (Array.isArray(parsed.steps)) {
+    if (parsed.steps.some((step) => typeof step !== 'string')) {
+      return { steps: [], preconditions: [], inputSchema: null, outputSchema: null };
+    }
+    steps = stringList(parsed.steps);
+  } else {
     steps = stringList(parsed.procedure ?? parsed.instructions);
   }
   return {
@@ -187,6 +215,17 @@ export function diffSkillVersions(
     removed: items.filter((item) => item.kind === 'removed').length,
     changed: items.filter((item) => item.kind === 'changed').length
   };
+  const otherChanges = [
+    ...(name.changed ? ['nome'] : []),
+    ...(objective.changed ? ['objetivo'] : []),
+    ...(status.changed ? ['status'] : []),
+    ...(scope.changed ? ['escopo'] : []),
+    ...(requiredTools.added.length > 0 || requiredTools.removed.length > 0
+      ? ['ferramentas requeridas']
+      : []),
+    ...(inputSchema?.changed ? ['schema de entrada'] : []),
+    ...(outputSchema?.changed ? ['schema de saída'] : [])
+  ];
   const identical =
     !name.changed &&
     !objective.changed &&
@@ -210,7 +249,8 @@ export function diffSkillVersions(
     requiredTools,
     inputSchema,
     outputSchema,
-    summary
+    summary,
+    otherChanges
   };
 }
 

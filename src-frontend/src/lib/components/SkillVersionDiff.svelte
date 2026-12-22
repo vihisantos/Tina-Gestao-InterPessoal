@@ -26,6 +26,18 @@
   );
   const diff = $derived(before && after ? diffSkillVersions(before, after) : null);
 
+  // Seletores usam value+onchange a partir de before/after derivados
+  // (não bind:value no estado cru): na montagem e num recarregamento
+  // sem a versão selecionada, o seletor mostra exatamente a versão
+  // do diff exibido, nunca um valor sem opção correspondente.
+  function pickBefore(event: Event) {
+    beforeVersion = Number((event.currentTarget as HTMLSelectElement).value);
+  }
+
+  function pickAfter(event: Event) {
+    afterVersion = Number((event.currentTarget as HTMLSelectElement).value);
+  }
+
   function pickSkill(event: Event) {
     const skillId = (event.currentTarget as HTMLSelectElement).value;
     selectedSkillId = skillId;
@@ -97,7 +109,7 @@
       </label>
       <label>
         Versão de origem
-        <select bind:value={beforeVersion}>
+        <select value={before.version} onchange={pickBefore}>
           {#each group.versions as version (version.version)}
             <option value={version.version}>
               Versão {version.version} ({SKILL_STATUS_LABELS[version.status]})
@@ -107,7 +119,7 @@
       </label>
       <label>
         Versão de destino
-        <select bind:value={afterVersion}>
+        <select value={after.version} onchange={pickAfter}>
           {#each group.versions as version (version.version)}
             <option value={version.version}>
               Versão {version.version} ({SKILL_STATUS_LABELS[version.status]})
@@ -125,9 +137,14 @@
       </p>
     {:else}
       <p role="status">
-        Da versão {before.version} para a {after.version}: {diff.summary.added} item(ns)
-        adicionado(s), {diff.summary.removed} removido(s), {diff.summary.changed} alterado(s)
-        entre passos e pré-condições.
+        Da versão {before.version} para a {after.version}:
+        {#if diff.summary.added === 0 && diff.summary.removed === 0 && diff.summary.changed === 0}
+          sem mudança entre passos e pré-condições; mudou: {diff.otherChanges.join(', ')}.
+        {:else}
+          {diff.summary.added} item(ns) adicionado(s), {diff.summary.removed} removido(s),
+          {diff.summary.changed} alterado(s) entre passos e pré-condições{#if diff.otherChanges.length > 0};
+            também mudou: {diff.otherChanges.join(', ')}{/if}.
+        {/if}
       </p>
     {/if}
 

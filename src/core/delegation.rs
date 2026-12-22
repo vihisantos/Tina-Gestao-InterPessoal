@@ -356,6 +356,12 @@ pub fn validate_idempotency_key(value: &str) -> TinaResult<String> {
 /// Contexto de autorização do funcionário delegado: sempre
 /// funcionário da própria empresa, nunca proprietário, mesmo quando
 /// a delegação parte da Tina coordenadora ou do proprietário.
+///
+/// Limite honesto: ainda não há consumidor de produção — a
+/// execução real pelo executor depende do chat por funcionário
+/// (#76–#82). Até lá isto é regra de domínio testada, não
+/// enforcement ligado; quem ligar o executor deve construir o
+/// contexto do delegado por aqui.
 pub fn assignee_actor_context(
     installation_id: &str,
     assignee_id: &str,

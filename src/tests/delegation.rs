@@ -234,6 +234,18 @@ async fn ponta_a_ponta_aprovacao_execucao_e_conclusao_idempotente() {
             .await,
         events_before
     );
+    // Mesma chave com resumo diverso também é recusada: repetir a
+    // conclusão não troca o resultado registrado em silêncio.
+    assert!(fixture
+        .app
+        .owner_transition_delegation(
+            &created.id,
+            DelegationAction::Complete,
+            Some("resumo diferente do registrado"),
+            Some("conclusao-1"),
+        )
+        .await
+        .is_err());
     // Chave diversa sobre delegação concluída é recusada.
     assert!(fixture
         .app
@@ -505,6 +517,131 @@ async fn cancelamento_falha_e_guardas_de_banco() {
     .bind(&fixture.outsider)
     .bind(INSTALLATION)
     .bind(&fixture.company)
+    .execute(pool)
+    .await
+    .is_err());
+
+    // Linha legada cruzando empresas não vira controlada por UPDATE
+    // cru — nem já concluída com profundidade, teto e resultado
+    // forjados, nem como proposta, nem preparando os campos aos
+    // poucos. A linha legada em si continua utilizável como legada.
+    sqlx::query(
+        "INSERT INTO delegations (id, delegante_id, delegado_id, task_description, status) \
+         VALUES ('legada-cruzada', ?, ?, 'tarefa legada', 'pending')",
+    )
+    .bind(&fixture.supervisor)
+    .bind(&fixture.outsider)
+    .execute(pool)
+    .await
+    .expect("linha legada nasce como legada");
+    assert!(sqlx::query(
+        "UPDATE delegations SET controlled_state = 'completed', status = 'completed', \
+         installation_id = ?, company_id = ?, origin_kind = 'supervisor', \
+         requires_approval = 0, depth = 3, authority_ceiling = 999, \
+         idempotency_key = 'forjada', completion_key = 'forjada-fim', \
+         result = 'forged', completed_at = datetime('now') \
+         WHERE id = 'legada-cruzada'"
+    )
+    .bind(INSTALLATION)
+    .bind(&fixture.company)
+    .execute(pool)
+    .await
+    .is_err());
+    assert!(sqlx::query(
+        "UPDATE delegations SET controlled_state = 'proposed', \
+         installation_id = ?, company_id = ? WHERE id = 'legada-cruzada'"
+    )
+    .bind(INSTALLATION)
+    .bind(&fixture.company)
+    .execute(pool)
+    .await
+    .is_err());
+    assert!(
+        sqlx::query("UPDATE delegations SET company_id = ? WHERE id = 'legada-cruzada'")
+            .bind(&fixture.company)
+            .execute(pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE delegations SET status = 'in_progress' WHERE id = 'legada-cruzada'")
+        .execute(pool)
+        .await
+        .expect("legada continua legada");
+    assert_eq!(
+        fixture
+            .scalar(
+                "SELECT COUNT(*) FROM organizational_audit_events \
+                 WHERE entity_type = 'delegation' AND entity_id = 'legada-cruzada'"
+            )
+            .await,
+        0
+    );
+
+    // Trilha não aceita evento forjado: duplicado, com origem
+    // arbitrária ou repetindo um passo já registrado.
+    assert!(sqlx::query(
+        "INSERT INTO delegation_events (id, delegation_id, installation_id, \
+         company_id, from_state, to_state, actor_kind, note) \
+         VALUES ('evento-forjado', ?, ?, ?, 'completed', 'proposed', 'owner', 'nota')",
+    )
+    .bind(&proposed.id)
+    .bind(INSTALLATION)
+    .bind(&fixture.company)
+    .execute(pool)
+    .await
+    .is_err());
+    assert!(sqlx::query(
+        "INSERT INTO delegation_events (id, delegation_id, installation_id, \
+         company_id, from_state, to_state, actor_kind) \
+         VALUES ('evento-duplicado', ?, ?, ?, NULL, 'proposed', 'owner')",
+    )
+    .bind(&proposed.id)
+    .bind(INSTALLATION)
+    .bind(&fixture.company)
+    .execute(pool)
+    .await
+    .is_err());
+    fixture
+        .transition(&proposed.id, DelegationAction::Submit, None, None)
+        .await;
+    assert!(sqlx::query(
+        "INSERT INTO delegation_events (id, delegation_id, installation_id, \
+         company_id, from_state, to_state, actor_kind) \
+         VALUES ('evento-repetido', ?, ?, ?, 'proposed', 'awaiting_approval', 'owner')",
+    )
+    .bind(&proposed.id)
+    .bind(INSTALLATION)
+    .bind(&fixture.company)
+    .execute(pool)
+    .await
+    .is_err());
+
+    // Cancelar por SQL cru não grava resultado nem motivo, e
+    // resultado/motivo não mudam fora de conclusão/falha.
+    let executing = fixture.create(&fixture.specialist, "cru-2", false).await;
+    fixture
+        .transition(&executing.id, DelegationAction::Approve, None, None)
+        .await;
+    assert!(sqlx::query(
+        "UPDATE delegations SET controlled_state = 'cancelled', status = 'cancelled', \
+         result = 'polluted result', error_message = 'polluted', \
+         completed_at = datetime('now') WHERE id = ?"
+    )
+    .bind(&executing.id)
+    .execute(pool)
+    .await
+    .is_err());
+    assert!(
+        sqlx::query("UPDATE delegations SET result = 'cedo demais' WHERE id = ?")
+            .bind(&executing.id)
+            .execute(pool)
+            .await
+            .is_err()
+    );
+    assert!(sqlx::query(
+        "UPDATE delegations SET state_changed_at = datetime('now', '+1 hour') WHERE id = ?"
+    )
+    .bind(&executing.id)
     .execute(pool)
     .await
     .is_err());

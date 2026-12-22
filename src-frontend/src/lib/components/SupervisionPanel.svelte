@@ -98,6 +98,7 @@
   let delegationAssigneeId = $state('');
   let delegationTask = $state('');
   let delegationRequiresApproval = $state(true);
+  let delegationOrigin = $state<'tina' | 'supervisor'>('tina');
   let delegationNotes = $state<Record<string, string>>({});
 
   let detailReason = $state('');
@@ -420,7 +421,7 @@
         assigneeId: delegationAssigneeId,
         parentDelegationId: null,
         taskDescription: delegationTask.trim(),
-        origin: 'tina',
+        origin: delegationOrigin,
         requiresApproval: delegationRequiresApproval,
         idempotencyKey: `ui-${crypto.randomUUID()}`
       });
@@ -970,16 +971,21 @@
     <label for="delegation-delegator">Quem delega</label>
     <select id="delegation-delegator" bind:value={delegationDelegatorId} disabled={busyId !== ''}>
       <option value="">Selecione</option>
-      {#each companyEmployees as employee (employee.id)}
+      {#each companyEmployees.filter((employee) => employee.active) as employee (employee.id)}
         <option value={employee.id}>{employee.name}</option>
       {/each}
     </select>
     <label for="delegation-assignee">Funcionário especialista</label>
     <select id="delegation-assignee" bind:value={delegationAssigneeId} disabled={busyId !== ''}>
       <option value="">Selecione</option>
-      {#each companyEmployees as employee (employee.id)}
+      {#each companyEmployees.filter((employee) => employee.active) as employee (employee.id)}
         <option value={employee.id}>{employee.name}</option>
       {/each}
+    </select>
+    <label for="delegation-origin">Origem</label>
+    <select id="delegation-origin" bind:value={delegationOrigin} disabled={busyId !== ''}>
+      <option value="tina">Tina coordenadora</option>
+      <option value="supervisor">Supervisor</option>
     </select>
     <label for="delegation-task">Tarefa delegada</label>
     <input

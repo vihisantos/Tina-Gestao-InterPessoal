@@ -342,11 +342,19 @@ pub async fn transition_controlled_delegation(
     let current_state = DelegationState::from_db(&current.controlled_state)
         .ok_or_else(|| TinaError::Other("delegação fora do domínio".into()))?;
 
-    // Idempotência de conclusão e de cancelamento.
+    // Idempotência de conclusão e de cancelamento. Mesma chave com
+    // resumo diverso é recusada, como na criação: repetir a
+    // conclusão não troca o resultado registrado em silêncio.
     if action == DelegationAction::Complete && current_state == DelegationState::Completed {
         if completion_key.is_some()
             && current.completion_key.as_deref() == completion_key.as_deref()
         {
+            let summary = validate_result_summary(note.as_deref().unwrap_or_default())?;
+            if current.result.as_deref() != Some(summary.as_str()) {
+                return Err(TinaError::Validation(
+                    "chave de conclusão já usada com outro resumo".into(),
+                ));
+            }
             let delegation = current.into_delegation()?;
             commit_owner_write(tx, installation_id).await?;
             return Ok(delegation);

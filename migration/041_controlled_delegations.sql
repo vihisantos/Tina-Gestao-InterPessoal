@@ -10,7 +10,10 @@
 -- idempotência de criação e de conclusão e trilha legível de eventos.
 -- O `status` legado é mantido sincronizado por trigger para os
 -- consumidores existentes. Linhas legadas (sem `controlled_state`)
--- não são alteradas nem passam pelas guardas novas.
+-- não são alteradas e nunca viram controladas por UPDATE: a
+-- conversão é recusada no banco (delegação controlada só nasce
+-- pelo INSERT guardado abaixo), para nenhuma linha antiga pular
+-- o nascimento validado nem a auditoria.
 --
 -- Migration aditiva: colunas novas anuláveis, tabela de eventos,
 -- índices e triggers. Nenhum dado existente é alterado.
@@ -219,9 +222,51 @@ WHEN OLD.controlled_state IS NOT NULL
         AND NEW.completion_key IS NOT OLD.completion_key)
     OR (NEW.controlled_state NOT IN ('completed', 'failed', 'cancelled')
         AND NEW.completed_at IS NOT NULL)
+    -- Resultado só nasce na conclusão e motivo só na falha:
+    -- cancelar (ou qualquer outra transição) não grava nem altera
+    -- `result`/`error_message`, e estado final não mistura os dois.
+    OR (NEW.result IS NOT OLD.result
+        AND NEW.controlled_state <> 'completed')
+    OR (NEW.error_message IS NOT OLD.error_message
+        AND NEW.controlled_state <> 'failed')
+    OR (NEW.controlled_state = 'completed'
+        AND NEW.error_message IS NOT NULL)
+    OR (NEW.controlled_state = 'failed' AND NEW.result IS NOT NULL)
+    OR (NEW.controlled_state = 'cancelled'
+        AND (NEW.result IS NOT NULL OR NEW.error_message IS NOT NULL))
+    -- `state_changed_at` só anda junto com a transição de estado;
+    -- o no-op de `updated_at` não o move.
+    OR (NEW.controlled_state IS OLD.controlled_state
+        AND NEW.state_changed_at IS NOT OLD.state_changed_at)
   )
 BEGIN
     SELECT RAISE(ABORT, 'invalid controlled delegation transition');
+END;
+
+-- Linha legada permanece legada: converter uma delegação antiga
+-- (sem `controlled_state`) em controlada por UPDATE é recusado,
+-- inclusive já em estado final e inclusive preparando os campos
+-- controlados aos poucos. Sem isso, uma linha legada cruzando
+-- empresas viraria `completed` com profundidade/teto/resultado
+-- forjados, sem passar pelo nascimento guardado e sem evento de
+-- auditoria. Delegação controlada só nasce pelo INSERT guardado.
+CREATE TRIGGER IF NOT EXISTS delegations_legacy_reject_conversion
+BEFORE UPDATE ON delegations
+WHEN OLD.controlled_state IS NULL
+  AND (
+    NEW.controlled_state IS NOT NULL
+    OR NEW.installation_id IS NOT OLD.installation_id
+    OR NEW.company_id IS NOT OLD.company_id
+    OR NEW.origin_kind IS NOT OLD.origin_kind
+    OR NEW.requires_approval IS NOT OLD.requires_approval
+    OR NEW.depth IS NOT OLD.depth
+    OR NEW.authority_ceiling IS NOT OLD.authority_ceiling
+    OR NEW.idempotency_key IS NOT OLD.idempotency_key
+    OR NEW.completion_key IS NOT OLD.completion_key
+    OR NEW.state_changed_at IS NOT OLD.state_changed_at
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'legacy delegation cannot become controlled');
 END;
 
 CREATE TRIGGER IF NOT EXISTS delegations_controlled_reject_delete
@@ -231,9 +276,21 @@ BEGIN
     SELECT RAISE(ABORT, 'controlled delegations are append-only: DELETE rejected');
 END;
 
--- Evento só nasce para delegação controlada do mesmo escopo, já no
--- estado de destino registrado (a transição e o evento são a mesma
--- transação no backend).
+-- Evento só nasce coerente com a trilha já registrada: delegação
+-- controlada do mesmo escopo, já no estado de destino (transição e
+-- evento são a mesma transação no backend), `from_state` igual ao
+-- `to_state` do último evento (ou nascimento `proposed` sem evento
+-- anterior), passo válido da máquina de estados, ator supervisor
+-- sempre identificado por funcionário da mesma empresa e nota
+-- nunca copiando resultado/motivo de conclusão ou falha. Evento
+-- duplicado ou com origem arbitrária é recusado.
+--
+-- Limite honesto: quem já tem escrita crua no banco ainda pode
+-- executar uma transição válida e registrar o evento coerente
+-- dela como `owner` — o banco não autentica o ator. A trilha é
+-- coerente e append-only, não assinada; fechar esse resíduo pede
+-- assinatura dos eventos ou o executor autenticado do chat por
+-- funcionário (#76–#82), condição de reabertura registrada.
 CREATE TRIGGER IF NOT EXISTS delegation_events_guard_insert
 BEFORE INSERT ON delegation_events
 WHEN NOT EXISTS (
@@ -242,7 +299,52 @@ WHEN NOT EXISTS (
       AND d.controlled_state = NEW.to_state
       AND d.installation_id = NEW.installation_id
       AND d.company_id = NEW.company_id
+      AND (
+        (NEW.from_state IS NULL AND NEW.to_state = 'proposed'
+          AND NOT EXISTS (
+            SELECT 1 FROM delegation_events e
+            WHERE e.delegation_id = NEW.delegation_id
+          ))
+        OR (NEW.from_state IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM delegation_events last
+            WHERE last.delegation_id = NEW.delegation_id
+              AND last.to_state = NEW.from_state
+              AND last.rowid = (
+                SELECT MAX(rowid) FROM delegation_events
+                WHERE delegation_id = NEW.delegation_id
+              )
+          )
+          AND (
+            (NEW.from_state = 'proposed'
+              AND NEW.to_state = 'awaiting_approval'
+              AND d.requires_approval = 1)
+            OR (NEW.from_state = 'proposed'
+              AND NEW.to_state = 'executing'
+              AND d.requires_approval = 0)
+            OR (NEW.from_state = 'awaiting_approval'
+              AND NEW.to_state = 'executing')
+            OR (NEW.from_state = 'executing'
+              AND NEW.to_state = 'awaiting')
+            OR (NEW.from_state = 'awaiting'
+              AND NEW.to_state = 'executing')
+            OR (NEW.from_state IN ('executing', 'awaiting')
+              AND NEW.to_state IN ('completed', 'failed'))
+            OR (NEW.from_state IN (
+                  'proposed', 'awaiting_approval', 'executing', 'awaiting')
+              AND NEW.to_state = 'cancelled')
+          ))
+      )
 )
+  OR (NEW.actor_kind = 'supervisor') <> (NEW.actor_employee_id IS NOT NULL)
+  OR (NEW.actor_employee_id IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM employees actor
+      JOIN positions ap ON ap.id = actor.position_id
+      JOIN departments ad ON ad.id = ap.department_id
+      WHERE actor.id = NEW.actor_employee_id
+        AND ad.company_id = NEW.company_id
+  ))
+  OR (NEW.to_state IN ('completed', 'failed') AND NEW.note IS NOT NULL)
 BEGIN
     SELECT RAISE(ABORT, 'delegation event scope mismatch');
 END;

@@ -7,7 +7,12 @@ import {
   auditPersonLabel,
   auditResourceLabel,
   canTransition,
+  capacityResolutionOptions,
+  capacityResponsibleLabel,
   classifyReviewReturn,
+  fileCapacityReport,
+  listCompanyCapacityReports,
+  resolveCapacityReport,
   currentDelegationLink,
   decideExecutionReview,
   deliveredReviewContent,
@@ -564,5 +569,75 @@ describe('revisão de execução (issue #158)', () => {
         decisionState: 'deciding'
       })
     ).toBe('pending');
+  });
+});
+
+describe('reportes de incapacidade', () => {
+  it('transitório não oferece contratação nem medida de incapacidade', () => {
+    expect(capacityResolutionOptions('transient_retry').map((option) => option.code)).toEqual([
+      'retry_succeeded',
+      'dismissed'
+    ]);
+  });
+
+  it('incapacidade escalada não se resolve como nova tentativa', () => {
+    const codes = capacityResolutionOptions('escalated_to_supervisor').map(
+      (option) => option.code
+    );
+    expect(codes).toContain('hiring_requested');
+    expect(codes).not.toContain('retry_succeeded');
+  });
+
+  it('rótulo de responsabilidade distingue supervisor e proprietário', () => {
+    const base = {
+      reportId: 'rep-1',
+      employeeId: 'emp-1',
+      employeeName: 'Funcionária Um',
+      taskId: 'tarefa-1',
+      reasonCode: 'missing_skill' as const,
+      reasonLabel: 'falta de habilidade',
+      handling: 'escalated_to_supervisor' as const,
+      contextSummary: 'contexto',
+      evidence: [],
+      state: 'open' as const,
+      resolutionCode: null,
+      resolutionNote: null,
+      createdAt: '2026-12-21 10:00:00',
+      resolvedAt: null
+    };
+    expect(
+      capacityResponsibleLabel({ ...base, supervisorId: 'sup-1', supervisorName: 'Supervisora' })
+    ).toBe('Supervisor: Supervisora');
+    expect(capacityResponsibleLabel({ ...base, supervisorId: null, supervisorName: null })).toContain(
+      'proprietário'
+    );
+  });
+
+  it('registra, lista e resolve pelos commands próprios sem declarar supervisor', async () => {
+    await fileCapacityReport('emp-1', {
+      taskId: 'tarefa-1',
+      reasonCode: 'missing_skill',
+      contextSummary: 'contexto suficiente',
+      evidence: []
+    });
+    expect(invokeMock).toHaveBeenCalledWith('file_capacity_report', {
+      employeeId: 'emp-1',
+      request: {
+        taskId: 'tarefa-1',
+        reasonCode: 'missing_skill',
+        contextSummary: 'contexto suficiente',
+        evidence: []
+      }
+    });
+    await listCompanyCapacityReports('comp-1', true);
+    expect(invokeMock).toHaveBeenCalledWith('list_company_capacity_reports', {
+      companyId: 'comp-1',
+      onlyOpen: true
+    });
+    await resolveCapacityReport('rep-1', 'trained', null);
+    expect(invokeMock).toHaveBeenCalledWith('resolve_capacity_report', {
+      reportId: 'rep-1',
+      request: { resolutionCode: 'trained', resolutionNote: null }
+    });
   });
 });

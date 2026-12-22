@@ -5,6 +5,7 @@
 
 pub mod assignment;
 pub mod authorization;
+pub mod capacity_report;
 pub mod company;
 pub mod department;
 pub mod employee;
@@ -23,6 +24,7 @@ mod scheduler;
 mod tina;
 
 pub use assignment::*;
+pub use capacity_report::*;
 pub use company::*;
 pub use department::*;
 pub use employee::*;

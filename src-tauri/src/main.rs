@@ -718,6 +718,9 @@ fn main() {
             commands::decide_execution_review,
             commands::delivered_review_content,
             commands::execution_review_state,
+            commands::file_capacity_report,
+            commands::list_company_capacity_reports,
+            commands::resolve_capacity_report,
             commands::supervision_central_metrics
         ])
         .run(tauri::generate_context!())

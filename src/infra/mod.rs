@@ -9,6 +9,8 @@ mod agent_model_profile;
 mod agent_permissions;
 mod assignment;
 pub mod audit;
+/// Reporte de incapacidade e escalonamento ao supervisor (#31/#22).
+pub mod capacity_report;
 pub mod chat;
 /// Ferramentas administrativas do chat e propostas persistidas.
 pub mod chat_tools;

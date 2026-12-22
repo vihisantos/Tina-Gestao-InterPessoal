@@ -5,7 +5,14 @@
   import Button from './Button.svelte';
   import type { EmployeeDirectoryEntry } from '$lib/personnel';
   import {
+    CAPACITY_REASONS,
+    CAPACITY_RESOLUTION_LABELS,
     ORIGIN_LABELS,
+    capacityResolutionOptions,
+    capacityResponsibleLabel,
+    fileCapacityReport,
+    listCompanyCapacityReports,
+    resolveCapacityReport,
     STATE_LABELS,
     approvalQueue,
     currentDelegationLink,
@@ -29,6 +36,9 @@
     transitionActorLabel,
     transitionEmployeeState,
     transitionResponsibleLabel,
+    type CapacityReasonCode,
+    type CapacityReport,
+    type CapacityResolutionCode,
     type CompanyOption,
     type ExecutionReview,
     type OperationalSnapshot,
@@ -56,6 +66,16 @@
   let reviews = $state<ExecutionReview[]>([]);
   let deliveredByEmployee = $state<Record<string, string>>({});
 
+  let capacityReports = $state<CapacityReport[]>([]);
+  let capacityLoadError = $state('');
+  let capacityEmployeeId = $state('');
+  let capacityTaskId = $state('');
+  let capacityReason = $state<CapacityReasonCode>('missing_skill');
+  let capacityContext = $state('');
+  let capacityEvidence = $state('');
+  let resolutionChoices = $state<Record<string, CapacityResolutionCode>>({});
+  let resolutionNotes = $state<Record<string, string>>({});
+
   let detailReason = $state('');
   let detailDelegation = $state('');
 
@@ -73,6 +93,19 @@
   const selectedRow = $derived(rows.find((row) => row.employee.id === selectedId));
   const nameById = $derived(
     new Map(employees.map((employee) => [employee.id, employee.name]))
+  );
+  const openCapacityReports = $derived(
+    capacityReports.filter((report) => report.state === 'open')
+  );
+  const resolvedCapacityReports = $derived(
+    capacityReports.filter((report) => report.state === 'resolved')
+  );
+  const capacityFormValid = $derived(
+    capacityEmployeeId !== '' &&
+      capacityTaskId.trim() !== '' &&
+      capacityTaskId.trim().length <= 128 &&
+      capacityContext.trim().length >= 10 &&
+      capacityContext.trim().length <= 2000
   );
   const detailReasonValid = $derived(isValidTransitionReason(detailReason));
   const detailLink = $derived(currentDelegationLink(selectedRow?.snapshot ?? null));
@@ -106,6 +139,11 @@
     const currentEpoch = ++epoch;
     snapshots = [];
     reviews = [];
+    capacityReports = [];
+    capacityLoadError = '';
+    capacityEmployeeId = '';
+    resolutionChoices = {};
+    resolutionNotes = {};
     queueResponsibility = {};
     queueReasons = {};
     selectedId = '';
@@ -127,6 +165,18 @@
       } catch {
         reviews = [];
       }
+      // Reportes de incapacidade da empresa (issues #31 e #22):
+      // abertos aguardam resolução; resolvidos ficam como histórico.
+      try {
+        const reportRows = await listCompanyCapacityReports(companyId, false);
+        if (currentEpoch !== epoch) return;
+        capacityReports = reportRows;
+        seedResolutionChoices(reportRows);
+      } catch (cause) {
+        if (currentEpoch !== epoch) return;
+        capacityReports = [];
+        capacityLoadError = friendlyError(cause);
+      }
       // Responsável de cada funcionário aguardando aprovação: a fila
       // mostra quem responde antes da decisão.
       const waiting = snapshotRows.filter(
@@ -147,6 +197,82 @@
       if (currentEpoch === epoch) error = friendlyError(cause);
     } finally {
       if (currentEpoch === epoch) loadingPresence = false;
+    }
+  }
+
+  function seedResolutionChoices(reports: CapacityReport[]) {
+    const choices = { ...resolutionChoices };
+    for (const report of reports) {
+      if (report.state === 'open' && !choices[report.reportId]) {
+        choices[report.reportId] = capacityResolutionOptions(report.handling)[0].code;
+      }
+    }
+    resolutionChoices = choices;
+  }
+
+  async function reloadCapacityReports() {
+    if (!companyId) return;
+    const reportRows = await listCompanyCapacityReports(companyId, false);
+    capacityReports = reportRows;
+    capacityLoadError = '';
+    seedResolutionChoices(reportRows);
+  }
+
+  async function submitCapacityReport() {
+    if (busyId || !capacityFormValid) return;
+    busyId = 'capacity-file';
+    error = '';
+    notice = '';
+    try {
+      const evidence = capacityEvidence
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line !== '');
+      const filed = await fileCapacityReport(capacityEmployeeId, {
+        taskId: capacityTaskId.trim(),
+        reasonCode: capacityReason,
+        contextSummary: capacityContext.trim(),
+        evidence
+      });
+      notice =
+        filed.handling === 'transient_retry'
+          ? `Reporte de ${filed.employeeName} registrado como falha transitória: a tarefa fica preservada para nova tentativa com espera, sem proposta de contratação.`
+          : `Reporte de ${filed.employeeName} registrado e escalado. ${capacityResponsibleLabel(filed)}. A tarefa fica preservada.`;
+      capacityTaskId = '';
+      capacityContext = '';
+      capacityEvidence = '';
+      await reloadCapacityReports();
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
+  }
+
+  async function resolveCapacity(report: CapacityReport) {
+    if (busyId) return;
+    const code =
+      resolutionChoices[report.reportId] ??
+      capacityResolutionOptions(report.handling)[0].code;
+    const note = (resolutionNotes[report.reportId] ?? '').trim();
+    busyId = `capacity-resolve-${report.reportId}`;
+    error = '';
+    notice = '';
+    try {
+      const resolved = await resolveCapacityReport(
+        report.reportId,
+        code,
+        note === '' ? null : note
+      );
+      notice =
+        resolved.resolutionCode === 'hiring_requested'
+          ? `Reporte de ${resolved.employeeName} resolvido com fundamento para a requisição de contratação. Nenhum funcionário foi criado: a contratação segue a etapa de aprovação do proprietário.`
+          : `Reporte de ${resolved.employeeName} resolvido: ${resolved.resolutionCode ? CAPACITY_RESOLUTION_LABELS[resolved.resolutionCode].toLowerCase() : 'encerrado'}.`;
+      await reloadCapacityReports();
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
     }
   }
 
@@ -478,6 +604,167 @@
       {/each}
     {/if}
 
+
+    <h3>Reportes de incapacidade</h3>
+    <p class="meta">
+      Quando um funcionário não consegue concluir uma tarefa, o reporte preserva a tarefa e o
+      contexto e escala ao supervisor hierárquico resolvido pela cadeia real. Falha técnica
+      transitória (provedor, rede, limite de taxa) é outra classe: vira nova tentativa com
+      espera e nunca fundamenta proposta de contratação.
+    </p>
+    {#if capacityLoadError}
+      <p class="error" role="alert">{capacityLoadError}</p>
+    {/if}
+
+    <article class="entry">
+      <div class="entry-head"><strong>Registrar reporte</strong></div>
+      <label for="capacity-employee">Funcionário que não conseguiu concluir</label>
+      <select id="capacity-employee" bind:value={capacityEmployeeId} disabled={busyId !== ''}>
+        <option value="">Selecione um funcionário</option>
+        {#each companyEmployees.filter((employee) => employee.active) as employee (employee.id)}
+          <option value={employee.id}>{employee.name} · {employee.position}</option>
+        {/each}
+      </select>
+      <label for="capacity-task">Tarefa preservada (identificador)</label>
+      <input
+        id="capacity-task"
+        type="text"
+        bind:value={capacityTaskId}
+        placeholder="Ex.: tarefa-42"
+        disabled={busyId !== ''}
+      />
+      <label for="capacity-reason">Motivo</label>
+      <select id="capacity-reason" bind:value={capacityReason} disabled={busyId !== ''}>
+        {#each CAPACITY_REASONS as reason (reason.code)}
+          <option value={reason.code}>{reason.label}</option>
+        {/each}
+      </select>
+      {#if capacityReason === 'technical_failure'}
+        <p class="meta">
+          Falha transitória: o reporte fica como nova tentativa com espera e não gera proposta
+          de contratação.
+        </p>
+      {/if}
+      <label for="capacity-context">Contexto da impossibilidade</label>
+      <textarea
+        id="capacity-context"
+        bind:value={capacityContext}
+        rows="3"
+        placeholder="Ex.: a tarefa exige análise fiscal e não tenho essa habilidade vinculada"
+        disabled={busyId !== ''}
+      ></textarea>
+      <label for="capacity-evidence">Evidências curtas (uma por linha, opcional)</label>
+      <textarea
+        id="capacity-evidence"
+        bind:value={capacityEvidence}
+        rows="2"
+        placeholder="Ex.: habilidade fiscal ausente no vínculo"
+        disabled={busyId !== ''}
+      ></textarea>
+      <div class="actions">
+        <Button
+          onclick={() => void submitCapacityReport()}
+          disabled={busyId !== '' || !capacityFormValid}
+        >
+          Registrar reporte
+        </Button>
+      </div>
+      {#if !capacityFormValid}
+        <p class="meta">
+          Selecione o funcionário, identifique a tarefa e descreva o contexto com pelo menos 10
+          caracteres. O supervisor é resolvido pelo sistema, não escolhido aqui.
+        </p>
+      {/if}
+    </article>
+
+    {#if openCapacityReports.length === 0}
+      <p class="empty">Nenhum reporte de incapacidade aberto agora.</p>
+    {:else}
+      {#each openCapacityReports as report (report.reportId)}
+        <article class="entry">
+          <div class="entry-head">
+            <strong>{report.employeeName}</strong>
+            <Badge>{report.reasonLabel}</Badge>
+            <Badge>
+              {report.handling === 'transient_retry'
+                ? 'Nova tentativa com espera'
+                : 'Escalado ao supervisor'}
+            </Badge>
+          </div>
+          <p class="meta">
+            {capacityResponsibleLabel(report)} · tarefa {report.taskId} · registrado em
+            {formatInstant(report.createdAt)}
+          </p>
+          <p class="content">{report.contextSummary}</p>
+          {#if report.evidence.length > 0}
+            <ul class="evidence">
+              {#each report.evidence as item, index (index)}
+                <li>{item}</li>
+              {/each}
+            </ul>
+          {/if}
+          <label for="capacity-resolution-{report.reportId}">Resolução</label>
+          <select
+            id="capacity-resolution-{report.reportId}"
+            bind:value={resolutionChoices[report.reportId]}
+            disabled={busyId !== ''}
+          >
+            {#each capacityResolutionOptions(report.handling) as option (option.code)}
+              <option value={option.code}>{option.label}</option>
+            {/each}
+          </select>
+          {#if resolutionChoices[report.reportId] === 'hiring_requested'}
+            <p class="meta">
+              Isso registra só o fundamento. Nenhum funcionário é criado aqui: a requisição e a
+              aprovação do proprietário são a etapa seguinte.
+            </p>
+          {/if}
+          <label for="capacity-note-{report.reportId}">Nota da resolução (opcional)</label>
+          <input
+            id="capacity-note-{report.reportId}"
+            type="text"
+            bind:value={resolutionNotes[report.reportId]}
+            placeholder="Ex.: sem cobertura na equipe para essa competência"
+            disabled={busyId !== ''}
+          />
+          <div class="actions">
+            <Button
+              onclick={() => void resolveCapacity(report)}
+              disabled={busyId !== ''}
+            >
+              Resolver reporte
+            </Button>
+          </div>
+        </article>
+      {/each}
+    {/if}
+
+    {#if resolvedCapacityReports.length > 0}
+      <h4>Reportes resolvidos</h4>
+      <ul class="rows">
+        {#each resolvedCapacityReports as report (report.reportId)}
+          <li class="row">
+            <div class="row-main">
+              <strong>{report.employeeName}</strong>
+              <span class="meta">
+                {report.reasonLabel} · tarefa {report.taskId} ·
+                {report.resolutionCode
+                  ? CAPACITY_RESOLUTION_LABELS[report.resolutionCode]
+                  : 'resolvido'}
+                {#if report.resolvedAt}
+                  · em {formatInstant(report.resolvedAt)}
+                {/if}
+              </span>
+              {#if report.resolutionNote}
+                <span class="meta">{report.resolutionNote}</span>
+              {/if}
+            </div>
+            <Badge tone="ok">Resolvido</Badge>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
     {#each Object.entries(deliveredByEmployee) as [employeeId, text] (employeeId)}
       <article class="entry">
         <div class="entry-head">
@@ -639,7 +926,8 @@
     color: var(--tina-text);
   }
   select,
-  input {
+  input,
+  textarea {
     padding: 0.55rem 0.75rem;
     border: 1px solid var(--tina-border-strong);
     border-radius: var(--tina-radius-md);
@@ -744,6 +1032,12 @@
   .content {
     margin: 0.2rem 0;
     color: var(--tina-text);
+  }
+  .evidence {
+    margin: 0;
+    padding-left: 1.2rem;
+    color: var(--tina-text);
+    font-size: 0.88rem;
   }
   .review-content {
     margin: 0;

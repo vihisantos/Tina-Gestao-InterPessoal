@@ -918,17 +918,17 @@ async fn forward_fix_034_repairs_broken_superseded_by_from_020_backfill() {
 }
 
 /// Gap-fill a partir do journal da main (001-012 + 022-031): o migrator
-/// completo precisa aplicar 013-021, 032, 034, 035, 036, 037 e 038 abaixo do máximo já
+/// completo precisa aplicar 013-021, 032, 034, 035, 036, 037, 038 e 039 abaixo do máximo já
 /// aplicado, preservando os dados. A versão 033 fica vaga de propósito (D3
-/// reserva a 034 para o forward-fix); o journal final é 1..=32 + 34 + 35 + 36 + 37 + 38.
+/// reserva a 034 para o forward-fix); o journal final é 1..=32 + 34 + 35 + 36 + 37 + 38 + 39.
 #[tokio::test]
 async fn gap_fill_from_main_journal_applies_pilha_b_and_034() {
     let dir = tmp("gap-fill-main-journal");
     let path = dir.join("tina.db");
     assert_eq!(
         expected_versions(),
-        (1..=32).chain([34, 35, 36, 37, 38]).collect::<Vec<_>>(),
-        "journal canônico final: 1..=32 + 34 + 35 + 36 + 37 + 38, com 033 vaga"
+        (1..=32).chain([34, 35, 36, 37, 38, 39]).collect::<Vec<_>>(),
+        "journal canônico final: 1..=32 + 34 + 35 + 36 + 37 + 38 + 39, com 033 vaga"
     );
     let seeded: Vec<i64> = (1..=12).chain(22..=31).collect();
     {

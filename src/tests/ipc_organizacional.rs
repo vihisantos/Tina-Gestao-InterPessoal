@@ -135,6 +135,17 @@ fn ipc_message_preserva_erros_de_dominio() {
         "falha ao gravar em C:/Users/vitor/dados/arquivo",
         "falha ao gravar em d:\\dados\\arquivo",
         "DROP TABLE employees executado",
+        // A1 (auditoria da PR #185): caminho Windows real segue
+        // barrado no início da string e após espaço, parêntese e aspas.
+        "C:/dados/arquivo inacessível",
+        "falha (D:\\dados\\arquivo)",
+        "falha em \"e:/dados/arquivo\"",
+        // A3: marcadores SQL e de caminho somados na mesma rodada.
+        "DROP INDEX idx_employees executado",
+        "CREATE TRIGGER trg_audit executado",
+        "CREATE VIEW vw_resumo executado",
+        "falha ao gravar em /var/lib/tina/arquivo",
+        "falha ao gravar em ~/dados/arquivo",
     ] {
         let msg = TinaError::Validation(contaminada.into()).ipc_message("funcionários");
         assert_eq!(
@@ -147,6 +158,18 @@ fn ipc_message_preserva_erros_de_dominio() {
     // Horário não é caminho: dois-pontos sem barra atravessa.
     let horario = TinaError::Validation("reunião às 10:30 inválida".into()).ipc_message("chat");
     assert_eq!(horario, "validação falhou: reunião às 10:30 inválida");
+
+    // A1 (auditoria da PR #185): URL legítima não é caminho Windows.
+    // A janela `s:/` de `https://` tem letra alfanumérica antes da
+    // suposta unidade; a mensagem de domínio com link atravessa.
+    for legitima in [
+        "link inválido: https://exemplo.com/pagina",
+        "link inválido: http://exemplo.com",
+        "veja (https://exemplo.com) para detalhes",
+    ] {
+        let msg = TinaError::Validation(legitima.into()).ipc_message("chat");
+        assert_eq!(msg, format!("validação falhou: {legitima}"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,6 +1084,62 @@ async fn superior_cargo_inativo_e_reativacao_em_empresa_inativa() {
     app.owner_reactivate_employee(&employee.id)
         .await
         .expect("reactivate after company active");
+
+    drop(app);
+    cleanup_test_db(&path_str);
+}
+
+/// A2 (auditoria da PR #185): a segunda organização pessoal, mesmo
+/// com nome diferente, não é código/nome duplicado — é a regra de
+/// uma organização pessoal por instalação, e a mensagem IPC nomeia
+/// essa regra sem expor índice, tabela ou texto do SQLite. Nome de
+/// empresa empresarial duplicado segue com a orientação de código/nome.
+#[tokio::test]
+async fn segunda_organizacao_pessoal_nao_e_codigo_ou_nome_duplicado() {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-ipc-185-a2-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let app = crate::TinaApp::initialize_at(&path, "ipc-185-a2-install", "owner-ipc-185-a2")
+        .await
+        .expect("initialize app");
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    app.owner_create_company_with_kind("Vida pessoal", "personal")
+        .await
+        .expect("first personal organization");
+
+    // Nome diferente não destrava: a mensagem não pode mandar usar
+    // outro código ou nome.
+    let second_personal = app
+        .owner_create_company_with_kind("Outra vida", "personal")
+        .await
+        .unwrap_err()
+        .ipc_message("empresas");
+    assert_eq!(
+        second_personal,
+        "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
+    );
+    assert_sem_detalhe_interno(&second_personal);
+    assert!(!second_personal.contains("idx_companies_one_personal"));
+
+    // Duplicidade real de nome empresarial mantém a orientação M2.
+    app.owner_create_company("Empresa A2")
+        .await
+        .expect("business company");
+    let duplicate_name = app
+        .owner_create_company("Empresa A2")
+        .await
+        .unwrap_err()
+        .ipc_message("empresas");
+    assert_eq!(
+        duplicate_name,
+        "Já existe um registro com esse código ou nome em empresas. Use outro e tente novamente."
+    );
+    assert_sem_detalhe_interno(&duplicate_name);
 
     drop(app);
     cleanup_test_db(&path_str);

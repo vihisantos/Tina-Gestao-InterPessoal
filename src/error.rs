@@ -111,9 +111,13 @@ impl TinaError {
             TinaError::Database(sqlx::Error::RowNotFound) => IPC_NOT_FOUND_MESSAGE.to_string(),
             // M2 (#169): código/nome duplicado nas áreas organizacionais
             // ganha mensagem de domínio específica, sem expor tabela,
-            // coluna ou texto do SQLite. Fora dessas áreas, uma
-            // violação de unicidade pode ser invariante interna
-            // (proposta pendente, revisão ativa) e segue genérica.
+            // coluna ou texto do SQLite. A classificação lê a constraint
+            // violada só internamente: nem toda unicidade dessas áreas é
+            // código/nome (a segunda organização pessoal viola o índice
+            // de uma por instalação, e unicidade interna da transação,
+            // como auditoria/histórico, não é duplicidade do usuário).
+            // Fora dessas áreas segue genérica, porque unicidade pode
+            // ser invariante interna (proposta pendente, revisão ativa).
             TinaError::Database(sqlx::Error::Database(db))
                 if db.is_unique_violation()
                     && matches!(
@@ -121,9 +125,7 @@ impl TinaError {
                         "empresas" | "departamentos" | "cargos" | "funcionários"
                     ) =>
             {
-                format!(
-                    "Já existe um registro com esse código ou nome em {operation}. Use outro e tente novamente."
-                )
+                unique_violation_message(db.as_ref(), operation, &generic)
             }
             TinaError::Database(_)
             | TinaError::Migration(_)
@@ -154,6 +156,49 @@ impl TinaError {
     }
 }
 
+/// Mensagem de domínio para violação de unicidade nas áreas
+/// organizacionais, classificada pela constraint violada sem expor
+/// tabela, coluna, índice ou texto do SQLite:
+///
+/// - organização pessoal duplicada (índice de uma por instalação):
+///   trocar o nome não destrava, então a orientação nomeia a regra;
+/// - código/nome duplicado nas unicidades organizacionais conhecidas
+///   (empresa, departamento, cargo e funcionário): orientação de
+///   usar outro código ou nome;
+/// - qualquer outra unicidade (invariante interna da transação, como
+///   auditoria ou histórico): mensagem genérica, sem rotular como
+///   duplicidade do usuário.
+fn unique_violation_message(
+    db: &dyn sqlx::error::DatabaseError,
+    operation: &str,
+    generic: &dyn Fn() -> String,
+) -> String {
+    let detail = format!("{} {}", db.constraint().unwrap_or_default(), db.message()).to_lowercase();
+    // O SQLite nomeia as colunas do índice parcial, não o índice:
+    // a organização pessoal duplicada viola só `installation_id`,
+    // enquanto o nome duplicado viola `installation_id` + `name`.
+    if detail.contains("idx_companies_one_personal")
+        || (detail.contains("companies.installation_id") && !detail.contains("companies.name"))
+    {
+        "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
+            .to_string()
+    } else if [
+        "companies.name",
+        "departments.code",
+        "positions.name",
+        "employees.name",
+    ]
+    .iter()
+    .any(|column| detail.contains(column))
+    {
+        format!(
+            "Já existe um registro com esse código ou nome em {operation}. Use outro e tente novamente."
+        )
+    } else {
+        generic()
+    }
+}
+
 /// Marcadores de detalhe interno que nunca devem atravessar o IPC:
 /// nomes de bibliotecas, fragmentos de SQL, erros crus do SQLite e
 /// caminhos de arquivo. A comparação é insensível a caixa.
@@ -166,9 +211,12 @@ fn contains_internal_detail(message: &str) -> bool {
         "delete from",
         "update ",
         "drop table",
+        "drop index",
         "alter table",
         "create table",
         "create index",
+        "create trigger",
+        "create view",
         "pragma",
         "attach ",
         "vacuum",
@@ -189,6 +237,8 @@ fn contains_internal_detail(message: &str) -> bool {
         "/home/",
         "/users/",
         "/tmp/",
+        "/var/",
+        "~/",
         "appdata",
         "\\\\",
     ];
@@ -199,11 +249,16 @@ fn contains_internal_detail(message: &str) -> bool {
 /// Caminho absoluto do Windows (`C:/...` ou `C:\\...`) de qualquer
 /// unidade, mesmo sem extensão conhecida (M1 da #169: `C:/dados/arquivo`
 /// sem `.db` atravessava a segunda camada). Exige a barra logo após os
-/// dois-pontos para não confundir horário ou proporção com caminho.
+/// dois-pontos para não confundir horário ou proporção com caminho, e
+/// que o caractere anterior à letra da unidade não seja alfanumérico:
+/// sem essa fronteira, a janela `s:/` de `https://...` (ou `e:/` de
+/// `chave:/valor`) genericizava mensagem de domínio legítima com link.
 fn has_windows_drive_path(lowered: &str) -> bool {
     let bytes = lowered.as_bytes();
-    bytes.windows(3).any(|window| {
-        window[0].is_ascii_alphabetic()
+    bytes.windows(3).enumerate().any(|(index, window)| {
+        let at_boundary = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        at_boundary
+            && window[0].is_ascii_alphabetic()
             && window[1] == b':'
             && (window[2] == b'/' || window[2] == b'\\')
     })

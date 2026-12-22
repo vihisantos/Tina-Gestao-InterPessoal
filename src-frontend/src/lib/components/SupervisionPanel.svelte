@@ -10,8 +10,12 @@
     ORIGIN_LABELS,
     capacityResolutionOptions,
     capacityResponsibleLabel,
+    createHiringRequest,
+    decideHiringRequest,
     fileCapacityReport,
+    HIRING_DECISION_LABELS,
     listCompanyCapacityReports,
+    listCompanyHiringRequests,
     resolveCapacityReport,
     STATE_LABELS,
     approvalQueue,
@@ -39,6 +43,8 @@
     type CapacityReasonCode,
     type CapacityReport,
     type CapacityResolutionCode,
+    type HiringDecision,
+    type HiringRequest,
     type CompanyOption,
     type ExecutionReview,
     type OperationalSnapshot,
@@ -75,6 +81,10 @@
   let capacityEvidence = $state('');
   let resolutionChoices = $state<Record<string, CapacityResolutionCode>>({});
   let resolutionNotes = $state<Record<string, string>>({});
+  let hiringRequests = $state<HiringRequest[]>([]);
+  let hiringLoadError = $state('');
+  let hiringNames = $state<Record<string, string>>({});
+  let hiringNotes = $state<Record<string, string>>({});
 
   let detailReason = $state('');
   let detailDelegation = $state('');
@@ -99,6 +109,12 @@
   );
   const resolvedCapacityReports = $derived(
     capacityReports.filter((report) => report.state === 'resolved')
+  );
+  const pendingHiringRequests = $derived(
+    hiringRequests.filter((request) => request.status === 'pending_owner')
+  );
+  const decidedHiringRequests = $derived(
+    hiringRequests.filter((request) => request.status !== 'pending_owner')
   );
   const capacityFormValid = $derived(
     capacityEmployeeId !== '' &&
@@ -141,6 +157,10 @@
     reviews = [];
     capacityReports = [];
     capacityLoadError = '';
+    hiringRequests = [];
+    hiringLoadError = '';
+    hiringNames = {};
+    hiringNotes = {};
     capacityEmployeeId = '';
     resolutionChoices = {};
     resolutionNotes = {};
@@ -176,6 +196,18 @@
         if (currentEpoch !== epoch) return;
         capacityReports = [];
         capacityLoadError = friendlyError(cause);
+      }
+      // Requisições de contratação da empresa (issue #31): o
+      // cartão de decisão do proprietário.
+      try {
+        const hiringRows = await listCompanyHiringRequests(companyId);
+        if (currentEpoch !== epoch) return;
+        hiringRequests = hiringRows;
+        seedHiringNames(hiringRows);
+      } catch (cause) {
+        if (currentEpoch !== epoch) return;
+        hiringRequests = [];
+        hiringLoadError = friendlyError(cause);
       }
       // Responsável de cada funcionário aguardando aprovação: a fila
       // mostra quem responde antes da decisão.
@@ -268,6 +300,69 @@
         resolved.resolutionCode === 'hiring_requested'
           ? `Reporte de ${resolved.employeeName} resolvido com fundamento para a requisição de contratação. Nenhum funcionário foi criado: a contratação segue a etapa de aprovação do proprietário.`
           : `Reporte de ${resolved.employeeName} resolvido: ${resolved.resolutionCode ? CAPACITY_RESOLUTION_LABELS[resolved.resolutionCode].toLowerCase() : 'encerrado'}.`;
+      await reloadCapacityReports();
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
+  }
+
+  function seedHiringNames(requests: HiringRequest[]) {
+    const names = { ...hiringNames };
+    for (const request of requests) {
+      if (request.status === 'pending_owner' && !names[request.requestId]) {
+        names[request.requestId] = request.candidateName;
+      }
+    }
+    hiringNames = names;
+  }
+
+  async function reloadHiringRequests() {
+    if (!companyId) return;
+    const hiringRows = await listCompanyHiringRequests(companyId);
+    hiringRequests = hiringRows;
+    hiringLoadError = '';
+    seedHiringNames(hiringRows);
+  }
+
+  async function requestHiring(report: CapacityReport) {
+    if (busyId) return;
+    busyId = `hiring-create-${report.reportId}`;
+    error = '';
+    notice = '';
+    try {
+      const created = await createHiringRequest(report.reportId);
+      notice = `Requisição de contratação gerada para ${created.candidateName} (${created.positionName}). Nenhum agente foi criado: a decisão é do proprietário, no cartão abaixo.`;
+      await reloadHiringRequests();
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
+  }
+
+  async function decideHiring(request: HiringRequest, decision: HiringDecision) {
+    if (busyId) return;
+    busyId = `hiring-decide-${request.requestId}`;
+    error = '';
+    notice = '';
+    try {
+      const note = (hiringNotes[request.requestId] ?? '').trim();
+      const name = (hiringNames[request.requestId] ?? '').trim();
+      const decided = await decideHiringRequest(
+        request.requestId,
+        decision,
+        note === '' ? null : note,
+        decision === 'approve' && name !== '' ? name : null
+      );
+      notice =
+        decided.status === 'hired'
+          ? `Contratação aprovada: ${decided.hiredEmployeeName ?? decided.candidateName} entrou como ${decided.positionName}, com o modelo ${decided.proposedModelId}. O reporte original ficou preservado e ligado à requisição.`
+          : decided.status === 'adjustments_requested'
+            ? 'Ajustes solicitados. Nenhum agente foi criado e o reporte segue aberto para uma nova proposta.'
+            : 'Contratação recusada. Nenhum agente foi criado e o reporte segue aberto.';
+      await reloadHiringRequests();
       await reloadCapacityReports();
     } catch (cause) {
       error = friendlyError(cause);
@@ -734,6 +829,14 @@
             >
               Resolver reporte
             </Button>
+            {#if report.handling === 'escalated_to_supervisor'}
+              <Button
+                onclick={() => void requestHiring(report)}
+                disabled={busyId !== ''}
+              >
+                Gerar requisição de contratação
+              </Button>
+            {/if}
           </div>
         </article>
       {/each}
@@ -760,6 +863,107 @@
               {/if}
             </div>
             <Badge tone="ok">Resolvido</Badge>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
+    <h3>Contratação por aprovação do proprietário</h3>
+    <p class="meta">
+      A partir de um reporte escalado, a Tina monta um candidato fictício brasileiro com
+      currículo funcional fictício, justificativa e modelo NVIDIA NIM pelo perfil do cargo.
+      Só o proprietário decide: até a aprovação, nenhum agente operacional, ferramenta ou
+      custo é criado.
+    </p>
+    {#if hiringLoadError}
+      <p class="error" role="alert">{hiringLoadError}</p>
+    {/if}
+    {#if pendingHiringRequests.length === 0}
+      <p class="empty">Nenhuma requisição de contratação aguardando decisão agora.</p>
+    {:else}
+      {#each pendingHiringRequests as request (request.requestId)}
+        <article class="entry">
+          <div class="entry-head">
+            <strong>{request.candidateName}</strong>
+            <Badge>{request.positionName}</Badge>
+            <Badge>{request.statusLabel}</Badge>
+          </div>
+          <p class="meta">
+            {request.companyName} · {request.departmentName} ·
+            {request.supervisorName
+              ? `supervisor: ${request.supervisorName}`
+              : 'sem supervisor elegível (responsabilidade do proprietário)'} ·
+            reporte de {request.reporterName} · tarefa {request.originatingTaskId}
+          </p>
+          <p class="content">{request.businessJustification}</p>
+          <p class="meta">
+            Currículo funcional fictício: {request.candidateCv.nature ??
+              'personagem de IA; não é uma pessoa real'}.
+            {request.candidateCv.experience ?? ''}
+          </p>
+          {#if request.candidateCv.responsibilities}
+            <p class="content">{request.candidateCv.responsibilities}</p>
+          {/if}
+          <p class="meta">Competências propostas: {request.proposedCompetencies.join('; ')}</p>
+          <p class="meta">Modelo NVIDIA NIM pelo perfil do cargo: {request.proposedModelId}</p>
+          <p class="meta">{request.modelJustification}</p>
+          <p class="meta">Permissões propostas: {request.proposedPermissions.join('; ')}</p>
+          <label for="hiring-name-{request.requestId}">Nome do candidato (editável na aprovação)</label>
+          <input
+            id="hiring-name-{request.requestId}"
+            type="text"
+            bind:value={hiringNames[request.requestId]}
+            disabled={busyId !== ''}
+          />
+          <label for="hiring-note-{request.requestId}">Nota da decisão (opcional)</label>
+          <input
+            id="hiring-note-{request.requestId}"
+            type="text"
+            bind:value={hiringNotes[request.requestId]}
+            placeholder="Ex.: ajustar o recorte do cargo antes de contratar"
+            disabled={busyId !== ''}
+          />
+          <div class="actions">
+            <Button
+              onclick={() => void decideHiring(request, 'approve')}
+              disabled={busyId !== ''}
+            >
+              {HIRING_DECISION_LABELS.approve}
+            </Button>
+            <Button
+              onclick={() => void decideHiring(request, 'request_adjustments')}
+              disabled={busyId !== ''}
+            >
+              {HIRING_DECISION_LABELS.request_adjustments}
+            </Button>
+            <Button
+              onclick={() => void decideHiring(request, 'reject')}
+              disabled={busyId !== ''}
+            >
+              {HIRING_DECISION_LABELS.reject}
+            </Button>
+          </div>
+        </article>
+      {/each}
+    {/if}
+    {#if decidedHiringRequests.length > 0}
+      <h4>Requisições decididas</h4>
+      <ul class="rows">
+        {#each decidedHiringRequests as request (request.requestId)}
+          <li class="row">
+            <div class="row-main">
+              <strong>{request.hiredEmployeeName ?? request.candidateName}</strong>
+              <span class="meta">
+                {request.positionName} · {request.statusLabel} · modelo
+                {request.proposedModelId}
+                {#if request.decisionNote}
+                  · {request.decisionNote}
+                {/if}
+              </span>
+            </div>
+            <Badge tone={request.status === 'hired' ? 'ok' : 'default'}>
+              {request.statusLabel}
+            </Badge>
           </li>
         {/each}
       </ul>

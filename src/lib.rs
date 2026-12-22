@@ -3607,6 +3607,75 @@ impl TinaApp {
         Ok(resolved)
     }
 
+    /// Gera a requisição de contratação a partir de um reporte de
+    /// incapacidade aberto e escalado (issue #31). A requisição
+    /// nasce aguardando o proprietário: nenhum agente operacional,
+    /// ferramenta ou custo existe antes da aprovação explícita.
+    pub async fn owner_create_hiring_request(
+        &self,
+        report_id: &str,
+    ) -> Result<crate::core::HiringRequest> {
+        self.require_owner(Operation::Write)?;
+        let created = infra::hiring::create_hiring_request_from_report(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            report_id,
+        )
+        .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(created)
+    }
+
+    /// Fila de requisições de contratação de uma empresa da
+    /// instalação, para o cartão de decisão do proprietário.
+    pub async fn owner_company_hiring_requests(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::core::HiringQueueEntry>> {
+        self.require_owner(Operation::Read)?;
+        let belongs = infra::CompanyRepository::new(self.database.pool())
+            .belongs_to_installation(company_id, &self.config.installation_id)
+            .await?;
+        if !belongs {
+            return Err(TinaError::Unauthorized("empresa fora da instalação".into()));
+        }
+        let entries = infra::hiring::list_hiring_requests_by_company(
+            self.database.pool(),
+            &self.config.installation_id,
+            company_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(entries)
+    }
+
+    /// Decisão do proprietário sobre a requisição de contratação
+    /// (issue #31): aprovar cria funcionário, perfil de modelo e
+    /// currículo persistido em transação idempotente; solicitar
+    /// ajustes ou não contratar encerram sem criar agente.
+    pub async fn owner_decide_hiring_request(
+        &self,
+        request_id: &str,
+        decision: crate::core::HiringDecision,
+        decision_note: Option<&str>,
+        edited_candidate_name: Option<&str>,
+    ) -> Result<crate::core::HiringRequest> {
+        self.require_owner(Operation::Write)?;
+        let decided = infra::hiring::decide_hiring_request(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            request_id,
+            decision,
+            decision_note,
+            edited_candidate_name,
+        )
+        .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(decided)
+    }
+
     /// Estado operacional atual de um funcionário (issue #61).
     pub async fn owner_employee_operational_state(
         &self,

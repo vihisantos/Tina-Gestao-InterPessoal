@@ -866,3 +866,84 @@ export const CAPACITY_RESOLUTION_LABELS: Record<CapacityResolutionCode, string> 
   retry_succeeded: 'Nova tentativa concluiu a tarefa',
   dismissed: 'Encerrado sem ação'
 };
+
+/** Estado de uma requisição de contratação (issue #31). */
+export type HiringStatus =
+  | 'pending_owner'
+  | 'hired'
+  | 'rejected'
+  | 'adjustments_requested';
+
+/** As três decisões do proprietário sobre o cartão. */
+export type HiringDecision = 'approve' | 'request_adjustments' | 'reject';
+
+/** Cartão de decisão de contratação da tela de supervisão. */
+export type HiringRequest = {
+  requestId: string;
+  companyName: string;
+  departmentName: string;
+  positionName: string;
+  supervisorName: string | null;
+  reporterName: string;
+  originatingReportId: string;
+  originatingTaskId: string;
+  candidateName: string;
+  candidateCv: {
+    fictitious?: boolean;
+    nature?: string;
+    competencies?: string[];
+    responsibilities?: string;
+    experience?: string;
+  };
+  businessJustification: string;
+  proposedCompetencies: string[];
+  proposedModelId: string;
+  modelJustification: string;
+  proposedPermissions: string[];
+  status: HiringStatus;
+  statusLabel: string;
+  decisionNote: string | null;
+  hiredEmployeeName: string | null;
+  createdAt: string;
+  ownerDecisionAt: string | null;
+};
+
+/** Rótulos das três decisões do cartão de contratação. */
+export const HIRING_DECISION_LABELS: Record<HiringDecision, string> = {
+  approve: 'Aprovar contratação',
+  request_adjustments: 'Solicitar ajustes',
+  reject: 'Não contratar'
+};
+
+/**
+ * Gera a requisição de contratação a partir de um reporte aberto e
+ * escalado. Antes da aprovação do proprietário, nenhum agente
+ * operacional, ferramenta ou custo é criado.
+ */
+export function createHiringRequest(reportId: string): Promise<HiringRequest> {
+  return invoke<HiringRequest>('create_hiring_request', { reportId });
+}
+
+/** Fila de requisições de contratação da empresa. */
+export function listCompanyHiringRequests(
+  companyId: string
+): Promise<HiringRequest[]> {
+  return invoke<HiringRequest[]>('list_company_hiring_requests', { companyId });
+}
+
+/**
+ * Registra a decisão do proprietário. Aprovar cria o funcionário
+ * em transação idempotente; solicitar ajustes ou não contratar
+ * encerram a requisição sem criar agente.
+ */
+export function decideHiringRequest(
+  requestId: string,
+  decision: HiringDecision,
+  decisionNote: string | null,
+  candidateName: string | null
+): Promise<HiringRequest> {
+  return invoke<HiringRequest>('decide_hiring_request', {
+    requestId,
+    request: { decision, decisionNote, candidateName }
+  });
+}

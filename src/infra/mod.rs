@@ -24,6 +24,8 @@ pub mod employee_runtime;
 /// Revisão do responsável na execução: retenção e decisão (#158).
 pub mod execution_review;
 mod hierarchy;
+/// Contratação por aprovação do proprietário (#31).
+pub mod hiring;
 mod hr_contracts;
 mod hr_tools;
 mod installation;

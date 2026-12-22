@@ -735,6 +735,9 @@ fn main() {
             commands::file_capacity_report,
             commands::list_company_capacity_reports,
             commands::resolve_capacity_report,
+            commands::create_hiring_request,
+            commands::list_company_hiring_requests,
+            commands::decide_hiring_request,
             commands::supervision_central_metrics
         ])
         .run(tauri::generate_context!())

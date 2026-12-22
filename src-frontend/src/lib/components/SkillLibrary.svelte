@@ -2,6 +2,7 @@
   import Card from './Card.svelte';
   import Badge from './Badge.svelte';
   import Button from './Button.svelte';
+  import SkillVersionDiff from './SkillVersionDiff.svelte';
   import {
     SKILL_STATUS_LABELS,
     manifestSteps,
@@ -154,6 +155,9 @@
       </div>
     {/if}
   </Card>
+  {#if !loading && !error && skills.length > 0}
+    <SkillVersionDiff {skills} />
+  {/if}
 </section>
 
 <style>

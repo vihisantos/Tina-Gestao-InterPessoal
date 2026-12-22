@@ -22,6 +22,12 @@
 //! contratação; incapacidade real escala ao supervisor. Os CHECKs
 //! da migration 039 impõem a mesma correspondência no banco.
 //!
+//! [`file_automatic_capacity_report`] é o caminho do runtime: só
+//! incapacidade real detectada em ponto estruturado do executor
+//! vira reporte (idempotente em retries da mesma tarefa, qualquer
+//! que seja o motivo detectado na nova tentativa);
+//! falha transitória/técnica não gera reporte algum.
+//!
 //! [`resolve_capacity_report`] é o caminho do proprietário:
 //! transação com contexto de autoria da trilha organizacional,
 //! resolução validada contra a classe do reporte e transição
@@ -33,7 +39,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::core::capacity_report::{
-    validate_resolution, CapacityQueueEntry, CapacityReason, CapacityReport, ReportHandling,
+    automatic_reason_for_execution_failure, validate_capacity_report, validate_resolution,
+    CapacityQueueEntry, CapacityReason, CapacityReport, DetectedExecutionFailure, ReportHandling,
     ReportState, ResolutionCode, ValidatedCapacityReport,
 };
 use crate::error::{Result, TinaError};
@@ -188,12 +195,82 @@ async fn resolve_supervisor(
 /// com `None` (o reporte é do funcionário). Em ambos os casos o
 /// supervisor gravado é resolvido no backend — nenhum chamador
 /// declara supervisor, empresa ou classe.
+///
+/// Reporte aberto duplicado para a mesma tarefa é rejeitado neste
+/// caminho (o proprietário resolve o aberto antes de registrar
+/// outro). O caminho automático do runtime usa
+/// [`file_automatic_capacity_report`], idempotente em retries.
 pub async fn file_capacity_report(
     pool: &SqlitePool,
     installation_id: &str,
     employee_id: &str,
     report: &ValidatedCapacityReport,
     owner_actor: Option<&str>,
+) -> Result<CapacityReport> {
+    file_capacity_report_inner(
+        pool,
+        installation_id,
+        employee_id,
+        report,
+        owner_actor,
+        false,
+    )
+    .await
+}
+
+/// Registra o reporte automático de uma falha detectada pelo
+/// runtime, ou nada quando a falha é transitória/técnica.
+///
+/// Retorna `Ok(None)` para `ProviderTransient`: erro transitório
+/// não gera reporte, não escala ao supervisor e nunca fundamenta
+/// contratação. Para incapacidade real, valida com a mesma regra
+/// do registro manual e grava com o supervisor resolvido pela
+/// cadeia real, sem contexto de proprietário (o reporte é do
+/// funcionário) e sem trocar modelo nem conceder permissão —
+/// nenhum efeito além do registro e do evento de auditoria do
+/// trigger, cujos metadados não carregam contexto nem evidências.
+///
+/// **Idempotência em retries:** se já houver reporte aberto do
+/// mesmo funcionário para a mesma tarefa, ele é devolvido como
+/// está, sem nova linha nem novo evento — repetir a execução não
+/// duplica a ocorrência enquanto ela aguarda resolução, mesmo que
+/// a nova tentativa falhe por motivo diferente: um reporte aberto
+/// por tarefa, e a primeira detecção (motivo, contexto e
+/// evidências) é a que fica para o supervisor resolver. No caminho
+/// manual, duplicado aberto continua rejeitado. A
+/// conferência roda dentro da transação `BEGIN IMMEDIATE`, então
+/// retries concorrentes também se serializam sobre um único
+/// reporte aberto (o índice único parcial da migration 039 é a
+/// segunda trava).
+pub async fn file_automatic_capacity_report(
+    pool: &SqlitePool,
+    installation_id: &str,
+    employee_id: &str,
+    task_id: &str,
+    failure: &DetectedExecutionFailure,
+) -> Result<Option<CapacityReport>> {
+    let Some(reason) = automatic_reason_for_execution_failure(failure.kind) else {
+        return Ok(None);
+    };
+    let validated = validate_capacity_report(
+        reason.as_str(),
+        task_id,
+        &failure.context_summary,
+        &failure.evidence,
+    )?;
+    let filed =
+        file_capacity_report_inner(pool, installation_id, employee_id, &validated, None, true)
+            .await?;
+    Ok(Some(filed))
+}
+
+async fn file_capacity_report_inner(
+    pool: &SqlitePool,
+    installation_id: &str,
+    employee_id: &str,
+    report: &ValidatedCapacityReport,
+    owner_actor: Option<&str>,
+    dedupe_open_report: bool,
 ) -> Result<CapacityReport> {
     let mut tx = match owner_actor {
         Some(owner_id) => begin_owner_write_immediate(pool, installation_id, owner_id).await?,
@@ -233,15 +310,36 @@ pub async fn file_capacity_report(
         ));
     }
 
-    let duplicate: Option<String> = sqlx::query_scalar(
+    // Escopada por instalação como o restante do arquivo (defesa
+    // em profundidade). Não escopar por empresa: o índice único
+    // parcial da 039 é por funcionário+tarefa, então um aberto de
+    // empresa anterior (transferência) precisa ser encontrado aqui
+    // — senão a inserção colidiria com o índice em vez de devolver
+    // ou rejeitar limpo.
+    let duplicate: Option<(String,)> = sqlx::query_as(
         "SELECT id FROM agent_capacity_reports \
-         WHERE employee_id = ? AND task_id = ? AND state = 'open'",
+         WHERE installation_id = ? AND employee_id = ? \
+           AND task_id = ? AND state = 'open'",
     )
+    .bind(installation_id)
     .bind(employee_id)
     .bind(&report.task_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if duplicate.is_some() {
+    if let Some((existing_id,)) = duplicate {
+        // Retry automático da mesma tarefa: devolve a ocorrência
+        // aberta como está, sem duplicar linha nem evento de
+        // auditoria, mesmo que a nova tentativa tenha falhado por
+        // motivo diferente — um reporte aberto por tarefa, a
+        // primeira detecção vence. O caminho manual rejeita.
+        if dedupe_open_report {
+            let existing = fetch_report(&mut tx, installation_id, &existing_id).await?;
+            match owner_actor {
+                Some(_) => commit_owner_write(tx, installation_id).await?,
+                None => tx.commit().await?,
+            }
+            return Ok(existing);
+        }
         return Err(TinaError::Validation(
             "já existe um reporte aberto para esta tarefa; resolva-o antes de registrar outro"
                 .into(),

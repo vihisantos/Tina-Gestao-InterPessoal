@@ -7,6 +7,7 @@ mod agent_model_profiles;
 mod assignment;
 mod audit;
 mod capacity_report;
+mod capacity_runtime;
 mod chat;
 mod chat_pending;
 mod employee;

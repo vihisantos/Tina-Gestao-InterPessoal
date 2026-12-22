@@ -308,9 +308,9 @@ pub enum ExecutionFailureKind {
 
 /// Motivo de reporte correspondente a uma falha de execução.
 ///
-/// É a classificação que o ponto de ligação do runtime (follow-up
-/// nomeado na PR) usa ao registrar o reporte: falha transitória do
-/// provedor nunca vira incapacidade.
+/// Falha transitória do provedor nunca vira incapacidade: o motivo
+/// correspondente é `technical_failure`, cuja classe é
+/// `transient_retry`.
 pub fn reason_for_execution_failure(kind: ExecutionFailureKind) -> CapacityReason {
     match kind {
         ExecutionFailureKind::PolicyDenied => CapacityReason::PolicyDenied,
@@ -319,6 +319,42 @@ pub fn reason_for_execution_failure(kind: ExecutionFailureKind) -> CapacityReaso
         ExecutionFailureKind::ProviderTransient => CapacityReason::TechnicalFailure,
         ExecutionFailureKind::CapacityLimit => CapacityReason::Capacity,
     }
+}
+
+/// Motivo de um reporte **automático** do runtime, quando houver.
+///
+/// Só incapacidade real detectada em ponto estruturado do executor
+/// gera reporte automático ao supervisor. Falha transitória/técnica
+/// do provedor retorna `None`: não gera reporte, não escala e nunca
+/// fundamenta contratação — a tarefa segue para nova tentativa pelo
+/// caminho normal de execução. (O registro manual de
+/// `technical_failure` continua existindo para a tela de supervisão;
+/// é o caminho automático que não o cria.)
+pub fn automatic_reason_for_execution_failure(
+    kind: ExecutionFailureKind,
+) -> Option<CapacityReason> {
+    match kind {
+        ExecutionFailureKind::ProviderTransient => None,
+        other => Some(reason_for_execution_failure(other)),
+    }
+}
+
+/// Sinal estruturado de falha detectado pelo runtime em um ponto
+/// real de execução (nunca inferido do texto livre do modelo).
+///
+/// O contexto e as evidências são curtos e minimizados por quem
+/// detecta: códigos e identificadores internos (ferramenta,
+/// habilidade, `finish_reason`), sem payload da tarefa, sem saída
+/// do modelo e sem segredos. A validação de tamanho/conteúdo é a
+/// mesma do registro manual ([`validate_capacity_report`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedExecutionFailure {
+    /// Classe da falha detectada.
+    pub kind: ExecutionFailureKind,
+    /// Resumo de contexto minimizado da impossibilidade.
+    pub context_summary: String,
+    /// Evidências curtas estruturadas da detecção.
+    pub evidence: Vec<String>,
 }
 
 /// Reporte de incapacidade validado, pronto para persistência.
@@ -635,5 +671,40 @@ mod tests {
             reason_for_execution_failure(ExecutionFailureKind::MissingSkill),
             CapacityReason::MissingSkill
         );
+    }
+
+    #[test]
+    fn automatico_so_para_incapacidade_real() {
+        // Transitório/técnico não gera reporte automático nem
+        // fundamenta contratação.
+        assert_eq!(
+            automatic_reason_for_execution_failure(ExecutionFailureKind::ProviderTransient),
+            None
+        );
+        for (kind, reason) in [
+            (
+                ExecutionFailureKind::MissingSkill,
+                CapacityReason::MissingSkill,
+            ),
+            (
+                ExecutionFailureKind::MissingTool,
+                CapacityReason::MissingTool,
+            ),
+            (
+                ExecutionFailureKind::PolicyDenied,
+                CapacityReason::PolicyDenied,
+            ),
+            (
+                ExecutionFailureKind::CapacityLimit,
+                CapacityReason::Capacity,
+            ),
+        ] {
+            assert_eq!(
+                automatic_reason_for_execution_failure(kind),
+                Some(reason),
+                "{kind:?} escala ao supervisor"
+            );
+            assert_eq!(reason.handling(), ReportHandling::EscalatedToSupervisor);
+        }
     }
 }

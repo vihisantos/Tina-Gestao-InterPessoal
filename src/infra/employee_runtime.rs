@@ -6,15 +6,142 @@
 //! credencial de assinatura ativa (#55), transição do executor e
 //! evento assinado `executed`/`denied`/`failed` (#56). Funcionário
 //! suspenso ou sem credencial não executa nada.
+//!
+//! **Reporte automático de incapacidade (#22/#31):** quando um
+//! ponto estruturado deste runtime detecta incapacidade real —
+//! habilidade vigente requerendo ferramenta sem concessão, política
+//! negando a leitura, limite de saída do modelo (`length`) ou
+//! filtro de conteúdo do provedor (`content_filter`) — o sinal é
+//! registrado e, encerrada a execução com erro, vira reporte ao
+//! supervisor hierárquico pela infra da migration 039, preservando
+//! a tarefa, sem trocar modelo e sem conceder permissão. Falha de
+//! inferência (conexão, limite de taxa, tempo esgotado, resposta
+//! inválida, chave ausente) é técnica/transitória neste caminho:
+//! nunca gera reporte nem fundamenta contratação. Limites honestos:
+//! não há sinal estruturado de `missing_skill` (a tarefa não declara
+//! habilidade requerida e o texto livre do modelo não é interpretado
+//! como declaração de incapacidade) nem de ferramenta que o modelo
+//! tenta chamar fora do conjunto habilitado (pode ser alucinação);
+//! nesses casos nenhum reporte automático nasce e o registro segue
+//! pela tela de supervisão.
+
+use std::sync::Mutex;
+
+use sha2::{Digest, Sha256};
 
 use crate::core::authorization::{
     Actor, ActorContext, AuthorizationPolicy, Operation, ResourceScope,
 };
+use crate::core::capacity_report::{DetectedExecutionFailure, ExecutionFailureKind};
 use crate::error::{Result, TinaError};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 const LIST: &str = "list_positions";
+
+/// Sinal de falha detectado durante o trabalho, lido pelo núcleo
+/// após o gateway encerrar a execução. Só a primeira detecção
+/// conta: ela é a causa raiz; revalidações posteriores da mesma
+/// execução não sobrescrevem o motivo.
+type FailureSignal = Mutex<Option<DetectedExecutionFailure>>;
+
+fn record_failure_signal(
+    signal: &FailureSignal,
+    kind: ExecutionFailureKind,
+    context_summary: String,
+    evidence: Vec<String>,
+) {
+    if let Ok(mut slot) = signal.lock() {
+        if slot.is_none() {
+            *slot = Some(DetectedExecutionFailure {
+                kind,
+                context_summary,
+                evidence,
+            });
+        }
+    }
+}
+
+/// Apara um nome interno para evidência curta, sem estourar o teto
+/// de evidência do domínio.
+fn short_label(value: &str) -> String {
+    value.chars().take(120).collect()
+}
+
+/// Confere a concessão de uma ferramenta e, se ela faltar,
+/// registra o sinal estruturado de `missing_tool` para o reporte
+/// automático. Erro técnico da conferência (banco) não vira sinal:
+/// só a negação de concessão detectada no backend conta.
+async fn check_tool_or_signal(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    scope: &Scope,
+    tool: &str,
+    signal: &FailureSignal,
+) -> Result<()> {
+    match super::tool_access::check_employee_tool(
+        pool,
+        actor,
+        &scope.company_id,
+        &scope.department_id,
+        tool,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if matches!(error, TinaError::PermissionDenied(_)) {
+                record_failure_signal(
+                    signal,
+                    ExecutionFailureKind::MissingTool,
+                    "A ferramenta requerida não tinha concessão vigente no momento \
+                     da execução; a tarefa foi preservada sem a ferramenta."
+                        .into(),
+                    vec![format!(
+                        "ferramenta sem concessão vigente: {}",
+                        short_label(tool)
+                    )],
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Identidade estável da tarefa preservada para o reporte
+/// automático, derivada de instalação + funcionário + texto da
+/// tarefa normalizado + motivo.
+///
+/// A execução experimental não tem entidade de tarefa persistida
+/// (cada tentativa ganha um UUID novo no gateway), então sem uma
+/// identidade estável um retry da mesma tarefa duplicaria a
+/// ocorrência. Com ela, repetir a mesma tarefa que falha pelo
+/// mesmo motivo devolve o reporte aberto existente; resolvido o
+/// reporte, uma nova tentativa pode registrar outro. Tarefa com
+/// redação diferente é outra tarefa — não há deduplicação
+/// semântica. O texto da tarefa não entra no identificador, só o
+/// digest.
+fn automatic_task_id(
+    installation_id: &str,
+    employee_id: &str,
+    task: &str,
+    kind: ExecutionFailureKind,
+) -> String {
+    let normalized = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    let reason = crate::core::capacity_report::reason_for_execution_failure(kind);
+    let mut hash = Sha256::new();
+    hash.update(b"tina/capacity-report/runtime-task/v1\0");
+    hash.update(installation_id.as_bytes());
+    hash.update(b"\0");
+    hash.update(employee_id.as_bytes());
+    hash.update(b"\0");
+    hash.update(reason.as_str().as_bytes());
+    hash.update(b"\0");
+    hash.update(normalized.as_bytes());
+    let digest = hash.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("runtime-{hex}")
+}
 
 #[derive(Debug, PartialEq, sqlx::FromRow)]
 struct Scope {
@@ -45,42 +172,41 @@ async fn read_positions(
     actor: &ActorContext,
     scope: &Scope,
     args: &Value,
+    signal: &FailureSignal,
 ) -> Result<Value> {
     if args != &json!({}) {
         return Err(TinaError::ToolError(
             "list_positions não recebe parâmetros".into(),
         ));
     }
-    super::tool_access::check_employee_tool(
-        pool,
-        actor,
-        &scope.company_id,
-        &scope.department_id,
-        LIST,
-    )
-    .await?;
-    AuthorizationPolicy::authorize(
+    // Concessão revogada entre a habilitação e a leitura é falta
+    // real da ferramenta requerida, detectada no backend.
+    check_tool_or_signal(pool, actor, scope, LIST, signal).await?;
+    if let Err(error) = AuthorizationPolicy::authorize(
         actor,
         Operation::Read,
         ResourceScope {
             installation_id: actor.installation_id(),
             company_id: Some(&scope.company_id),
         },
-    )?;
+    ) {
+        record_failure_signal(
+            signal,
+            ExecutionFailureKind::PolicyDenied,
+            "A política de autorização negou a leitura de cargos do departamento; \
+             a tarefa foi preservada sem a leitura."
+                .into(),
+            vec![format!("operação de leitura negada para: {LIST}")],
+        );
+        return Err(error);
+    }
     // Escopo e concessão são conferidos novamente na consulta que lê os dados.
     let Actor::Employee { employee_id, .. } = actor.actor() else {
         return Err(TinaError::Unauthorized("funcionário necessário".into()));
     };
     let rows: Vec<String> = sqlx::query_scalar("SELECT p.name FROM positions p JOIN departments d ON d.id=p.department_id JOIN companies c ON c.id=d.company_id WHERE c.installation_id=? AND c.id=? AND d.id=? AND c.status='active' AND d.status='active' AND p.status='active' AND EXISTS(SELECT 1 FROM employee_tool_grants g JOIN employees e ON e.id=g.employee_id JOIN positions ep ON ep.id=e.position_id WHERE g.installation_id=c.installation_id AND g.company_id=c.id AND g.department_id=d.id AND g.employee_id=? AND g.tool_key='list_positions' AND e.status='active' AND ep.status='active' AND ep.department_id=d.id) ORDER BY p.name LIMIT 50")
         .bind(actor.installation_id()).bind(&scope.company_id).bind(&scope.department_id).bind(employee_id).fetch_all(pool).await?;
-    super::tool_access::check_employee_tool(
-        pool,
-        actor,
-        &scope.company_id,
-        &scope.department_id,
-        LIST,
-    )
-    .await?;
+    check_tool_or_signal(pool, actor, scope, LIST, signal).await?;
     Ok(json!({"positions":rows,"limit":50}))
 }
 
@@ -146,6 +272,7 @@ async fn ensure_skill_tools(
     actor: &ActorContext,
     scope: &Scope,
     skills: &[super::skills::ActiveSkill],
+    signal: &FailureSignal,
 ) -> Result<()> {
     for skill in skills {
         for tool in &skill.required_tools {
@@ -160,6 +287,25 @@ async fn ensure_skill_tools(
             {
                 Ok(()) => {}
                 Err(TinaError::PermissionDenied(_)) => {
+                    // Requisito declarado da habilidade vigente sem
+                    // concessão: sinal estruturado de falta de
+                    // ferramenta para o reporte automático (#22).
+                    record_failure_signal(
+                        signal,
+                        ExecutionFailureKind::MissingTool,
+                        "Uma habilidade vigente requer uma ferramenta sem concessão \
+                         vigente para o funcionário; a tarefa foi preservada sem execução."
+                            .into(),
+                        vec![
+                            format!(
+                                "habilidade {} (versão {}) requer a ferramenta {}",
+                                short_label(&skill.name),
+                                skill.version,
+                                short_label(tool)
+                            ),
+                            format!("ferramenta sem concessão vigente: {}", short_label(tool)),
+                        ],
+                    );
                     return Err(TinaError::PermissionDenied(format!(
                         "habilidade '{}' (versão {}) requer a ferramenta '{}', sem concessão vigente para o funcionário; execução recusada",
                         skill.name, skill.version, tool
@@ -186,6 +332,7 @@ async fn ensure_skills_current(
     actor: &ActorContext,
     scope: &Scope,
     expected: &[super::skills::ActiveSkill],
+    signal: &FailureSignal,
 ) -> Result<()> {
     let current = super::skills::active_skills_for_employee(pool, installation, employee).await?;
     let unchanged = current.len() == expected.len()
@@ -199,7 +346,7 @@ async fn ensure_skills_current(
             "habilidades do funcionário alteradas durante a execução".into(),
         ));
     }
-    ensure_skill_tools(pool, actor, scope, &current).await
+    ensure_skill_tools(pool, actor, scope, &current, signal).await
 }
 
 /// Carrega a memória vigente do funcionário para a execução, no
@@ -253,6 +400,40 @@ async fn ensure_memories_current(
     Ok(())
 }
 
+/// Inferência com classificação do erro para o reporte automático.
+///
+/// Toda falha do transporte de inferência é técnica/transitória
+/// neste caminho (conexão, limite de taxa, tempo esgotado, resposta
+/// inválida ou interrompida, chave ausente): o sinal registrado é
+/// `ProviderTransient`, que nunca gera reporte automático nem
+/// fundamenta contratação. A classe `Inference` não é subdividida
+/// hoje, então a direção segura é não reportar nenhuma delas como
+/// incapacidade.
+async fn complete_or_signal<F, Fut>(
+    complete: &mut F,
+    payload: Value,
+    signal: &FailureSignal,
+) -> Result<(Value, u64)>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<(Value, u64)>>,
+{
+    match complete(payload).await {
+        Ok(done) => Ok(done),
+        Err(error) => {
+            record_failure_signal(
+                signal,
+                ExecutionFailureKind::ProviderTransient,
+                "A inferência falhou por indisponibilidade técnica do provedor; \
+                 a tarefa aguarda nova tentativa, sem reporte de incapacidade."
+                    .into(),
+                vec!["falha técnica de inferência, sem classificação de incapacidade".into()],
+            );
+            Err(error)
+        }
+    }
+}
+
 /// Trabalho da execução experimental: inferência NIM e a ferramenta
 /// de leitura de cargos, com as revalidações de escopo, sessão e
 /// perfil do caminho original. Só roda dentro do gateway auditado:
@@ -265,6 +446,7 @@ async fn run_work<F, Fut>(
     profile: &super::ApprovedAgentModelProfile,
     marker: Option<std::time::Instant>,
     require_review: bool,
+    signal: &FailureSignal,
     complete: &mut F,
 ) -> Result<super::agent_execution::WorkOutput<EmployeeRun>>
 where
@@ -303,7 +485,7 @@ where
     // recusa a execução aqui, antes de qualquer inferência: o
     // gateway registra o `denied`.
     let skills = super::skills::active_skills_for_employee(pool, installation, employee).await?;
-    ensure_skill_tools(pool, &actor, &initial, &skills).await?;
+    ensure_skill_tools(pool, &actor, &initial, &skills, signal).await?;
     let skills_total = skills.len();
     // O teto de exibição vale só para o texto de orientação: a
     // auditoria e o resultado registram as habilidades exibidas ao
@@ -363,7 +545,7 @@ where
         payload["tool_choice"] = json!("auto");
     }
     check_session()?;
-    let (mut output, mut inference_ms) = complete(payload).await?;
+    let (mut output, mut inference_ms) = complete_or_signal(complete, payload, signal).await?;
     check_session()?;
     if scope(pool, installation, employee).await? != initial {
         return Err(TinaError::Unauthorized(
@@ -371,7 +553,16 @@ where
         ));
     }
     ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
-    ensure_skills_current(pool, installation, employee, &actor, &initial, &skills).await?;
+    ensure_skills_current(
+        pool,
+        installation,
+        employee,
+        &actor,
+        &initial,
+        &skills,
+        signal,
+    )
+    .await?;
     ensure_memories_current(pool, installation, &initial.company_id, employee, &memories).await?;
     let mut used = None;
     if output
@@ -401,7 +592,7 @@ where
             .filter(|s| s.len() <= 128)
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
             .ok_or_else(|| TinaError::ToolError("argumentos inválidos".into()))?;
-        let result = read_positions(pool, &actor, &initial, &args).await?;
+        let result = read_positions(pool, &actor, &initial, &args, signal).await?;
         check_session()?;
         sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'tool',?,'list_positions','success','employee',?,?)")
             .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
@@ -409,21 +600,25 @@ where
             .execute(pool).await?;
         messages.push(json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":LIST,"arguments":"{}"}}]}));
         messages.push(json!({"role":"tool","tool_call_id":id,"content":result.to_string()}));
-        super::tool_access::check_employee_tool(
-            pool,
-            &actor,
-            &initial.company_id,
-            &initial.department_id,
-            LIST,
-        )
-        .await?;
+        check_tool_or_signal(pool, &actor, &initial, LIST, signal).await?;
         check_session()?;
         ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
-        ensure_skills_current(pool, installation, employee, &actor, &initial, &skills).await?;
+        ensure_skills_current(
+            pool,
+            installation,
+            employee,
+            &actor,
+            &initial,
+            &skills,
+            signal,
+        )
+        .await?;
         ensure_memories_current(pool, installation, &initial.company_id, employee, &memories)
             .await?;
-        let (final_output, elapsed) = complete(
+        let (final_output, elapsed) = complete_or_signal(
+            complete,
             json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false}),
+            signal,
         )
         .await?;
         output = final_output;
@@ -443,23 +638,48 @@ where
     // a recusa), como o perfil e o escopo. O mesmo vale para a
     // memória: revogação, supersessão ou nova aprovação durante a
     // execução descartam o resultado.
-    ensure_skills_current(pool, installation, employee, &actor, &initial, &skills).await?;
+    ensure_skills_current(
+        pool,
+        installation,
+        employee,
+        &actor,
+        &initial,
+        &skills,
+        signal,
+    )
+    .await?;
     ensure_memories_current(pool, installation, &initial.company_id, employee, &memories).await?;
     if used.is_some() {
-        super::tool_access::check_employee_tool(
-            pool,
-            &actor,
-            &initial.company_id,
-            &initial.department_id,
-            LIST,
-        )
-        .await?;
+        check_tool_or_signal(pool, &actor, &initial, LIST, signal).await?;
     }
-    if output
+    let finish_reason = output
         .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-        != Some("stop")
-    {
+        .and_then(Value::as_str);
+    if finish_reason != Some("stop") {
+        // Sinais estruturados do provedor, sem ler o conteúdo:
+        // `length` é limite de capacidade da execução e
+        // `content_filter` é negação de política do provedor.
+        // Qualquer outro desfecho incompleto segue técnico, sem
+        // reporte automático.
+        match finish_reason {
+            Some("length") => record_failure_signal(
+                signal,
+                ExecutionFailureKind::CapacityLimit,
+                "A resposta atingiu o limite de saída da execução antes de concluir \
+                 a tarefa; a tarefa foi preservada para o supervisor decidir o destino."
+                    .into(),
+                vec!["finish_reason do provedor: length".into()],
+            ),
+            Some("content_filter") => record_failure_signal(
+                signal,
+                ExecutionFailureKind::PolicyDenied,
+                "O filtro de conteúdo do provedor negou a conclusão da tarefa; \
+                 a tarefa foi preservada sem a resposta."
+                    .into(),
+                vec!["finish_reason do provedor: content_filter".into()],
+            ),
+            _ => {}
+        }
         return Err(TinaError::Inference(
             "resposta do funcionário incompleta".into(),
         ));
@@ -734,6 +954,11 @@ impl crate::TinaApp {
             require_review,
         };
 
+        // Sinal estruturado de incapacidade detectado dentro do
+        // trabalho (#22/#31), lido depois que o gateway encerra a
+        // execução e devolve o funcionário ao estado disponível.
+        let signal: FailureSignal = Mutex::new(None);
+        let request_for_trace = request.clone();
         let outcome = execute_employee_work(
             pool,
             installation,
@@ -748,10 +973,56 @@ impl crate::TinaApp {
                 &profile,
                 marker,
                 require_review,
+                &signal,
                 &mut complete,
             ),
         )
-        .await?;
+        .await;
+        if outcome.is_err() {
+            let detected = signal.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(mut failure) = detected {
+                // A tarefa preservada entra minimizada/redigida no
+                // contexto (mesma redação do motivo de auditoria);
+                // evidências são só os códigos estruturados da
+                // detecção, sem saída do modelo nem payload.
+                failure.context_summary = format!(
+                    "{} Tarefa preservada: {}",
+                    failure.context_summary,
+                    super::agent_execution::minimize_reason(task)
+                );
+                let task_id = automatic_task_id(installation, employee, task, failure.kind);
+                // Falha transitória retorna `Ok(None)` aqui: nenhum
+                // reporte nasce. Incapacidade real grava (ou devolve
+                // a ocorrência aberta do retry). Se o registro em si
+                // falhar — ex.: funcionário suspenso durante a
+                // execução, que não pode reportar — o erro original
+                // da execução continua sendo o resultado e fica um
+                // rastro organizacional sem contexto/evidências para
+                // o registro manual na tela de supervisão.
+                if super::capacity_report::file_automatic_capacity_report(
+                    pool,
+                    installation,
+                    employee,
+                    &task_id,
+                    &failure,
+                )
+                .await
+                .is_err()
+                {
+                    super::agent_execution::record_execution_organizational(
+                        pool,
+                        installation,
+                        employee,
+                        &request_for_trace,
+                        "failed",
+                        "reporte automático de incapacidade não foi registrado; \
+                         tarefa preservada para registro manual na supervisão",
+                    )
+                    .await;
+                }
+            }
+        }
+        let outcome = outcome?;
         Ok(match outcome {
             ExecutionOutcome::Delivered { value, .. } => EmployeeRunOutcome::Delivered(value),
             ExecutionOutcome::AwaitingReview { review_id, .. } => {

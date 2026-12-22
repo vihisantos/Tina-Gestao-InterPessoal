@@ -180,6 +180,9 @@ struct ActiveReviewRecord {
     payload_digest: String,
     delegation_id: Option<String>,
     audit_event_id: Option<String>,
+    action: String,
+    retained_content_json: String,
+    retained_digest: String,
 }
 
 /// Escopo de uma delegação vinculada em relação à empresa de uma
@@ -755,7 +758,7 @@ impl<'a> OperationalStateService<'a> {
         installation_id: &str,
     ) -> Result<std::collections::HashSet<String>> {
         let active: Vec<ActiveReviewRecord> = sqlx::query_as(
-            "SELECT r.id, r.employee_id, r.company_id,                     d.company_id AS current_company_id, r.state,                     r.task_id, r.payload_digest, r.delegation_id,                     r.audit_event_id              FROM employee_execution_reviews r              JOIN employees e ON e.id = r.employee_id              JOIN positions p ON p.id = e.position_id              JOIN departments d ON d.id = p.department_id              JOIN companies c ON c.id = d.company_id              WHERE c.installation_id = ? AND r.state IN ('pending', 'deciding')              ORDER BY r.created_at, r.id",
+            "SELECT r.id, r.employee_id, r.company_id,                     d.company_id AS current_company_id, r.state,                     r.task_id, r.payload_digest, r.delegation_id,                     r.audit_event_id, r.action, r.retained_content_json,                     r.retained_digest              FROM employee_execution_reviews r              JOIN employees e ON e.id = r.employee_id              JOIN positions p ON p.id = e.position_id              JOIN departments d ON d.id = p.department_id              JOIN companies c ON c.id = d.company_id              WHERE c.installation_id = ? AND r.state IN ('pending', 'deciding')              ORDER BY r.created_at, r.id",
         )
         .bind(installation_id)
         .fetch_all(self.pool)
@@ -885,6 +888,28 @@ impl<'a> OperationalStateService<'a> {
             }
         };
 
+        // Conteúdo retido adulterado nunca conclui a decisão
+        // registrada (issue #160, itens m5 e F3 da auditoria da PR
+        // #175): sem esta conferência, a recuperação concluiria a
+        // aprovação e gravaria `success` organizacional para um
+        // conteúdo que a entrega bloquearia pelo digest. O
+        // tratamento é o do caminho de integridade: encerramento
+        // pelo sistema, sem entrega, liberando o funcionário.
+        let retained_digest_matches = crate::infra::agent_execution::digest_hex(
+            &crate::infra::agent_audit_chain::digest_payload(
+                review.retained_content_json.as_bytes(),
+            ),
+        ) == review.retained_digest
+            && serde_json::from_str::<serde_json::Value>(&review.retained_content_json).is_ok();
+        if !retained_digest_matches {
+            self.close_review_in_recovery(
+                review,
+                "Encerrada pelo sistema na recuperação: o conteúdo retido divergiu do digest registrado na retenção; resultado retido não entregue.",
+            )
+            .await;
+            return Ok(true);
+        }
+
         let snapshot = self
             .current_state(&review.employee_id, &review.current_company_id)
             .await?;
@@ -943,13 +968,50 @@ impl<'a> OperationalStateService<'a> {
             )
             .await?;
         }
-        sqlx::query(
+        let concluded = sqlx::query(
             "UPDATE employee_execution_reviews              SET state = ?,                  decision_reason = 'Decisão concluída na recuperação após reinício: o evento assinado da decisão já estava gravado.',                  decided_by = 'owner', decided_at = datetime('now')              WHERE id = ? AND state = 'deciding'",
         )
         .bind(if approved { "approved" } else { "rejected" })
         .bind(&review.id)
         .execute(self.pool)
         .await?;
+        // Trilha organizacional da execução experimental concluída
+        // na recuperação (issue #160, item m4): o evento nasce na
+        // conclusão da decisão registrada, como na decisão do
+        // proprietário — sucesso na aprovação, negado na recusa.
+        // Melhor esforço, mas só com a conclusão efetiva: se o
+        // UPDATE não afetou a linha (outra operação decidiu no
+        // meio do caminho), nenhum evento é gravado por esta
+        // recuperação. O digest do conteúdo já foi conferido
+        // acima, antes das transições.
+        if concluded.rows_affected() != 1 {
+            return Ok(false);
+        }
+        let retained_content: serde_json::Value =
+            serde_json::from_str(&review.retained_content_json).unwrap_or(serde_json::Value::Null);
+        let installation_id: Option<String> = sqlx::query_scalar(
+            "SELECT installation_id FROM employee_execution_reviews WHERE id = ?",
+        )
+        .bind(&review.id)
+        .fetch_optional(self.pool)
+        .await
+        .ok()
+        .flatten();
+        if let Some(installation_id) = installation_id {
+            let _ = crate::infra::execution_review::record_experimental_run_decision_event(
+                self.pool,
+                &installation_id,
+                &review.company_id,
+                &review.employee_id,
+                &review.action,
+                &retained_content,
+                approved,
+                "system",
+                None,
+                &review.id,
+            )
+            .await;
+        }
         Ok(false)
     }
 
@@ -1034,6 +1096,27 @@ impl<'a> OperationalStateService<'a> {
     /// revisão encerrada pelo sistema em qualquer rodada, ou elo
     /// de delegação fora de escopo): nesses casos a recuperação
     /// nunca aborta a inicialização por causa da revisão.
+    ///
+    /// Limite aceito e documentado (issue #160, item n1): a
+    /// tolerância é deliberadamente larga. Uma revisão encerrada
+    /// pelo sistema em rodada anterior conta como relacionada
+    /// mesmo que a falha atual tenha outra causa, e uma falha da
+    /// própria consulta de relação também tolera
+    /// (`unwrap_or(true)`). O custo aceito é mascarar uma falha de
+    /// transição não relacionada em vez de abortar a inicialização
+    /// — e ele é limitado por três fatos: o funcionário permanece
+    /// no estado atual (nada é entregue nem desbloqueado por esta
+    /// tolerância), a próxima recuperação tenta a liberação de
+    /// novo e a falha continua visível pela ausência do funcionário
+    /// no relatório de recuperados. A alternativa — abortar a
+    /// inicialização — transformaria qualquer resíduo de revisão
+    /// (ex.: liberação que falhou numa recuperação anterior, com o
+    /// funcionário preso em `awaiting_approval`) num laço de
+    /// abortos a cada abertura do aplicativo, sem caminho de
+    /// resolução pela interface. Falha sem nenhuma relação com
+    /// revisão (sem revisão ativa ou encerrada pelo sistema e com
+    /// elo de delegação no escopo) continua propagando e aborta a
+    /// recuperação, como antes.
     async fn recovery_failure_is_review_related(
         &self,
         employee_id: &str,

@@ -107,8 +107,19 @@ pub struct ExecutionReview {
     pub model_id: String,
     /// Versão/revisão do modelo aprovado.
     pub model_version: String,
-    /// Conteúdo retido entregável (JSON do resultado).
+    /// Conteúdo retido entregável (JSON do resultado). Quando
+    /// `integrity_blocked` é `true`, o conteúdo persistido não
+    /// confere com o digest registrado e este campo carrega
+    /// `Value::Null`: o conteúdo adulterado nunca é exposto nem
+    /// entregue.
     pub retained_content: Value,
+    /// `true` quando o conteúdo retido persistido diverge do
+    /// digest registrado (ou está ilegível). A revisão bloqueada
+    /// aparece isolada na fila da empresa (issue #160, item m5),
+    /// sem derrubar as demais; a entrega continua fail-closed e
+    /// qualquer tentativa de decisão a encerra pelo sistema, sem
+    /// entrega.
+    pub integrity_blocked: bool,
     /// SHA-256 hex do JSON retido, conferido a cada entrega.
     pub retained_digest: String,
     /// Digest minimizado antes/depois (hex), o mesmo do evento

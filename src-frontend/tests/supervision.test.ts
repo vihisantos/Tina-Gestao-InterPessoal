@@ -7,9 +7,13 @@ import {
   auditPersonLabel,
   auditResourceLabel,
   canTransition,
+  classifyReviewReturn,
   currentDelegationLink,
   decideExecutionReview,
+  deliveredReviewContent,
+  employeeExecutionReview,
   employeeOperationalHistory,
+  executionReviewState,
   employeeResponsibility,
   hasVisibleContent,
   isValidTransitionReason,
@@ -413,6 +417,7 @@ describe('revisão de execução (issue #158)', () => {
       resourceId: 'emp-1',
       modelId: 'nvidia/modelo',
       content: { answer: 'Relatório pronto.' },
+      integrityBlocked: false,
       state: 'pending',
       createdAt: '2026-12-18 10:00:00',
       ...overrides
@@ -474,5 +479,90 @@ describe('revisão de execução (issue #158)', () => {
     });
     await supervisionCentralMetrics();
     expect(invokeMock).toHaveBeenCalledWith('supervision_central_metrics');
+  });
+
+  it('mantém a revisão bloqueada por integridade indexada sem expor conteúdo', () => {
+    const blocked = review({ integrityBlocked: true, content: null });
+    const byEmployee = reviewByEmployee([blocked, review({ reviewId: 'rev-2', employeeId: 'emp-2' })]);
+    expect(byEmployee.get('emp-1')?.integrityBlocked).toBe(true);
+    expect(byEmployee.get('emp-1')?.content).toBeNull();
+    expect(byEmployee.get('emp-2')?.integrityBlocked).toBe(false);
+  });
+
+  it('consulta a revisão ativa e o conteúdo entregue pelos commands próprios', async () => {
+    await employeeExecutionReview('emp-1');
+    expect(invokeMock).toHaveBeenCalledWith('employee_execution_review', {
+      employeeId: 'emp-1'
+    });
+    await deliveredReviewContent('rev-1');
+    expect(invokeMock).toHaveBeenCalledWith('delivered_review_content', {
+      reviewId: 'rev-1'
+    });
+    await executionReviewState('rev-1');
+    expect(invokeMock).toHaveBeenCalledWith('execution_review_state', {
+      reviewId: 'rev-1'
+    });
+  });
+
+  it('classifica o retorno da revisão à tela de origem', () => {
+    const base = {
+      activeReviewId: null,
+      activeLookupFailed: false,
+      pendingReviewId: 'rev-1',
+      deliveredContent: null,
+      deliveredLookupFailed: false
+    };
+    expect(classifyReviewReturn({ ...base, activeReviewId: 'rev-1' })).toBe('pending');
+    expect(
+      classifyReviewReturn({ ...base, deliveredContent: { answer: 'Aprovado.' } })
+    ).toBe('approved');
+    expect(classifyReviewReturn({ ...base, activeLookupFailed: true })).toBe('blocked');
+    // Encerramento sem entrega só com o estado rejeitado
+    // confirmado pelo backend.
+    expect(
+      classifyReviewReturn({
+        ...base,
+        deliveredLookupFailed: true,
+        decisionState: 'rejected'
+      })
+    ).toBe('closed');
+    // Revisão ativa de outra execução não é a aguardada: com o
+    // estado rejeitado confirmado, o desfecho é encerramento.
+    expect(
+      classifyReviewReturn({
+        ...base,
+        activeReviewId: 'rev-9',
+        deliveredLookupFailed: true,
+        decisionState: 'rejected'
+      })
+    ).toBe('closed');
+    // Falha transitória da leitura de entrega com a revisão
+    // aprovada não vira encerramento: bloqueia sem afirmar o
+    // desfecho, mantendo a verificação disponível.
+    expect(
+      classifyReviewReturn({
+        ...base,
+        deliveredLookupFailed: true,
+        decisionState: 'approved'
+      })
+    ).toBe('blocked');
+    // Sem estado confirmado (consulta do estado falhou ou não
+    // rodou), a falha de entrega também não afirma encerramento.
+    expect(classifyReviewReturn({ ...base, deliveredLookupFailed: true })).toBe('blocked');
+    expect(
+      classifyReviewReturn({
+        ...base,
+        deliveredLookupFailed: true,
+        decisionStateLookupFailed: true
+      })
+    ).toBe('blocked');
+    // Estado ainda pendente no backend continua pendente.
+    expect(
+      classifyReviewReturn({
+        ...base,
+        deliveredLookupFailed: true,
+        decisionState: 'deciding'
+      })
+    ).toBe('pending');
   });
 });

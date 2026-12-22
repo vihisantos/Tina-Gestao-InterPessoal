@@ -2210,3 +2210,1289 @@ async fn fila_generica_resolve_revisao_fora_de_escopo() {
 
     fixture.cleanup().await;
 }
+
+// ------------------------------------------------------------------
+// Follow-ups menores da revisão de execução (issue #160): m2, m3,
+// m4, m5, m6, n1, n2 e o retorno da resposta aprovada (UX é coberto
+// pelos testes de frontend; aqui fica o caminho de entrega que a
+// tela de origem consome).
+// ------------------------------------------------------------------
+
+/// Registrador que força a interleaving de duas decisões
+/// concorrentes: a primeira gravação espera a segunda chegar (com
+/// teto de tempo). Sem a serialização das decisões, as duas
+/// gravam eventos contraditórios; com ela, a segunda decisão só
+/// começa depois da primeira pousar e a espera expira sem par.
+struct PairingRecorder {
+    key: SigningKey,
+    anchors: Arc<MemoryAnchorStore>,
+    arrivals: Arc<std::sync::atomic::AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl AuditEventRecorder for PairingRecorder {
+    fn record<'a>(
+        &'a self,
+        pool: &'a sqlx::SqlitePool,
+        installation_id: &'a str,
+        credential_id: &'a str,
+        input: AuditEventInput,
+    ) -> Pin<Box<dyn Future<Output = Result<SignedAuditEvent>> + Send + 'a>> {
+        Box::pin(async move {
+            let arrival = self
+                .arrivals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if arrival == 0 {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(400),
+                    self.release.notified(),
+                )
+                .await;
+            } else {
+                self.release.notify_waiters();
+            }
+            record_event(
+                pool,
+                installation_id,
+                credential_id,
+                &self.key,
+                input,
+                self.anchors.as_ref(),
+            )
+            .await
+        })
+    }
+}
+
+/// Registrador com gancho executado logo após gravar o evento
+/// assinado: simula o mundo mudando entre a gravação do evento e
+/// a conclusão da decisão (suspensão do funcionário, item m3).
+struct HookRecorder {
+    key: SigningKey,
+    anchors: Arc<MemoryAnchorStore>,
+    hook: Arc<
+        Mutex<
+            Option<
+                Box<
+                    dyn FnOnce(sqlx::SqlitePool) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send,
+                >,
+            >,
+        >,
+    >,
+}
+
+impl AuditEventRecorder for HookRecorder {
+    fn record<'a>(
+        &'a self,
+        pool: &'a sqlx::SqlitePool,
+        installation_id: &'a str,
+        credential_id: &'a str,
+        input: AuditEventInput,
+    ) -> Pin<Box<dyn Future<Output = Result<SignedAuditEvent>> + Send + 'a>> {
+        Box::pin(async move {
+            let event = record_event(
+                pool,
+                installation_id,
+                credential_id,
+                &self.key,
+                input,
+                self.anchors.as_ref(),
+            )
+            .await?;
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(pool.clone()).await;
+            }
+            Ok(event)
+        })
+    }
+}
+
+/// Registrador que sinaliza a gravação e espera liberação: o
+/// teste bloqueia a sessão do proprietário no meio da decisão
+/// (item m6).
+struct NotifyRecorder {
+    key: SigningKey,
+    anchors: Arc<MemoryAnchorStore>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl AuditEventRecorder for NotifyRecorder {
+    fn record<'a>(
+        &'a self,
+        pool: &'a sqlx::SqlitePool,
+        installation_id: &'a str,
+        credential_id: &'a str,
+        input: AuditEventInput,
+    ) -> Pin<Box<dyn Future<Output = Result<SignedAuditEvent>> + Send + 'a>> {
+        Box::pin(async move {
+            let event = record_event(
+                pool,
+                installation_id,
+                credential_id,
+                &self.key,
+                input,
+                self.anchors.as_ref(),
+            )
+            .await?;
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(event)
+        })
+    }
+}
+
+/// Segunda funcionária com revisão retida na mesma empresa, para
+/// a fila ter mais de um registro (item m5). Devolve também o
+/// registrador da credencial dela: cada credencial tem a sua
+/// chave de assinatura (a chave pública é única no banco).
+async fn second_reviewed_employee(
+    fixture: &Fixture,
+    answer: &str,
+) -> (String, String, TestRecorder) {
+    let pool = fixture.app.database().pool();
+    let (position_id, department_id): (String, String) = sqlx::query_as(
+        "SELECT p.id, d.id FROM employees e \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id WHERE e.id = ?",
+    )
+    .bind(&fixture.employee)
+    .fetch_one(pool)
+    .await
+    .expect("fixture chain");
+    let employee = fixture
+        .app
+        .owner_create_employee(&position_id, "Segunda Revisada", None, None)
+        .await
+        .expect("create second employee");
+    fixture
+        .app
+        .owner_update_employee_supervisor(&employee.id, Some(&fixture.supervisor))
+        .await
+        .expect("assign supervisor");
+    fixture
+        .app
+        .owner_approve_agent_model(
+            &employee.id,
+            &fixture.company,
+            &department_id,
+            &position_id,
+            MODEL,
+            "aprovação em teste isolado",
+        )
+        .await
+        .expect("approve model profile");
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    register_credential(pool, &employee.id, &key.verifying_key().to_bytes())
+        .await
+        .expect("register second credential");
+    let recorder = TestRecorder {
+        key,
+        anchors: Arc::new(MemoryAnchorStore::default()),
+    };
+    let fake = FakeComplete::new(vec![stop_response(answer)]);
+    let outcome = fixture
+        .app
+        .run_employee_with_review(
+            &employee.id,
+            "Prepare o segundo relatório revisado.",
+            true,
+            &recorder,
+            complete_closure(fake),
+        )
+        .await
+        .expect("second reviewed run");
+    let EmployeeRunOutcome::AwaitingReview { review_id } = outcome else {
+        panic!("segunda execução com revisão deve aguardar");
+    };
+    (employee.id, review_id, recorder)
+}
+
+async fn org_event_count(fixture: &Fixture, action: &str, outcome: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events \
+         WHERE installation_id = ? AND action = ? AND outcome = ?",
+    )
+    .bind(INSTALLATION)
+    .bind(action)
+    .bind(outcome)
+    .fetch_one(fixture.app.database().pool())
+    .await
+    .expect("count org events")
+}
+
+/// m5: um registro com digest divergente aparece isolado e
+/// bloqueado na fila da empresa, sem derrubar as demais revisões;
+/// a entrega continua fail-closed e a tentativa de decisão
+/// encerra a revisão adulterada pelo sistema, liberando a
+/// funcionária. A adulteração é simulada fora do backend
+/// (removendo o trigger de imutabilidade no banco descartável),
+/// como uma alteração direta do arquivo do banco faria.
+#[tokio::test]
+async fn digest_divergente_isola_registro_sem_derrubar_fila() {
+    let fixture = Fixture::new("m5").await;
+    let tampered_review = fixture.run_with_review("Relatório íntegro.").await;
+    let (_second_employee, intact_review, second_recorder) =
+        second_reviewed_employee(&fixture, "Segundo relatório íntegro.").await;
+
+    let pool = fixture.app.database().pool();
+    sqlx::query("DROP TRIGGER execution_reviews_guard_update")
+        .execute(pool)
+        .await
+        .expect("drop guard trigger");
+    sqlx::query(
+        "UPDATE employee_execution_reviews \
+         SET retained_content_json = '{\"answer\":\"conteúdo adulterado\"}' WHERE id = ?",
+    )
+    .bind(&tampered_review)
+    .execute(pool)
+    .await
+    .expect("tamper retained content");
+
+    // A fila da empresa lista as duas revisões: a adulterada
+    // isolada e bloqueada, a íntegra legível.
+    let queue =
+        execution_review::list_active_reviews_by_company(pool, INSTALLATION, &fixture.company)
+            .await
+            .expect("fila não pode cair por um registro adulterado");
+    assert_eq!(queue.len(), 2, "fila: {queue:?}");
+    let blocked = queue
+        .iter()
+        .find(|review| review.id == tampered_review)
+        .expect("revisão adulterada na fila");
+    assert!(blocked.integrity_blocked);
+    assert_eq!(blocked.retained_content, Value::Null);
+    let intact = queue
+        .iter()
+        .find(|review| review.id == intact_review)
+        .expect("revisão íntegra na fila");
+    assert!(!intact.integrity_blocked);
+    assert_eq!(
+        intact.retained_content["answer"],
+        "Segundo relatório íntegro."
+    );
+
+    // Leituras de um único registro continuam fail-closed.
+    assert!(
+        execution_review::get_review(pool, INSTALLATION, &tampered_review)
+            .await
+            .is_err(),
+        "leitura individual da revisão adulterada reprova"
+    );
+    assert!(
+        fixture
+            .app
+            .owner_delivered_review_content(&tampered_review)
+            .await
+            .is_err(),
+        "conteúdo adulterado nunca é entregue"
+    );
+
+    // A tentativa de decisão encerra a revisão adulterada pelo
+    // sistema, sem entrega, e libera a funcionária.
+    let denied = fixture
+        .app
+        .decide_execution_review_with_recorder(
+            &tampered_review,
+            true,
+            "Tentativa de aprovar conteúdo adulterado",
+            &fixture.recorder,
+        )
+        .await
+        .expect_err("aprovação de conteúdo adulterado é negada");
+    assert!(
+        matches!(denied, TinaError::PermissionDenied(_)),
+        "erro: {denied:?}"
+    );
+    let (state, decided_by, _reason) = review_row(&fixture, &tampered_review).await;
+    assert_eq!(state, "rejected");
+    assert_eq!(decided_by.as_deref(), Some("system"));
+    assert_eq!(fixture.state().await, OperationalState::Available);
+    assert!(fixture
+        .app
+        .owner_delivered_review_content(&tampered_review)
+        .await
+        .is_err());
+
+    // A revisão íntegra segue decidível e entrega normalmente.
+    let decision = fixture
+        .app
+        .decide_execution_review_with_recorder(
+            &intact_review,
+            true,
+            "Revisão íntegra aprovada",
+            &second_recorder,
+        )
+        .await
+        .expect("revisão íntegra aprova");
+    assert_eq!(
+        decision.delivered_content.expect("entrega")["answer"],
+        "Segundo relatório íntegro."
+    );
+
+    fixture.cleanup().await;
+}
+
+/// m2: decisão dupla concorrente (aprovar × recusar) tem um único
+/// vencedor, um único evento assinado e o perdedor recebe "revisão
+/// já decidida" — nunca erro de banco bloqueado nem evento
+/// contraditório.
+#[tokio::test]
+async fn decisoes_concorrentes_uma_vence_sem_erro_de_banco() {
+    let fixture = Fixture::new("m2").await;
+    let review_id = fixture.run_with_review("Relatório da corrida.").await;
+
+    let recorder = PairingRecorder {
+        key: fixture.recorder.key.clone(),
+        anchors: fixture.recorder.anchors.clone(),
+        arrivals: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let (approve, reject) = tokio::join!(
+        fixture.app.decide_execution_review_with_recorder(
+            &review_id,
+            true,
+            "Aprovação concorrente",
+            &recorder,
+        ),
+        fixture.app.decide_execution_review_with_recorder(
+            &review_id,
+            false,
+            "Recusa concorrente",
+            &recorder,
+        ),
+    );
+
+    let (winner, loser) = match (approve, reject) {
+        (Ok(winner), Err(loser)) => (winner, loser),
+        (Err(loser), Ok(winner)) => (winner, loser),
+        (approve, reject) => panic!("exatamente uma decisão vence: {approve:?} / {reject:?}"),
+    };
+    assert!(
+        matches!(loser, TinaError::Validation(_)),
+        "perdedor recebe decisão já registrada, não erro de banco: {loser:?}"
+    );
+
+    let events = fixture.events().await;
+    assert_eq!(events.len(), 1, "um único evento de decisão: {events:?}");
+    match winner.review.state {
+        ReviewState::Approved => {
+            assert_eq!(events[0].outcome, "executed");
+            assert_eq!(
+                winner.delivered_content.expect("aprovação entrega")["answer"],
+                "Relatório da corrida."
+            );
+        }
+        ReviewState::Rejected => {
+            assert_eq!(events[0].outcome, "denied");
+            assert!(winner.delivered_content.is_none());
+            assert!(fixture
+                .app
+                .owner_delivered_review_content(&review_id)
+                .await
+                .is_err());
+        }
+        other => panic!("estado final inesperado: {other:?}"),
+    }
+    fixture.assert_chain_valid(1).await;
+    fixture.cleanup().await;
+}
+
+/// m2 (resíduo da recusa): duas recusas concorrentes — a
+/// vencedora grava o `denied` assinado, sem cair no fallback
+/// organizacional.
+#[tokio::test]
+async fn recusa_concorrente_vencedora_grava_denied_assinado() {
+    let fixture = Fixture::new("m2recusa").await;
+    let review_id = fixture
+        .run_with_review("Relatório recusado na corrida.")
+        .await;
+
+    let recorder = PairingRecorder {
+        key: fixture.recorder.key.clone(),
+        anchors: fixture.recorder.anchors.clone(),
+        arrivals: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let (first, second) = tokio::join!(
+        fixture.app.decide_execution_review_with_recorder(
+            &review_id,
+            false,
+            "Primeira recusa concorrente",
+            &recorder,
+        ),
+        fixture.app.decide_execution_review_with_recorder(
+            &review_id,
+            false,
+            "Segunda recusa concorrente",
+            &recorder,
+        ),
+    );
+    assert!(
+        matches!(
+            (&first, &second),
+            (Ok(_), Err(TinaError::Validation(_))) | (Err(TinaError::Validation(_)), Ok(_))
+        ),
+        "uma recusa vence, a outra recebe já decidida: {first:?} / {second:?}"
+    );
+
+    let events = fixture.events().await;
+    assert_eq!(events.len(), 1, "um único denied assinado: {events:?}");
+    assert_eq!(events[0].outcome, "denied");
+    let fallback: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events \
+         WHERE entity_type = 'agent_execution' AND action = 'experimental_run' \
+           AND outcome = 'denied'",
+    )
+    .fetch_one(fixture.app.database().pool())
+    .await
+    .expect("count fallback");
+    assert_eq!(
+        fallback, 0,
+        "recusa vencedora não cai no fallback organizacional"
+    );
+    fixture.assert_chain_valid(1).await;
+    fixture.cleanup().await;
+}
+
+/// m3 (limite aceito, comportamento fixado): suspensão entre a
+/// gravação do evento assinado e a conclusão encerra a revisão
+/// pelo sistema sem entrega. O `executed` já gravado permanece na
+/// cadeia como registro do trabalho; a entrega continua
+/// fail-closed e o erro nomeia o encerramento.
+#[tokio::test]
+async fn suspensao_durante_gravacao_do_evento_nao_entrega() {
+    let fixture = Fixture::new("m3").await;
+    let review_id = fixture
+        .run_with_review("Relatório da corrida extrema.")
+        .await;
+
+    let employee = fixture.employee.clone();
+    let company = fixture.company.clone();
+    let recorder = HookRecorder {
+        key: fixture.recorder.key.clone(),
+        anchors: fixture.recorder.anchors.clone(),
+        hook: Arc::new(Mutex::new(Some(Box::new(move |pool: sqlx::SqlitePool| {
+            Box::pin(async move {
+                OperationalStateService::new(&pool)
+                    .transition(
+                        &employee,
+                        &company,
+                        OperationalState::Suspended,
+                        TransitionOrigin::Owner,
+                        "Suspensão durante a decisão",
+                        Some(ACTOR),
+                        None,
+                    )
+                    .await
+                    .expect("suspend during decision");
+            }) as Pin<Box<dyn Future<Output = ()> + Send>>
+        })))),
+    };
+
+    let denied = fixture
+        .app
+        .decide_execution_review_with_recorder(
+            &review_id,
+            true,
+            "Aprovação interrompida pela suspensão",
+            &recorder,
+        )
+        .await
+        .expect_err("suspensão durante a decisão não entrega");
+    assert!(
+        matches!(denied, TinaError::PermissionDenied(_)),
+        "erro nomeia o encerramento: {denied:?}"
+    );
+    let (state, decided_by, _reason) = review_row(&fixture, &review_id).await;
+    assert_eq!(state, "rejected");
+    assert_eq!(decided_by.as_deref(), Some("system"));
+    assert_eq!(fixture.state().await, OperationalState::Suspended);
+    assert!(
+        fixture
+            .app
+            .owner_delivered_review_content(&review_id)
+            .await
+            .is_err(),
+        "executed gravado não entrega após o encerramento"
+    );
+
+    // O evento do trabalho permanece na cadeia íntegra (limite m3
+    // documentado): ele registra a execução, não a entrega.
+    let events = fixture.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].outcome, "executed");
+    fixture.assert_chain_valid(1).await;
+    fixture.cleanup().await;
+}
+
+/// n2: o evento de encerramento pelo sistema é gravado uma única
+/// vez e nunca sobre uma revisão aprovada — a gravação reconfere
+/// o estado vigente em vez de confiar no snapshot do chamador.
+#[tokio::test]
+async fn evento_de_encerramento_nao_duplica_nem_grava_apos_aprovacao() {
+    // (a) Snapshot anterior à aprovação não gera denied depois dela.
+    let fixture = Fixture::new("n2aprovada").await;
+    let review_id = fixture.run_with_review("Relatório aprovado.").await;
+    let stale =
+        execution_review::get_review(fixture.app.database().pool(), INSTALLATION, &review_id)
+            .await
+            .expect("get review")
+            .expect("revisão existe");
+    fixture
+        .app
+        .decide_execution_review_with_recorder(
+            &review_id,
+            true,
+            "Aprovação antes do snapshot velho",
+            &fixture.recorder,
+        )
+        .await
+        .expect("approve");
+    execution_review::record_system_close_event(
+        fixture.app.database().pool(),
+        INSTALLATION,
+        ACTOR,
+        &stale,
+        "revisão encerrada pelo sistema: resultado retido não entregue",
+        &fixture.recorder,
+    )
+    .await;
+    let events = fixture.events().await;
+    assert_eq!(
+        events.len(),
+        1,
+        "nenhum denied após a aprovação: {events:?}"
+    );
+    assert_eq!(events[0].outcome, "executed");
+    fixture.cleanup().await;
+
+    // (b) Encerramento pelo sistema grava um único denied, mesmo
+    // com a gravação repetida a partir do snapshot.
+    let fixture = Fixture::new("n2duplicado").await;
+    let review_id = fixture.run_with_review("Relatório encerrado.").await;
+    let stale =
+        execution_review::get_review(fixture.app.database().pool(), INSTALLATION, &review_id)
+            .await
+            .expect("get review")
+            .expect("revisão existe");
+    fixture
+        .app
+        .transition_employee_state_with_recorder(
+            &fixture.employee,
+            OperationalState::Suspended,
+            "Suspensão com revisão pendente",
+            None,
+            &fixture.recorder,
+        )
+        .await
+        .expect("suspend closes review");
+    execution_review::record_system_close_event(
+        fixture.app.database().pool(),
+        INSTALLATION,
+        ACTOR,
+        &stale,
+        "revisão encerrada pelo sistema: funcionário suspenso ou desligado com revisão pendente; resultado retido não entregue",
+        &fixture.recorder,
+    )
+    .await;
+    execution_review::record_system_close_event(
+        fixture.app.database().pool(),
+        INSTALLATION,
+        ACTOR,
+        &stale,
+        "revisão encerrada pelo sistema: resultado retido não entregue",
+        &fixture.recorder,
+    )
+    .await;
+    let events = fixture.events().await;
+    assert_eq!(
+        events.len(),
+        1,
+        "um único denied de encerramento: {events:?}"
+    );
+    assert_eq!(events[0].outcome, "denied");
+    fixture.assert_chain_valid(1).await;
+    fixture.cleanup().await;
+}
+
+/// Conta os `denied` de encerramento pelo sistema de uma tarefa
+/// nas duas trilhas (assinado e organizacional), pelo marcador de
+/// motivo — a soma é o que o item n2 promete manter em no máximo
+/// um por encerramento.
+async fn system_close_denied_total(fixture: &Fixture, task_id: &str) -> i64 {
+    let signed = fixture
+        .events()
+        .await
+        .iter()
+        .filter(|event| {
+            event.task_id == task_id
+                && event.outcome == "denied"
+                && event
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("revisão encerrada pelo sistema:"))
+        })
+        .count() as i64;
+    let organizational: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events \
+         WHERE installation_id = ? AND entity_type = 'agent_execution' \
+           AND outcome = 'denied' \
+           AND json_extract(metadata_json, '$.task_id') = ? \
+           AND instr(json_extract(metadata_json, '$.reason'), \
+               'revisão encerrada pelo sistema:') > 0",
+    )
+    .bind(INSTALLATION)
+    .bind(task_id)
+    .fetch_one(fixture.app.database().pool())
+    .await
+    .expect("count org system-close denied");
+    signed + organizational
+}
+
+/// n2 sob concorrência (F1 da auditoria da PR #175): duas
+/// gravações simultâneas do `denied` do mesmo encerramento, com o
+/// registrador forçando a interleaving, gravam exatamente um
+/// evento — a reconferência, a deduplicação e a gravação são
+/// serializadas no ponto único de gravação.
+#[tokio::test]
+async fn encerramento_concorrente_grava_um_unico_denied() {
+    let fixture = Fixture::new("n2concorrente").await;
+    let review_id = fixture.run_with_review("Relatório da corrida n2.").await;
+    let stale =
+        execution_review::get_review(fixture.app.database().pool(), INSTALLATION, &review_id)
+            .await
+            .expect("get review")
+            .expect("revisão existe");
+    // Encerra pelo sistema sem gravar o evento: a suspensão pela
+    // transição direta fecha a revisão na transação, e o `denied`
+    // correspondente ainda não existe.
+    OperationalStateService::new(fixture.app.database().pool())
+        .transition(
+            &fixture.employee,
+            &fixture.company,
+            OperationalState::Suspended,
+            TransitionOrigin::Owner,
+            "Suspensão que encerra a revisão",
+            Some(ACTOR),
+            None,
+        )
+        .await
+        .expect("suspend closes review");
+    let (state, decided_by, _reason) = review_row(&fixture, &review_id).await;
+    assert_eq!(state, "rejected");
+    assert_eq!(decided_by.as_deref(), Some("system"));
+    assert_eq!(system_close_denied_total(&fixture, &stale.task_id).await, 0);
+
+    let recorder = PairingRecorder {
+        key: fixture.recorder.key.clone(),
+        anchors: fixture.recorder.anchors.clone(),
+        arrivals: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let pool = fixture.app.database().pool();
+    tokio::join!(
+        execution_review::record_system_close_event(
+            pool,
+            INSTALLATION,
+            ACTOR,
+            &stale,
+            "revisão encerrada pelo sistema: resultado retido não entregue",
+            &recorder,
+        ),
+        execution_review::record_system_close_event(
+            pool,
+            INSTALLATION,
+            ACTOR,
+            &stale,
+            "revisão encerrada pelo sistema: funcionário suspenso ou desligado com revisão pendente; resultado retido não entregue",
+            &recorder,
+        )
+    );
+
+    assert_eq!(
+        system_close_denied_total(&fixture, &stale.task_id).await,
+        1,
+        "duas gravações concorrentes, um único denied de encerramento"
+    );
+    let events = fixture.events().await;
+    assert_eq!(events.len(), 1, "um único evento assinado: {events:?}");
+    assert_eq!(events[0].outcome, "denied");
+    fixture.assert_chain_valid(1).await;
+    fixture.cleanup().await;
+}
+
+/// n2 no caminho de produção (F1): decisão que pode encerrar pelo
+/// sistema concorrente com a suspensão pela fila genérica tem
+/// desfecho único — aprovada entrega sem `denied` de encerramento,
+/// ou encerrada pelo sistema sem entrega e com exatamente um
+/// `denied` — nunca duplicação nem erro de banco bloqueado.
+#[tokio::test]
+async fn decisao_e_suspensao_concorrentes_nao_duplicam_denied() {
+    let fixture = Fixture::new("n2decisao-suspensao").await;
+    let review_id = fixture
+        .run_with_review("Relatório da corrida decisão × suspensão.")
+        .await;
+    let stale =
+        execution_review::get_review(fixture.app.database().pool(), INSTALLATION, &review_id)
+            .await
+            .expect("get review")
+            .expect("revisão existe");
+
+    let recorder = PairingRecorder {
+        key: fixture.recorder.key.clone(),
+        anchors: fixture.recorder.anchors.clone(),
+        arrivals: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let (decision, suspension) = tokio::join!(
+        fixture.app.decide_execution_review_with_recorder(
+            &review_id,
+            true,
+            "Aprovação concorrente com a suspensão",
+            &recorder,
+        ),
+        fixture.app.transition_employee_state_with_recorder(
+            &fixture.employee,
+            OperationalState::Suspended,
+            "Suspensão concorrente com a decisão",
+            None,
+            &recorder,
+        )
+    );
+    suspension.expect("suspensão pela fila genérica conclui");
+    if let Err(error) = &decision {
+        assert!(
+            !matches!(error, TinaError::Database(_)),
+            "perdedor da corrida nunca recebe erro de banco: {error:?}"
+        );
+    }
+
+    let denied_total = system_close_denied_total(&fixture, &stale.task_id).await;
+    let (state, decided_by, _reason) = review_row(&fixture, &review_id).await;
+    if state == "approved" {
+        assert_eq!(
+            denied_total, 0,
+            "aprovação não ganha denied de encerramento"
+        );
+        assert!(
+            fixture
+                .app
+                .owner_delivered_review_content(&review_id)
+                .await
+                .is_ok(),
+            "aprovação vencedora entrega"
+        );
+    } else {
+        assert_eq!(state, "rejected", "desfecho único: {state}");
+        assert_eq!(decided_by.as_deref(), Some("system"));
+        assert_eq!(
+            denied_total,
+            1,
+            "encerramento grava um único denied; eventos: {:?}",
+            fixture.events().await
+        );
+        assert!(
+            fixture
+                .app
+                .owner_delivered_review_content(&review_id)
+                .await
+                .is_err(),
+            "encerramento pelo sistema nunca entrega"
+        );
+    }
+    assert_eq!(fixture.state().await, OperationalState::Suspended);
+    let events = fixture.events().await;
+    fixture.assert_chain_valid(events.len() as i64).await;
+    fixture.cleanup().await;
+}
+
+/// Deduplicação endurecida (F4): um `denied` posterior com outro
+/// motivo para a mesma tarefa e digest não esconde o `denied` de
+/// encerramento já gravado — a consulta procura qualquer evento
+/// com o marcador, não só o mais recente.
+#[tokio::test]
+async fn denied_posterior_com_outro_motivo_nao_esconde_encerramento() {
+    let fixture = Fixture::new("n2f4").await;
+    let review_id = fixture.run_with_review("Relatório do F4.").await;
+    let stale =
+        execution_review::get_review(fixture.app.database().pool(), INSTALLATION, &review_id)
+            .await
+            .expect("get review")
+            .expect("revisão existe");
+    fixture
+        .app
+        .transition_employee_state_with_recorder(
+            &fixture.employee,
+            OperationalState::Suspended,
+            "Suspensão com revisão pendente",
+            None,
+            &fixture.recorder,
+        )
+        .await
+        .expect("suspend closes review");
+    assert_eq!(system_close_denied_total(&fixture, &stale.task_id).await, 1);
+
+    // Um denied posterior, com motivo sem o marcador, para a mesma
+    // tarefa e digest (ex.: outra decisão registrada depois).
+    let request = ExecutionRequest {
+        task_id: stale.task_id.clone(),
+        delegation_id: stale.delegation_id.clone(),
+        requester_id: stale.requester_id.clone(),
+        delegator_id: stale.delegator_id.clone(),
+        action: stale.action.clone(),
+        resource_type: stale.resource_type.clone(),
+        resource_id: stale.resource_id.clone(),
+        model_id: stale.model_id.clone(),
+        model_version: stale.model_version.clone(),
+        payload_before: None,
+        require_review: true,
+    };
+    let digest = digest_from_hex(&stale.payload_digest).expect("digest da revisão");
+    record_outcome_with_digest(
+        fixture.app.database().pool(),
+        INSTALLATION,
+        &fixture.employee,
+        &fixture.credential_id,
+        &request,
+        &fixture.supervisor,
+        "denied",
+        Some("recusa registrada depois do encerramento, sem o marcador"),
+        digest,
+        &fixture.recorder,
+    )
+    .await
+    .expect("record later denied");
+
+    execution_review::record_system_close_event(
+        fixture.app.database().pool(),
+        INSTALLATION,
+        ACTOR,
+        &stale,
+        "revisão encerrada pelo sistema: resultado retido não entregue",
+        &fixture.recorder,
+    )
+    .await;
+
+    let events = fixture.events().await;
+    assert_eq!(
+        events.len(),
+        2,
+        "nenhum denied novo de encerramento: {events:?}"
+    );
+    assert_eq!(system_close_denied_total(&fixture, &stale.task_id).await, 1);
+    fixture.assert_chain_valid(2).await;
+    fixture.cleanup().await;
+}
+
+/// Recuperação com conteúdo adulterado (F3): a decisão registrada
+/// não é concluída nem vira `success` organizacional — a revisão
+/// é encerrada pelo sistema pelo caminho de integridade, sem
+/// entrega, liberando a funcionária.
+#[tokio::test]
+async fn recuperacao_com_conteudo_adulterado_nao_grava_sucesso() {
+    let fixture = Fixture::new("f3recuperacao").await;
+    let review_id = fixture.run_with_review("Relatório adulterado.").await;
+    link_recorded_decision_event(&fixture, &review_id, "executed").await;
+
+    let pool = fixture.app.database().pool();
+    sqlx::query("DROP TRIGGER execution_reviews_guard_update")
+        .execute(pool)
+        .await
+        .expect("drop guard trigger");
+    sqlx::query(
+        "UPDATE employee_execution_reviews \
+         SET retained_content_json = '{\"answer\":\"conteúdo adulterado\"}' WHERE id = ?",
+    )
+    .bind(&review_id)
+    .execute(pool)
+    .await
+    .expect("tamper retained content");
+
+    OperationalStateService::new(pool)
+        .recover_after_restart(INSTALLATION)
+        .await
+        .expect("recovery");
+
+    let (state, decided_by, _reason) = review_row(&fixture, &review_id).await;
+    assert_eq!(state, "rejected", "aprovação adulterada não conclui");
+    assert_eq!(decided_by.as_deref(), Some("system"));
+    assert_eq!(fixture.state().await, OperationalState::Available);
+    assert_eq!(
+        org_event_count(&fixture, "experimental_run", "success").await,
+        0,
+        "nenhum success organizacional para conteúdo adulterado"
+    );
+    assert!(
+        fixture
+            .app
+            .owner_delivered_review_content(&review_id)
+            .await
+            .is_err(),
+        "conteúdo adulterado nunca é entregue"
+    );
+    fixture.cleanup().await;
+}
+
+/// Estado da revisão para a tela de origem (F2): o backend
+/// distingue pendente, aprovada e recusada sem expor conteúdo, e
+/// revisão inexistente reprova — a tela só afirma encerramento
+/// sem entrega com `rejected` confirmado.
+#[tokio::test]
+async fn estado_da_revisao_distingue_desfechos() {
+    let fixture = Fixture::new("f2estado").await;
+    let review_id = fixture.run_with_review("Relatório do estado.").await;
+    assert_eq!(
+        fixture
+            .app
+            .owner_execution_review_state(&review_id)
+            .await
+            .expect("state pending"),
+        ReviewState::Pending
+    );
+    fixture
+        .app
+        .decide_execution_review_with_recorder(
+            &review_id,
+            true,
+            "Aprovação do estado",
+            &fixture.recorder,
+        )
+        .await
+        .expect("approve");
+    assert_eq!(
+        fixture
+            .app
+            .owner_execution_review_state(&review_id)
+            .await
+            .expect("state approved"),
+        ReviewState::Approved
+    );
+
+    let rejected_review = fixture.run_with_review("Relatório recusado.").await;
+    fixture
+        .app
+        .decide_execution_review_with_recorder(
+            &rejected_review,
+            false,
+            "Recusa do estado",
+            &fixture.recorder,
+        )
+        .await
+        .expect("reject");
+    assert_eq!(
+        fixture
+            .app
+            .owner_execution_review_state(&rejected_review)
+            .await
+            .expect("state rejected"),
+        ReviewState::Rejected
+    );
+    assert!(
+        fixture
+            .app
+            .owner_execution_review_state("revisao-inexistente")
+            .await
+            .is_err(),
+        "revisão inexistente reprova"
+    );
+    fixture.cleanup().await;
+}
+
+/// m4: a trilha organizacional não diz "success" antes da
+/// decisão. O evento `experimental_run` nasce na decisão —
+/// sucesso na aprovação (inclusive concluída na recuperação),
+/// negado na recusa — e a execução sem revisão mantém o sucesso
+/// no ato do trabalho.
+#[tokio::test]
+async fn trilha_organizacional_nao_diz_sucesso_antes_da_decisao() {
+    let fixture = Fixture::new("m4").await;
+    let review_id = fixture.run_with_review("Relatório da trilha.").await;
+    assert_eq!(
+        org_event_count(&fixture, "experimental_run", "success").await,
+        0
+    );
+    assert_eq!(
+        org_event_count(&fixture, "experimental_run", "denied").await,
+        0
+    );
+    assert_eq!(
+        org_event_count(&fixture, "execution_review_requested", "success").await,
+        1,
+        "a retenção deixa o seu rastro pelo trigger"
+    );
+
+    fixture
+        .app
+        .decide_execution_review_with_recorder(
+            &review_id,
+            true,
+            "Aprovação da trilha",
+            &fixture.recorder,
+        )
+        .await
+        .expect("approve");
+    assert_eq!(
+        org_event_count(&fixture, "experimental_run", "success").await,
+        1
+    );
+    let metadata: String = sqlx::query_scalar(
+        "SELECT metadata_json FROM organizational_audit_events \
+         WHERE action = 'experimental_run' AND outcome = 'success' \
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .fetch_one(fixture.app.database().pool())
+    .await
+    .expect("decision metadata");
+    let metadata: Value = serde_json::from_str(&metadata).expect("metadata json");
+    assert_eq!(metadata["model"], MODEL);
+    assert_eq!(metadata["decision"], "approved");
+    assert!(
+        metadata.get("answer").is_none(),
+        "resposta não entra na trilha: {metadata}"
+    );
+
+    // Recusa: nenhum sucesso novo, um negado da decisão.
+    let rejected_review = fixture
+        .run_with_review("Relatório recusado da trilha.")
+        .await;
+    fixture
+        .app
+        .decide_execution_review_with_recorder(
+            &rejected_review,
+            false,
+            "Recusa da trilha",
+            &fixture.recorder,
+        )
+        .await
+        .expect("reject");
+    assert_eq!(
+        org_event_count(&fixture, "experimental_run", "success").await,
+        1
+    );
+    assert_eq!(
+        org_event_count(&fixture, "experimental_run", "denied").await,
+        1
+    );
+
+    // Sem revisão, o sucesso continua nascendo no trabalho.
+    let fake = FakeComplete::new(vec![stop_response("Relatório direto.")]);
+    let outcome = fixture
+        .app
+        .run_employee_with_review(
+            &fixture.employee,
+            "Prepare o relatório direto.",
+            false,
+            &fixture.recorder,
+            complete_closure(fake),
+        )
+        .await
+        .expect("direct run");
+    assert!(matches!(outcome, EmployeeRunOutcome::Delivered(_)));
+    assert_eq!(
+        org_event_count(&fixture, "experimental_run", "success").await,
+        2
+    );
+    fixture.cleanup().await;
+
+    // Aprovação concluída na recuperação também grava o sucesso
+    // na conclusão da decisão registrada.
+    let fixture = Fixture::new("m4recuperacao").await;
+    let review_id = fixture.run_with_review("Relatório recuperado.").await;
+    link_recorded_decision_event(&fixture, &review_id, "executed").await;
+    OperationalStateService::new(fixture.app.database().pool())
+        .recover_after_restart(INSTALLATION)
+        .await
+        .expect("recovery concludes approval");
+    let (state, _decided_by, _reason) = review_row(&fixture, &review_id).await;
+    assert_eq!(state, "approved");
+    assert_eq!(
+        org_event_count(&fixture, "experimental_run", "success").await,
+        1
+    );
+    fixture.cleanup().await;
+}
+
+/// m6 (limite aceito, comportamento fixado): sessão bloqueada
+/// durante a decisão não desfaz a aprovação registrada — o
+/// chamador recebe o erro de sessão sem o conteúdo, e após
+/// desbloquear o conteúdo aprovado continua entregável.
+#[tokio::test]
+async fn sessao_bloqueada_durante_decisao_nao_desfaz_aprovacao() {
+    let fixture = Fixture::new("m6").await;
+    let review_id = fixture.run_with_review("Relatório da sessão tardia.").await;
+
+    let recorder = NotifyRecorder {
+        key: fixture.recorder.key.clone(),
+        anchors: fixture.recorder.anchors.clone(),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let entered = recorder.entered.clone();
+    let release = recorder.release.clone();
+    let app = &fixture.app;
+    let (decision, ()) = tokio::join!(
+        app.decide_execution_review_with_recorder(
+            &review_id,
+            true,
+            "Aprovação com bloqueio de sessão no meio",
+            &recorder,
+        ),
+        async move {
+            entered.notified().await;
+            app.lock_owner().expect("lock during decision");
+            release.notify_one();
+        },
+    );
+    let error = decision.expect_err("sessão bloqueada não devolve o conteúdo");
+    assert!(
+        matches!(error, TinaError::Unauthorized(_)),
+        "erro de sessão: {error:?}"
+    );
+
+    // A decisão pousou: aprovação registrada, conteúdo não
+    // devolvido à sessão bloqueada.
+    let (state, decided_by, _reason) = review_row(&fixture, &review_id).await;
+    assert_eq!(state, "approved");
+    assert_eq!(decided_by.as_deref(), Some("owner"));
+    assert!(
+        fixture
+            .app
+            .owner_delivered_review_content(&review_id)
+            .await
+            .is_err(),
+        "sessão bloqueada não lê o conteúdo entregue"
+    );
+
+    fixture.app.unlock_owner_for_test().expect("unlock");
+    assert_eq!(
+        fixture
+            .app
+            .owner_delivered_review_content(&review_id)
+            .await
+            .expect("conteúdo entregável após desbloquear")["answer"],
+        "Relatório da sessão tardia."
+    );
+    fixture.cleanup().await;
+}
+
+/// n1 (limite aceito, comportamento fixado): falha de transição
+/// na recuperação com revisão encerrada pelo sistema em rodada
+/// anterior é tolerada (a inicialização não aborta, a funcionária
+/// permanece no estado atual e nada é entregue); sem relação com
+/// revisão, a mesma falha propaga. A falha é injetada por um
+/// trigger no banco descartável que aborta transições de origem
+/// `recovery`, simulando uma falha de armazenamento na liberação.
+#[tokio::test]
+async fn recuperacao_tolera_falha_com_revisao_encerrada_pelo_sistema() {
+    let fixture = Fixture::new("n1tolerada").await;
+    let review_id = fixture
+        .run_with_review("Relatório da rodada anterior.")
+        .await;
+    let pool = fixture.app.database().pool();
+    // Rodada anterior simulada: revisão encerrada pelo sistema,
+    // funcionária ainda aguardando (a liberação falhou então).
+    sqlx::query(
+        "UPDATE employee_execution_reviews \
+         SET state = 'rejected', \
+             decision_reason = 'Encerrada pelo sistema em rodada anterior simulada', \
+             decided_by = 'system', decided_at = datetime('now') \
+         WHERE id = ?",
+    )
+    .bind(&review_id)
+    .execute(pool)
+    .await
+    .expect("close review in previous round");
+    sqlx::query(
+        "CREATE TRIGGER tina_test_fail_recovery \
+         BEFORE INSERT ON employee_operational_events \
+         WHEN NEW.origin = 'recovery' \
+         BEGIN SELECT RAISE(ABORT, 'falha de transição injetada em teste'); END",
+    )
+    .execute(pool)
+    .await
+    .expect("inject recovery failure");
+
+    let report = OperationalStateService::new(pool)
+        .recover_after_restart(INSTALLATION)
+        .await
+        .expect("falha ligada a revisão não aborta a recuperação");
+    assert!(
+        !report.recovered_employee_ids.contains(&fixture.employee),
+        "funcionária não consta como recuperada: {report:?}"
+    );
+    assert_eq!(
+        fixture.state().await,
+        OperationalState::AwaitingApproval,
+        "funcionária permanece no estado atual para a próxima recuperação"
+    );
+    assert!(
+        fixture
+            .app
+            .owner_delivered_review_content(&review_id)
+            .await
+            .is_err(),
+        "tolerância nunca entrega o resultado retido"
+    );
+    fixture.cleanup().await;
+}
+
+/// n1 (controle negativo): a mesma falha injetada, sem nenhuma
+/// revisão na história da funcionária, propaga e aborta a
+/// recuperação.
+#[tokio::test]
+async fn recuperacao_propaga_falha_sem_revisao() {
+    let fixture = Fixture::new("n1propaga").await;
+    assert_eq!(fixture.state().await, OperationalState::Available);
+    let pool = fixture.app.database().pool();
+    // Execução interrompida simulada: evento de entrada em
+    // `working` com o escopo real da cadeia.
+    let (position_id, department_id): (String, String) = sqlx::query_as(
+        "SELECT p.id, d.id FROM employees e \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id WHERE e.id = ?",
+    )
+    .bind(&fixture.employee)
+    .fetch_one(pool)
+    .await
+    .expect("fixture chain");
+    sqlx::query(
+        "INSERT INTO employee_operational_events \
+         (id, employee_id, installation_id, company_id, previous_state, new_state, \
+          origin, reason, actor_id, delegation_id, responsible_id, position_id, \
+          department_id, occurred_at) \
+         VALUES (lower(hex(randomblob(16))), ?, ?, ?, 'available', 'working', \
+                 'executor', 'Execução iniciada (teste)', ?, NULL, ?, ?, ?, datetime('now'))",
+    )
+    .bind(&fixture.employee)
+    .bind(INSTALLATION)
+    .bind(&fixture.company)
+    .bind(&fixture.employee)
+    .bind(&fixture.supervisor)
+    .bind(&position_id)
+    .bind(&department_id)
+    .execute(pool)
+    .await
+    .expect("forge working event");
+    sqlx::query(
+        "CREATE TRIGGER tina_test_fail_recovery \
+         BEFORE INSERT ON employee_operational_events \
+         WHEN NEW.origin = 'recovery' \
+         BEGIN SELECT RAISE(ABORT, 'falha de transição injetada em teste'); END",
+    )
+    .execute(pool)
+    .await
+    .expect("inject recovery failure");
+
+    let error = OperationalStateService::new(pool)
+        .recover_after_restart(INSTALLATION)
+        .await
+        .expect_err("falha sem relação com revisão propaga");
+    assert!(
+        matches!(error, TinaError::Database(_)),
+        "falha injetada propaga como erro de banco: {error:?}"
+    );
+    assert_eq!(fixture.state().await, OperationalState::Working);
+    fixture.cleanup().await;
+}

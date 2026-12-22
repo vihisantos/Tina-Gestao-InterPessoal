@@ -405,6 +405,62 @@ impl TinaApp {
             .await
     }
 
+    /// Recomenda um modelo NVIDIA para o funcionário, para o proprietário
+    /// aprovar junto (#22).
+    ///
+    /// Somente leitura: a recomendação nunca grava aprovação. O escopo
+    /// (empresa, departamento e cargo reais) e os sinais (nível e
+    /// autoridade do cargo, descrição, responsabilidades e ferramentas
+    /// permitidas ativas) são resolvidos pelo backend a partir do
+    /// funcionário na instalação autenticada; o IPC envia só o
+    /// funcionário. Funcionário de outra instalação, inexistente ou com
+    /// cadeia inativa é negado sem vazar escopo. Como
+    /// `approved_agent_model_for_employee`, é uma leitura do proprietário:
+    /// sessão bloqueada nega sem registro de negação de escrita, e a
+    /// sessão é revalidada após os awaits.
+    pub async fn owner_recommend_agent_model(
+        &self,
+        employee_id: &str,
+    ) -> Result<infra::AgentModelRecommendation> {
+        self.require_owner(Operation::Read)?;
+        let pool = self.database.pool();
+        let installation_id = self.config.installation_id.clone();
+
+        let context = infra::AgentModelProfileRepository::new(pool)
+            .recommendation_context_for_employee(&installation_id, employee_id)
+            .await?
+            .ok_or_else(|| {
+                TinaError::Validation(
+                    "funcionário não encontrado ou inativo nesta instalação".into(),
+                )
+            })?;
+
+        // Revalida a sessão após os awaits: se ela expirou durante a
+        // leitura, a recomendação não é entregue.
+        self.require_owner(Operation::Read)?;
+
+        let recommendation = infra::recommend_agent_model(&infra::ModelRecommendationSignals {
+            position_level: context.position_level,
+            authority_level: context.authority_level,
+            position_description: context.position_description,
+            responsibilities: context.responsibilities,
+            allowed_tools: context.allowed_tools,
+        });
+
+        Ok(infra::AgentModelRecommendation {
+            employee_id: context.employee_id,
+            company_id: context.company_id,
+            department_id: context.department_id,
+            position_id: context.position_id,
+            recommended_model_id: recommendation.recommended_model_id,
+            tier: recommendation.tier,
+            justification: recommendation.justification,
+            signals_used: recommendation.signals_used,
+            alternatives: recommendation.alternatives,
+            uncertain: recommendation.uncertain,
+        })
+    }
+
     /// Consulta o diretório de pessoal da instalação autenticada, somente leitura.
     pub async fn owner_employee_directory(&self) -> Result<Vec<infra::EmployeeDirectoryEntry>> {
         let db = self.owner_database(Operation::Read)?;

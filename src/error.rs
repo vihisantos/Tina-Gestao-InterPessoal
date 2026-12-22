@@ -109,6 +109,22 @@ impl TinaError {
             || format!("Não foi possível concluir a operação de {operation}. Tente novamente.");
         match self {
             TinaError::Database(sqlx::Error::RowNotFound) => IPC_NOT_FOUND_MESSAGE.to_string(),
+            // M2 (#169): código/nome duplicado nas áreas organizacionais
+            // ganha mensagem de domínio específica, sem expor tabela,
+            // coluna ou texto do SQLite. Fora dessas áreas, uma
+            // violação de unicidade pode ser invariante interna
+            // (proposta pendente, revisão ativa) e segue genérica.
+            TinaError::Database(sqlx::Error::Database(db))
+                if db.is_unique_violation()
+                    && matches!(
+                        operation,
+                        "empresas" | "departamentos" | "cargos" | "funcionários"
+                    ) =>
+            {
+                format!(
+                    "Já existe um registro com esse código ou nome em {operation}. Use outro e tente novamente."
+                )
+            }
             TinaError::Database(_)
             | TinaError::Migration(_)
             | TinaError::MigrationChecksumConflict(_)
@@ -149,19 +165,46 @@ fn contains_internal_detail(message: &str) -> bool {
         "insert into",
         "delete from",
         "update ",
+        "drop table",
+        "alter table",
+        "create table",
+        "create index",
+        "pragma",
+        "attach ",
+        "vacuum",
         "no such table",
+        "no such column",
+        "has no column",
         "unique constraint",
         "foreign key constraint",
+        "constraint failed",
         "database is locked",
         "erro de banco de dados",
         "erro de migração",
         "erro de i/o",
         "checksum",
         ".db",
+        ".sqlite",
+        "tina.toml",
         "/home/",
-        "c:\\",
+        "/users/",
+        "/tmp/",
+        "appdata",
         "\\\\",
     ];
     let lowered = message.to_lowercase();
-    MARKERS.iter().any(|marker| lowered.contains(marker))
+    MARKERS.iter().any(|marker| lowered.contains(marker)) || has_windows_drive_path(&lowered)
+}
+
+/// Caminho absoluto do Windows (`C:/...` ou `C:\\...`) de qualquer
+/// unidade, mesmo sem extensão conhecida (M1 da #169: `C:/dados/arquivo`
+/// sem `.db` atravessava a segunda camada). Exige a barra logo após os
+/// dois-pontos para não confundir horário ou proporção com caminho.
+fn has_windows_drive_path(lowered: &str) -> bool {
+    let bytes = lowered.as_bytes();
+    bytes.windows(3).any(|window| {
+        window[0].is_ascii_alphabetic()
+            && window[1] == b':'
+            && (window[2] == b'/' || window[2] == b'\\')
+    })
 }

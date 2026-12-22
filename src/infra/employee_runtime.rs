@@ -447,8 +447,15 @@ async fn ensure_skills_current(
     // antes da inferência: sinal de `missing_skill` e entrega
     // recusada, sem entregar resultado produzido sem a competência
     // que a tarefa declarou exigir.
-    ensure_required_skills(pool, installation, scope, required_skill_ids, &current, signal)
-        .await?;
+    ensure_required_skills(
+        pool,
+        installation,
+        scope,
+        required_skill_ids,
+        &current,
+        signal,
+    )
+    .await?;
     let unchanged = current.len() == expected.len()
         && current.iter().zip(expected.iter()).all(|(now, before)| {
             now.skill_id == before.skill_id
@@ -603,8 +610,15 @@ where
     // Competência declarada (#22): conferida antes das ferramentas
     // e de qualquer inferência. Falta de habilidade requerida é a
     // causa raiz quando ela e uma ferramenta faltam ao mesmo tempo.
-    ensure_required_skills(pool, installation, &initial, required_skill_ids, &skills, signal)
-        .await?;
+    ensure_required_skills(
+        pool,
+        installation,
+        &initial,
+        required_skill_ids,
+        &skills,
+        signal,
+    )
+    .await?;
     ensure_skill_tools(pool, &actor, &initial, &skills, signal).await?;
     let skills_total = skills.len();
     // O teto de exibição vale só para o texto de orientação: a
@@ -1089,7 +1103,9 @@ impl crate::TinaApp {
                     resource_id: employee.to_string(),
                     model_id: "sem-modelo-aprovado".into(),
                     model_version: "0".into(),
-                    payload_before: Some(json!({"task": task, "required_skill_ids": required_skill_ids})),
+                    payload_before: Some(
+                        json!({"task": task, "required_skill_ids": required_skill_ids}),
+                    ),
                     require_review,
                 };
                 record_execution_denial(

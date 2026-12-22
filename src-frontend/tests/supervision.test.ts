@@ -14,6 +14,7 @@ import {
   listCompanyCapacityReports,
   resolveCapacityReport,
   currentDelegationLink,
+  delegationActions,
   decideExecutionReview,
   deliveredReviewContent,
   employeeExecutionReview,
@@ -639,5 +640,36 @@ describe('reportes de incapacidade', () => {
       reportId: 'rep-1',
       request: { resolutionCode: 'trained', resolutionNote: null }
     });
+  });
+});
+
+describe('delegação controlada', () => {
+  it('oferece só as ações da máquina de estados', () => {
+    expect(delegationActions({ state: 'proposed', requiresApproval: true })).toEqual([
+      'submit',
+      'cancel'
+    ]);
+    expect(delegationActions({ state: 'proposed', requiresApproval: false })).toEqual([
+      'approve',
+      'cancel'
+    ]);
+    expect(
+      delegationActions({ state: 'awaiting_approval', requiresApproval: true })
+    ).toEqual(['approve', 'cancel']);
+    expect(delegationActions({ state: 'executing', requiresApproval: true })).toEqual([
+      'await',
+      'complete',
+      'fail',
+      'cancel'
+    ]);
+    expect(delegationActions({ state: 'awaiting', requiresApproval: true })).toEqual([
+      'resume',
+      'complete',
+      'fail',
+      'cancel'
+    ]);
+    for (const state of ['completed', 'failed', 'cancelled'] as const) {
+      expect(delegationActions({ state, requiresApproval: true })).toEqual([]);
+    }
   });
 });

@@ -947,3 +947,126 @@ export function decideHiringRequest(
     request: { decision, decisionNote, candidateName }
   });
 }
+
+/** Estado da delegação controlada (issue #24). */
+export type DelegationState =
+  | 'proposed'
+  | 'awaiting_approval'
+  | 'executing'
+  | 'awaiting'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+/** Ação da máquina de estados da delegação. */
+export type DelegationAction =
+  | 'submit'
+  | 'approve'
+  | 'await'
+  | 'resume'
+  | 'complete'
+  | 'fail'
+  | 'cancel';
+
+/** Evento da trilha legível de uma delegação. */
+export type DelegationEvent = {
+  fromStateLabel: string | null;
+  toState: DelegationState;
+  toStateLabel: string;
+  actorKind: string;
+  note: string | null;
+  createdAt: string;
+};
+
+/** Delegação controlada da tela de supervisão. */
+export type ControlledDelegation = {
+  delegationId: string;
+  companyName: string;
+  delegatorName: string;
+  assigneeName: string;
+  parentDelegationId: string | null;
+  taskDescription: string;
+  origin: 'tina' | 'supervisor';
+  originLabel: string;
+  requiresApproval: boolean;
+  depth: number;
+  authorityCeiling: number;
+  state: DelegationState;
+  stateLabel: string;
+  resultSummary: string | null;
+  failureReason: string | null;
+  createdAt: string;
+  completedAt: string | null;
+  events: DelegationEvent[];
+};
+
+/** Rótulos das ações da delegação. */
+export const DELEGATION_ACTION_LABELS: Record<DelegationAction, string> = {
+  submit: 'Enviar para aprovação',
+  approve: 'Aprovar e iniciar',
+  await: 'Aguardar',
+  resume: 'Retomar',
+  complete: 'Concluir',
+  fail: 'Registrar falha',
+  cancel: 'Cancelar'
+};
+
+/**
+ * Ações oferecidas para o estado atual. Espelha a máquina de
+ * estados do backend, que continua sendo a autoridade: ação fora
+ * daqui é recusada lá mesmo se pedida por outro caminho.
+ */
+export function delegationActions(
+  delegation: Pick<ControlledDelegation, 'state' | 'requiresApproval'>
+): DelegationAction[] {
+  switch (delegation.state) {
+    case 'proposed':
+      return delegation.requiresApproval
+        ? ['submit', 'cancel']
+        : ['approve', 'cancel'];
+    case 'awaiting_approval':
+      return ['approve', 'cancel'];
+    case 'executing':
+      return ['await', 'complete', 'fail', 'cancel'];
+    case 'awaiting':
+      return ['resume', 'complete', 'fail', 'cancel'];
+    default:
+      return [];
+  }
+}
+
+/** Cria a delegação em proposta; autorização é do backend. */
+export function createDelegation(request: {
+  companyId: string;
+  delegatorId: string;
+  assigneeId: string;
+  parentDelegationId: string | null;
+  taskDescription: string;
+  origin: 'tina' | 'supervisor';
+  requiresApproval: boolean;
+  idempotencyKey: string;
+}): Promise<ControlledDelegation> {
+  return invoke<ControlledDelegation>('create_delegation', { request });
+}
+
+/** Fila de delegações controladas da empresa, com a trilha. */
+export function listCompanyDelegations(
+  companyId: string
+): Promise<ControlledDelegation[]> {
+  return invoke<ControlledDelegation[]>('list_company_delegations', {
+    companyId
+  });
+}
+
+/** Transiciona a delegação pela máquina de estados guardada. */
+export function transitionDelegation(
+  delegationId: string,
+  action: DelegationAction,
+  note: string | null,
+  completionKey: string | null
+): Promise<ControlledDelegation> {
+  return invoke<ControlledDelegation>('transition_delegation', {
+    delegationId,
+    request: { action, note, completionKey }
+  });
+}

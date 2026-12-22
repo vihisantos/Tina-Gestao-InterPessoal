@@ -3676,6 +3676,116 @@ impl TinaApp {
         Ok(decided)
     }
 
+    /// Porta de sessão para os commands IPC de escrita de
+    /// delegações controladas, no padrão de
+    /// [`Self::ensure_owner_capacity_write`].
+    pub async fn ensure_owner_delegation_write(
+        &self,
+        subject_id: &str,
+        action: &str,
+    ) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                "delegation",
+                subject_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Cria uma delegação controlada da Tina/supervisor para um
+    /// funcionário especialista ativo da mesma empresa (issue #24).
+    /// Autorização, profundidade, teto de autoridade e idempotência
+    /// são resolvidos no backend.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn owner_create_delegation(
+        &self,
+        company_id: &str,
+        delegator_id: &str,
+        assignee_id: &str,
+        parent_delegation_id: Option<&str>,
+        task_description: &str,
+        origin: crate::core::DelegationOrigin,
+        requires_approval: bool,
+        idempotency_key: &str,
+    ) -> Result<crate::core::ControlledDelegation> {
+        self.require_owner(Operation::Write)?;
+        let created = infra::delegation::create_controlled_delegation(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            &infra::delegation::CreateDelegation {
+                company_id,
+                delegator_id,
+                assignee_id,
+                parent_delegation_id,
+                task_description,
+                origin,
+                requires_approval,
+                idempotency_key,
+            },
+        )
+        .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(created)
+    }
+
+    /// Fila de delegações controladas de uma empresa da instalação,
+    /// com a trilha legível de cada tarefa.
+    pub async fn owner_company_delegations(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::core::DelegationQueueEntry>> {
+        self.require_owner(Operation::Read)?;
+        let belongs = infra::CompanyRepository::new(self.database.pool())
+            .belongs_to_installation(company_id, &self.config.installation_id)
+            .await?;
+        if !belongs {
+            return Err(TinaError::Unauthorized("empresa fora da instalação".into()));
+        }
+        let entries = infra::delegation::list_delegations_by_company(
+            self.database.pool(),
+            &self.config.installation_id,
+            company_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(entries)
+    }
+
+    /// Transiciona uma delegação controlada pela máquina de
+    /// estados guardada (issue #24): enviar para aprovação,
+    /// aprovar/iniciar, aguardar, retomar, concluir, falhar ou
+    /// cancelar, com conclusão e cancelamento idempotentes.
+    pub async fn owner_transition_delegation(
+        &self,
+        delegation_id: &str,
+        action: crate::core::DelegationAction,
+        note: Option<&str>,
+        completion_key: Option<&str>,
+    ) -> Result<crate::core::ControlledDelegation> {
+        self.require_owner(Operation::Write)?;
+        let updated = infra::delegation::transition_controlled_delegation(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            delegation_id,
+            action,
+            note,
+            completion_key,
+        )
+        .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(updated)
+    }
+
     /// Estado operacional atual de um funcionário (issue #61).
     pub async fn owner_employee_operational_state(
         &self,

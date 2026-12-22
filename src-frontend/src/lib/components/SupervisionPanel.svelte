@@ -10,13 +10,18 @@
     ORIGIN_LABELS,
     capacityResolutionOptions,
     capacityResponsibleLabel,
+    createDelegation,
     createHiringRequest,
+    DELEGATION_ACTION_LABELS,
+    delegationActions,
     decideHiringRequest,
     fileCapacityReport,
     HIRING_DECISION_LABELS,
     listCompanyCapacityReports,
+    listCompanyDelegations,
     listCompanyHiringRequests,
     resolveCapacityReport,
+    transitionDelegation,
     STATE_LABELS,
     approvalQueue,
     currentDelegationLink,
@@ -42,6 +47,8 @@
     transitionResponsibleLabel,
     type CapacityReasonCode,
     type CapacityReport,
+    type ControlledDelegation,
+    type DelegationAction,
     type CapacityResolutionCode,
     type HiringDecision,
     type HiringRequest,
@@ -85,6 +92,13 @@
   let hiringLoadError = $state('');
   let hiringNames = $state<Record<string, string>>({});
   let hiringNotes = $state<Record<string, string>>({});
+  let delegations = $state<ControlledDelegation[]>([]);
+  let delegationLoadError = $state('');
+  let delegationDelegatorId = $state('');
+  let delegationAssigneeId = $state('');
+  let delegationTask = $state('');
+  let delegationRequiresApproval = $state(true);
+  let delegationNotes = $state<Record<string, string>>({});
 
   let detailReason = $state('');
   let detailDelegation = $state('');
@@ -161,6 +175,12 @@
     hiringLoadError = '';
     hiringNames = {};
     hiringNotes = {};
+    delegations = [];
+    delegationLoadError = '';
+    delegationDelegatorId = '';
+    delegationAssigneeId = '';
+    delegationTask = '';
+    delegationNotes = {};
     capacityEmployeeId = '';
     resolutionChoices = {};
     resolutionNotes = {};
@@ -208,6 +228,17 @@
         if (currentEpoch !== epoch) return;
         hiringRequests = [];
         hiringLoadError = friendlyError(cause);
+      }
+      // Delegações controladas da empresa (issue #24), com a
+      // trilha legível de cada tarefa.
+      try {
+        const delegationRows = await listCompanyDelegations(companyId);
+        if (currentEpoch !== epoch) return;
+        delegations = delegationRows;
+      } catch (cause) {
+        if (currentEpoch !== epoch) return;
+        delegations = [];
+        delegationLoadError = friendlyError(cause);
       }
       // Responsável de cada funcionário aguardando aprovação: a fila
       // mostra quem responde antes da decisão.
@@ -364,6 +395,64 @@
             : 'Contratação recusada. Nenhum agente foi criado e o reporte segue aberto.';
       await reloadHiringRequests();
       await reloadCapacityReports();
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
+  }
+
+  async function reloadDelegations() {
+    if (!companyId) return;
+    delegations = await listCompanyDelegations(companyId);
+    delegationLoadError = '';
+  }
+
+  async function submitDelegation() {
+    if (busyId) return;
+    busyId = 'delegation-create';
+    error = '';
+    notice = '';
+    try {
+      const created = await createDelegation({
+        companyId,
+        delegatorId: delegationDelegatorId,
+        assigneeId: delegationAssigneeId,
+        parentDelegationId: null,
+        taskDescription: delegationTask.trim(),
+        origin: 'tina',
+        requiresApproval: delegationRequiresApproval,
+        idempotencyKey: `ui-${crypto.randomUUID()}`
+      });
+      notice = `Delegação registrada para ${created.assigneeName} (${created.stateLabel}). A autorização e os limites foram conferidos no backend.`;
+      delegationTask = '';
+      await reloadDelegations();
+    } catch (cause) {
+      error = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
+  }
+
+  async function actOnDelegation(
+    delegation: ControlledDelegation,
+    action: DelegationAction
+  ) {
+    if (busyId) return;
+    busyId = `delegation-${action}-${delegation.delegationId}`;
+    error = '';
+    notice = '';
+    try {
+      const note = (delegationNotes[delegation.delegationId] ?? '').trim();
+      const updated = await transitionDelegation(
+        delegation.delegationId,
+        action,
+        note === '' ? null : note,
+        action === 'complete' ? `ui-${crypto.randomUUID()}` : null
+      );
+      notice = `Delegação de ${updated.assigneeName}: ${updated.stateLabel}.`;
+      delegationNotes = { ...delegationNotes, [delegation.delegationId]: '' };
+      await reloadDelegations();
     } catch (cause) {
       error = friendlyError(cause);
     } finally {
@@ -866,6 +955,118 @@
           </li>
         {/each}
       </ul>
+    {/if}
+
+
+    <h3>Delegações controladas</h3>
+    <p class="meta">
+      A Tina coordenadora delega para um funcionário especialista ativo da mesma
+      empresa, com aprovação, limites de profundidade e de autoridade e trilha
+      legível. O contexto do delegado nunca é o do proprietário.
+    </p>
+    {#if delegationLoadError}
+      <p class="error" role="alert">{delegationLoadError}</p>
+    {/if}
+    <label for="delegation-delegator">Quem delega</label>
+    <select id="delegation-delegator" bind:value={delegationDelegatorId} disabled={busyId !== ''}>
+      <option value="">Selecione</option>
+      {#each companyEmployees as employee (employee.id)}
+        <option value={employee.id}>{employee.name}</option>
+      {/each}
+    </select>
+    <label for="delegation-assignee">Funcionário especialista</label>
+    <select id="delegation-assignee" bind:value={delegationAssigneeId} disabled={busyId !== ''}>
+      <option value="">Selecione</option>
+      {#each companyEmployees as employee (employee.id)}
+        <option value={employee.id}>{employee.name}</option>
+      {/each}
+    </select>
+    <label for="delegation-task">Tarefa delegada</label>
+    <input
+      id="delegation-task"
+      type="text"
+      bind:value={delegationTask}
+      placeholder="Ex.: revisar o relatório mensal e resumir os desvios"
+      disabled={busyId !== ''}
+    />
+    <label for="delegation-approval">
+      <input
+        id="delegation-approval"
+        type="checkbox"
+        bind:checked={delegationRequiresApproval}
+        disabled={busyId !== ''}
+      />
+      Exige aprovação antes de executar
+    </label>
+    <div class="actions">
+      <Button
+        onclick={() => void submitDelegation()}
+        disabled={busyId !== '' ||
+          delegationDelegatorId === '' ||
+          delegationAssigneeId === '' ||
+          delegationDelegatorId === delegationAssigneeId ||
+          delegationTask.trim() === ''}
+      >
+        Registrar delegação
+      </Button>
+    </div>
+    {#if delegations.length === 0}
+      <p class="empty">Nenhuma delegação controlada nesta empresa ainda.</p>
+    {:else}
+      {#each delegations as delegation (delegation.delegationId)}
+        <article class="entry">
+          <div class="entry-head">
+            <strong>{delegation.assigneeName}</strong>
+            <Badge>{delegation.stateLabel}</Badge>
+            <Badge>{delegation.originLabel}</Badge>
+          </div>
+          <p class="meta">
+            de {delegation.delegatorName} · profundidade {delegation.depth} · teto de
+            autoridade {delegation.authorityCeiling}
+            {#if delegation.requiresApproval}· exige aprovação{/if}
+          </p>
+          <p class="content">{delegation.taskDescription}</p>
+          {#if delegation.resultSummary}
+            <p class="meta">Resultado: {delegation.resultSummary}</p>
+          {/if}
+          {#if delegation.failureReason}
+            <p class="meta">Falha: {delegation.failureReason}</p>
+          {/if}
+          <ul class="rows">
+            {#each delegation.events as event, index (index)}
+              <li class="row">
+                <div class="row-main">
+                  <span class="meta">
+                    {event.fromStateLabel ? `${event.fromStateLabel} → ` : ''}{event.toStateLabel}
+                    {#if event.note}· {event.note}{/if}
+                  </span>
+                </div>
+              </li>
+            {/each}
+          </ul>
+          {#if delegationActions(delegation).length > 0}
+            <label for="delegation-note-{delegation.delegationId}">
+              Nota, resumo do resultado ou motivo
+            </label>
+            <input
+              id="delegation-note-{delegation.delegationId}"
+              type="text"
+              bind:value={delegationNotes[delegation.delegationId]}
+              disabled={busyId !== ''}
+            />
+            <div class="actions">
+              {#each delegationActions(delegation) as action (action)}
+                <Button
+                  onclick={() => void actOnDelegation(delegation, action)}
+                  disabled={busyId !== ''}
+                >
+                  {DELEGATION_ACTION_LABELS[action]}
+                </Button>
+              {/each}
+            </div>
+          {/if}
+        </article>
+      {/each}
     {/if}
 
     <h3>Contratação por aprovação do proprietário</h3>

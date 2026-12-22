@@ -36,6 +36,8 @@ fn assert_sem_detalhe_interno(message: &str) {
         ".db",
         "/home/",
         "c:\\",
+        "pragma",
+        "c:/",
     ] {
         assert!(
             !lowered.contains(marker),
@@ -125,6 +127,49 @@ fn ipc_message_preserva_erros_de_dominio() {
         "Não foi possível concluir a operação de funcionários. Tente novamente."
     );
     assert_sem_detalhe_interno(&contaminated);
+
+    // M1 (#169): PRAGMA e caminho Windows sem `.db` também são
+    // detalhe interno, em qualquer unidade e caixa.
+    for contaminada in [
+        "PRAGMA foreign_keys = ON falhou",
+        "falha ao gravar em C:/Users/vitor/dados/arquivo",
+        "falha ao gravar em d:\\dados\\arquivo",
+        "DROP TABLE employees executado",
+        // A1 (auditoria da PR #185): caminho Windows real segue
+        // barrado no início da string e após espaço, parêntese e aspas.
+        "C:/dados/arquivo inacessível",
+        "falha (D:\\dados\\arquivo)",
+        "falha em \"e:/dados/arquivo\"",
+        // A3: marcadores SQL e de caminho somados na mesma rodada.
+        "DROP INDEX idx_employees executado",
+        "CREATE TRIGGER trg_audit executado",
+        "CREATE VIEW vw_resumo executado",
+        "falha ao gravar em /var/lib/tina/arquivo",
+        "falha ao gravar em ~/dados/arquivo",
+    ] {
+        let msg = TinaError::Validation(contaminada.into()).ipc_message("funcionários");
+        assert_eq!(
+            msg, "Não foi possível concluir a operação de funcionários. Tente novamente.",
+            "{contaminada}"
+        );
+        assert_sem_detalhe_interno(&msg);
+    }
+
+    // Horário não é caminho: dois-pontos sem barra atravessa.
+    let horario = TinaError::Validation("reunião às 10:30 inválida".into()).ipc_message("chat");
+    assert_eq!(horario, "validação falhou: reunião às 10:30 inválida");
+
+    // A1 (auditoria da PR #185): URL legítima não é caminho Windows.
+    // A janela `s:/` de `https://` tem letra alfanumérica antes da
+    // suposta unidade; a mensagem de domínio com link atravessa.
+    for legitima in [
+        "link inválido: https://exemplo.com/pagina",
+        "link inválido: http://exemplo.com",
+        "veja (https://exemplo.com) para detalhes",
+    ] {
+        let msg = TinaError::Validation(legitima.into()).ipc_message("chat");
+        assert_eq!(msg, format!("validação falhou: {legitima}"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -246,15 +291,16 @@ async fn test_ipc_organizacional_fluxo_completo() {
     let out_of_scope_msg = out_of_scope.unwrap_err().ipc_message("departamentos");
     assert_sem_detalhe_interno(&out_of_scope_msg);
 
-    // Conflito de unicidade (código de departamento repetido) é erro
-    // interno de banco: o frontend recebe só a mensagem genérica.
+    // Conflito de unicidade (código de departamento repetido): M2
+    // (#169) devolve mensagem de domínio específica, sem tabela,
+    // coluna ou texto do SQLite.
     let duplicate = app
         .owner_create_department(&company.id, "OPS", "Operações duplicadas", None)
         .await;
     let duplicate_msg = duplicate.unwrap_err().ipc_message("departamentos");
     assert_eq!(
         duplicate_msg,
-        "Não foi possível concluir a operação de departamentos. Tente novamente."
+        "Já existe um registro com esse código ou nome em departamentos. Use outro e tente novamente."
     );
     assert_sem_detalhe_interno(&duplicate_msg);
 
@@ -332,6 +378,13 @@ async fn test_ipc_organizacional_fluxo_completo() {
 /// completa, e compara os dois casos entidade a entidade usando as
 /// mesmas vias dos commands `get_*` (repositório + escopo) e a
 /// mensagem única `IPC_NOT_FOUND_MESSAGE`.
+///
+/// Limite N1 (#169): o ramo do command Tauri em si não é executado
+/// aqui porque o workspace não tem harness `tauri/test` (feature não
+/// habilitada em `src-tauri/Cargo.toml`); o teste cobre as vias que
+/// os commands chamam. Reabrir quando um harness de command existir
+/// ou for aprovado, executando `get_*` de outra instalação e
+/// comparando com o inexistente.
 #[tokio::test]
 async fn leitura_pontual_nao_revela_existencia_de_outra_instalacao() {
     use crate::error::IPC_NOT_FOUND_MESSAGE;
@@ -500,7 +553,8 @@ async fn cancelamento_e_resumo_de_propostas_sanitizam_erros() {
 
     // Sessão bloqueada: o resumo é negado com a negação legível.
     let locked = app.owner_chat_pending_summary().await;
-    let locked_msg = locked.unwrap_err().ipc_message("propostas");
+    // N3 (#169): a área do resumo é "pendências" (sete filas).
+    let locked_msg = locked.unwrap_err().ipc_message("pendências");
     assert!(
         locked_msg.contains("sessão do proprietário bloqueada"),
         "{locked_msg}"
@@ -542,10 +596,10 @@ async fn cancelamento_e_resumo_de_propostas_sanitizam_erros() {
         summary_error.to_string().contains("no such table"),
         "erro induzido deveria carregar detalhe interno: {summary_error}"
     );
-    let summary_msg = summary_error.ipc_message("propostas");
+    let summary_msg = summary_error.ipc_message("pendências");
     assert_eq!(
         summary_msg,
-        "Não foi possível concluir a operação de propostas. Tente novamente."
+        "Não foi possível concluir a operação de pendências. Tente novamente."
     );
     assert_sem_detalhe_interno(&summary_msg);
 
@@ -872,6 +926,220 @@ async fn escritas_de_funcionario_nao_atravessam_instalacao() {
     app.owner_reactivate_employee(&emp1.id)
         .await
         .expect("reactivate own");
+
+    drop(app);
+    cleanup_test_db(&path_str);
+}
+
+// ---------------------------------------------------------------------------
+// Resíduos C1/C2 da issue #169
+// ---------------------------------------------------------------------------
+
+/// C1: superior com cargo inativo é rejeitado tanto na criação quanto
+/// na troca de superior, com a mesma mensagem. C2: empresa inativa
+/// congela a reativação igual ao `update_info`; com a empresa ativa
+/// de novo, reativar volta a funcionar.
+#[tokio::test]
+async fn superior_cargo_inativo_e_reativacao_em_empresa_inativa() {
+    use crate::core::employee::EmployeeStatus;
+    use crate::infra::EmployeeRepository;
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-ipc-169-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let app = crate::TinaApp::initialize_at(&path, "ipc-169-install", "owner-ipc-169")
+        .await
+        .expect("initialize app");
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    let company = app
+        .owner_create_company("Empresa 169")
+        .await
+        .expect("company");
+    let department = app
+        .owner_create_department(&company.id, "D169", "Dept 169", None)
+        .await
+        .expect("department");
+    let position = app
+        .owner_create_position(&department.id, "Cargo 169", 1, 100, None)
+        .await
+        .expect("position");
+    let supervisor_position = app
+        .owner_create_position(&department.id, "Cargo Superior 169", 2, 200, None)
+        .await
+        .expect("supervisor position");
+    let supervisor = app
+        .owner_create_employee(&supervisor_position.id, "Superior 169", None, None)
+        .await
+        .expect("supervisor");
+    let employee = app
+        .owner_create_employee(&position.id, "Funcionário 169", None, None)
+        .await
+        .expect("employee");
+
+    // Cargo do superior inativado direto no banco descartável
+    // (arquivamento de cargo com funcionário ativo é guardado).
+    {
+        let db = app
+            .owner_database(Operation::Write)
+            .expect("owner database");
+        sqlx::query("UPDATE positions SET status = 'inactive' WHERE id = ?")
+            .bind(&supervisor_position.id)
+            .execute(db.pool())
+            .await
+            .expect("deactivate supervisor position");
+    }
+
+    // C1 na criação e na troca: mesma rejeição, sem criar nem alterar.
+    let create_msg = app
+        .owner_create_employee(&position.id, "Novo 169", None, Some(&supervisor.id))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let update_msg = app
+        .owner_update_employee_supervisor(&employee.id, Some(&supervisor.id))
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(create_msg, update_msg);
+    assert!(
+        create_msg.contains("superior não encontrado"),
+        "{create_msg}"
+    );
+    assert_sem_detalhe_interno(&create_msg);
+    {
+        let db = app.owner_database(Operation::Read).expect("owner database");
+        let repo = EmployeeRepository::new(db.pool());
+        assert_eq!(
+            repo.list_by_company(&company.id, true)
+                .await
+                .expect("list")
+                .len(),
+            2
+        );
+        assert_eq!(
+            repo.find_by_id(&employee.id)
+                .await
+                .expect("employee")
+                .supervisor_id,
+            None
+        );
+        // A regra única de superior ativo também enxerga o cargo inativo.
+        assert!(!repo
+            .is_active_in_company(&supervisor.id, &company.id)
+            .await
+            .expect("is_active_in_company"));
+    }
+
+    // C2: desativa o funcionário, inativa a empresa e tenta
+    // reativar e editar — os dois negam e nada muda.
+    app.owner_deactivate_employee(&employee.id)
+        .await
+        .expect("deactivate employee");
+    {
+        let db = app
+            .owner_database(Operation::Write)
+            .expect("owner database");
+        sqlx::query("UPDATE companies SET status = 'inactive' WHERE id = ?")
+            .bind(&company.id)
+            .execute(db.pool())
+            .await
+            .expect("deactivate company");
+    }
+    let reactivate_msg = app
+        .owner_reactivate_employee(&employee.id)
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    assert_eq!(reactivate_msg, "Funcionário não encontrado");
+    assert!(app
+        .owner_update_employee_info(&employee.id, "Editado 169", None)
+        .await
+        .is_err());
+    {
+        let db = app.owner_database(Operation::Read).expect("owner database");
+        let found = EmployeeRepository::new(db.pool())
+            .find_by_id(&employee.id)
+            .await
+            .expect("employee after denied writes");
+        assert_eq!(found.status, EmployeeStatus::Inactive);
+        assert_eq!(found.name, "Funcionário 169");
+    }
+
+    // Empresa ativa de novo: reativar volta a funcionar.
+    {
+        let db = app
+            .owner_database(Operation::Write)
+            .expect("owner database");
+        sqlx::query("UPDATE companies SET status = 'active' WHERE id = ?")
+            .bind(&company.id)
+            .execute(db.pool())
+            .await
+            .expect("reactivate company");
+    }
+    app.owner_reactivate_employee(&employee.id)
+        .await
+        .expect("reactivate after company active");
+
+    drop(app);
+    cleanup_test_db(&path_str);
+}
+
+/// A2 (auditoria da PR #185): a segunda organização pessoal, mesmo
+/// com nome diferente, não é código/nome duplicado — é a regra de
+/// uma organização pessoal por instalação, e a mensagem IPC nomeia
+/// essa regra sem expor índice, tabela ou texto do SQLite. Nome de
+/// empresa empresarial duplicado segue com a orientação de código/nome.
+#[tokio::test]
+async fn segunda_organizacao_pessoal_nao_e_codigo_ou_nome_duplicado() {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-ipc-185-a2-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let app = crate::TinaApp::initialize_at(&path, "ipc-185-a2-install", "owner-ipc-185-a2")
+        .await
+        .expect("initialize app");
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    app.owner_create_company_with_kind("Vida pessoal", "personal")
+        .await
+        .expect("first personal organization");
+
+    // Nome diferente não destrava: a mensagem não pode mandar usar
+    // outro código ou nome.
+    let second_personal = app
+        .owner_create_company_with_kind("Outra vida", "personal")
+        .await
+        .unwrap_err()
+        .ipc_message("empresas");
+    assert_eq!(
+        second_personal,
+        "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
+    );
+    assert_sem_detalhe_interno(&second_personal);
+    assert!(!second_personal.contains("idx_companies_one_personal"));
+
+    // Duplicidade real de nome empresarial mantém a orientação M2.
+    app.owner_create_company("Empresa A2")
+        .await
+        .expect("business company");
+    let duplicate_name = app
+        .owner_create_company("Empresa A2")
+        .await
+        .unwrap_err()
+        .ipc_message("empresas");
+    assert_eq!(
+        duplicate_name,
+        "Já existe um registro com esse código ou nome em empresas. Use outro e tente novamente."
+    );
+    assert_sem_detalhe_interno(&duplicate_name);
 
     drop(app);
     cleanup_test_db(&path_str);

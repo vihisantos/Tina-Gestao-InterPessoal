@@ -274,8 +274,10 @@ impl<'a> EmployeeRepository<'a> {
 
     /// Verifica se o funcionário está ativo e pertence à empresa informada.
     ///
-    /// Regra única para validar um superior: `status = 'active'` é o critério
-    /// de atividade; `is_active` só é mantida por compatibilidade.
+    /// Regra única para validar um superior (C1 da #169): funcionário,
+    /// cargo, departamento e empresa precisam estar ativos, a mesma
+    /// cadeia exigida na criação e na troca de superior; `is_active`
+    /// só é mantida por compatibilidade.
     pub async fn is_active_in_company(&self, employee_id: &str, company_id: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
             r#"
@@ -283,7 +285,9 @@ impl<'a> EmployeeRepository<'a> {
             FROM employees e
             JOIN positions p ON e.position_id = p.id
             JOIN departments d ON p.department_id = d.id
+            JOIN companies c ON c.id = d.company_id
             WHERE e.id = ? AND e.status = 'active' AND d.company_id = ?
+              AND p.status = 'active' AND d.status = 'active' AND c.status = 'active'
             "#,
         )
         .bind(employee_id)
@@ -612,7 +616,9 @@ impl<'a> EmployeeRepository<'a> {
     ///
     /// O cargo precisa pertencer à cadeia ativa da instalação
     /// autenticada e o superior, quando informado, precisa ser um
-    /// funcionário ativo da mesma empresa do cargo. Cargo ou superior
+    /// funcionário ativo, com cargo e departamento ativos, da mesma
+    /// empresa do cargo (C1 da #169, mesma regra da troca de superior).
+    /// Cargo ou superior
     /// inexistente, inativo ou de outra instalação/empresa convergem
     /// para o mesmo erro, no padrão dos demais creates
     /// organizacionais (issue #9).
@@ -655,7 +661,9 @@ impl<'a> EmployeeRepository<'a> {
                 FROM employees e
                 JOIN positions p ON e.position_id = p.id
                 JOIN departments d ON p.department_id = d.id
+                JOIN companies c ON c.id = d.company_id
                 WHERE e.id = ? AND e.status = 'active' AND d.company_id = ?
+                  AND p.status = 'active' AND d.status = 'active' AND c.status = 'active'
                 "#,
             )
             .bind(supervisor_id)
@@ -774,7 +782,14 @@ impl<'a> EmployeeRepository<'a> {
         commit_owner_write(tx, installation_id).await
     }
 
-    /// Reativa funcionário com autoria transacional
+    /// Reativa funcionário com autoria transacional.
+    ///
+    /// Semântica única (C2 da #169): empresa inativa congela as
+    /// escritas de funcionário, inclusive a reativação, igual ao
+    /// `update_info` do proprietário. Para reativar alguém de uma
+    /// empresa arquivada, a empresa precisa voltar a ficar ativa
+    /// antes; o erro é o mesmo de funcionário não encontrado, sem
+    /// revelar o estado da empresa.
     pub(crate) async fn reactivate_as_owner(
         &self,
         employee_id: &str,
@@ -786,6 +801,15 @@ impl<'a> EmployeeRepository<'a> {
             .await?;
 
         let mut tx = begin_owner_write(self.pool, installation_id, owner_id).await?;
+
+        let company_active: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM companies WHERE id = ? AND status = 'active'")
+                .bind(company_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if company_active == 0 {
+            return Err(TinaError::Other("Funcionário não encontrado".into()));
+        }
 
         let result = sqlx::query(
             "UPDATE employees SET status = 'active', is_active = 1, deactivated_at = NULL, updated_at = datetime('now') WHERE id = ? AND status = 'inactive'",

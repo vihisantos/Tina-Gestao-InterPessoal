@@ -68,12 +68,14 @@ async fn chat_create(
 ) -> Result<tina::infra::chat::ChatSession, String> {
     app.owner_create_chat_with_id(&request_id, &title)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("chat"))
 }
 
 #[tauri::command]
 async fn chat_list(app: State<'_, TinaApp>) -> Result<Vec<tina::infra::chat::ChatSession>, String> {
-    app.owner_list_chats().await.map_err(|e| e.to_string())
+    app.owner_list_chats()
+        .await
+        .map_err(|e| e.ipc_message("chat"))
 }
 
 #[tauri::command]
@@ -84,7 +86,7 @@ async fn chat_rename(
 ) -> Result<tina::infra::chat::ChatSession, String> {
     app.owner_rename_chat(&session_id, &title)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("chat"))
 }
 
 #[tauri::command]
@@ -94,7 +96,7 @@ async fn chat_history(
 ) -> Result<Vec<tina::infra::chat::ChatMessage>, String> {
     app.owner_chat_messages(&session_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("chat"))
 }
 
 #[tauri::command]
@@ -106,7 +108,7 @@ async fn chat_append(
 ) -> Result<tina::infra::chat::ChatMessage, String> {
     app.owner_append_chat_with_id(&session_id, &request_id, &content)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("chat"))
 }
 
 #[tauri::command]
@@ -181,15 +183,17 @@ fn chat_delete_key(app: State<'_, TinaApp>) -> Result<(), String> {
 async fn chat_pending_summary(
     app: State<'_, TinaApp>,
 ) -> Result<tina::infra::chat::ChatPendingSummary, String> {
+    // N3 (#169): o resumo conta sete filas de pendências, não só
+    // propostas; a área nomeada no erro é "pendências".
     app.owner_chat_pending_summary()
         .await
-        .map_err(|e| e.ipc_message("propostas"))
+        .map_err(|e| e.ipc_message("pendências"))
 }
 
 #[tauri::command]
 fn chat_limits(app: State<'_, TinaApp>) -> Result<tina::infra::chat::ChatLimits, String> {
     app.require_owner(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("chat"))?;
     Ok(app.chat_limits())
 }
 
@@ -304,7 +308,7 @@ fn open_external_url(_url: &tauri::Url) -> Result<(), String> {
 #[tauri::command]
 fn chat_open_link(app: State<'_, TinaApp>, url: String) -> Result<(), String> {
     app.require_owner(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("chat"))?;
     let url = validate_external_url(&url)?;
     open_external_url(&url)
 }
@@ -404,7 +408,7 @@ fn chat_prepare(
     run_id: String,
 ) -> Result<(), String> {
     app.require_owner(tina::core::authorization::Operation::Write)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("chat"))?;
     run.prepare(run_id)
 }
 

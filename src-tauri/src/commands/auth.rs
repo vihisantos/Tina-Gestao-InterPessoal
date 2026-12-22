@@ -16,7 +16,10 @@ pub struct OwnerStatusDto {
 /// Consulta estado inicial da conta e validade da sessão.
 #[tauri::command]
 pub async fn owner_status(state: State<'_, TinaApp>) -> Result<OwnerStatusDto, String> {
-    let status = state.owner_status().await.map_err(|e| e.to_string())?;
+    let status = state
+        .owner_status()
+        .await
+        .map_err(|e| e.ipc_message("autenticação"))?;
     Ok(OwnerStatusDto {
         configured: status.configured,
         unlocked: status.unlocked,
@@ -34,7 +37,7 @@ pub async fn create_owner_account(
     state
         .create_owner_account(&display_name, &password)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("autenticação"))
 }
 
 /// Autentica senha sem confiar em UUIDs fornecidos pela interface.
@@ -43,12 +46,14 @@ pub async fn sign_in_owner(state: State<'_, TinaApp>, password: String) -> Resul
     state
         .sign_in_owner(&password)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("autenticação"))
 }
 
 /// Bloqueia a sessão sem eliminar a conta ou a chave.
 #[tauri::command]
 pub fn lock_owner(state: State<'_, TinaApp>, run: State<'_, crate::ChatRun>) -> Result<(), String> {
-    state.lock_owner().map_err(|e| e.to_string())?;
+    state
+        .lock_owner()
+        .map_err(|e| e.ipc_message("autenticação"))?;
     run.cancel(None)
 }

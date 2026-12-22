@@ -1584,4 +1584,24 @@ mod context_tests {
             normalize_memory_content("o cliente prefere terças")
         );
     }
+
+    #[test]
+    fn normalizacao_para_dedupe_inalterada_no_vs16_em_zwj() {
+        // #173: o estreitamento do VS16 em sequência ZWJ não
+        // muda a chave de dedupe — seletor e ZWJ já saíam dela,
+        // então com e sem VS16/ZWJ é o mesmo aprendizado, tanto
+        // no composto padronizado quanto no não padronizado.
+        assert_eq!(
+            normalize_memory_content("bandeira \u{1F3F3}\u{FE0F}\u{200D}\u{1F308} do evento"),
+            normalize_memory_content("bandeira \u{1F3F3}\u{1F308} do evento")
+        );
+        assert_eq!(
+            normalize_memory_content("cliente \u{1F600}\u{FE0F}\u{200D}\u{1F600} segundas"),
+            normalize_memory_content("cliente \u{1F600}\u{1F600} segundas")
+        );
+        assert_eq!(
+            normalize_memory_content("cliente \u{1F6D0}\u{FE0F}\u{200D}\u{1F600} segundas"),
+            normalize_memory_content("cliente \u{1F6D0}\u{200D}\u{1F600} segundas")
+        );
+    }
 }

@@ -88,9 +88,11 @@ impl HiringDecision {
             "approve" => Ok(Self::Approve),
             "request_adjustments" => Ok(Self::RequestAdjustments),
             "reject" => Ok(Self::Reject),
-            other => Err(TinaError::Validation(format!(
-                "decisão de contratação desconhecida: {other}"
-            ))),
+            // Não ecoar a entrada desconhecida na mensagem que
+            // atravessa o IPC (sanitização uniforme).
+            _ => Err(TinaError::Validation(
+                "decisão de contratação desconhecida".into(),
+            )),
         }
     }
 

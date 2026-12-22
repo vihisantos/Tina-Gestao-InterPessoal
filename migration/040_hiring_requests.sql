@@ -175,9 +175,18 @@ BEGIN
 END;
 
 -- Decisão: UPDATE só realiza `pending_owner` → decisão final, sem
--- alterar escopo, candidato, currículo, justificativas, modelo ou
--- o vínculo com o reporte. O nome do candidato pode ser editado
--- pelo proprietário no ato da aprovação (mesma transação).
+-- alterar escopo, currículo, justificativas, modelo ou o vínculo
+-- com o reporte. O nome do candidato só pode ser editado pelo
+-- proprietário no ato da aprovação (mesma transação), nunca em
+-- rejeição ou ajustes, e o instante da decisão é um datetime
+-- canônico. A transição para `hired` revalida no banco o
+-- fundamento e o contexto no ato da decisão: reporte de origem
+-- ainda aberto e escalado no mesmo escopo, cargo/departamento/
+-- empresa ativos na cadeia da requisição, supervisor (quando
+-- houver) ativo na mesma empresa e funcionário contratado ativo,
+-- do cargo, do supervisor e com o nome final da requisição —
+-- SQL cru não contrata funcionário de outra empresa nem sobre
+-- fundamento já resolvido.
 CREATE TRIGGER IF NOT EXISTS hiring_requests_guard_update
 BEFORE UPDATE ON hiring_requests
 WHEN NEW.id IS NOT OLD.id
@@ -196,11 +205,52 @@ WHEN NEW.id IS NOT OLD.id
   OR NEW.proposed_permissions_json IS NOT OLD.proposed_permissions_json
   OR NEW.idempotency_key IS NOT OLD.idempotency_key
   OR NEW.created_at IS NOT OLD.created_at
+  OR (NEW.status <> 'hired'
+      AND NEW.candidate_name IS NOT OLD.candidate_name)
+  OR NEW.owner_decision_at IS NULL
+  OR strftime('%Y-%m-%d %H:%M:%S', NEW.owner_decision_at)
+        IS NOT NEW.owner_decision_at
   OR NOT (
         OLD.status = 'pending_owner'
         AND NEW.status IN ('hired', 'rejected', 'adjustments_requested')
-        AND NEW.owner_decision_at IS NOT NULL
      )
+  OR (NEW.status = 'hired' AND NOT EXISTS (
+        SELECT 1
+        FROM agent_capacity_reports r
+        JOIN positions p ON p.id = NEW.position_id
+        JOIN departments d ON d.id = p.department_id
+        JOIN companies c ON c.id = d.company_id
+        JOIN employees e ON e.id = NEW.hired_employee_id
+        WHERE r.id = NEW.originating_report_id
+          AND r.installation_id = NEW.installation_id
+          AND r.company_id = NEW.company_id
+          AND r.state = 'open'
+          AND r.handling = 'escalated_to_supervisor'
+          AND r.task_id = NEW.originating_task_id
+          AND p.department_id = NEW.department_id
+          AND d.company_id = NEW.company_id
+          AND c.installation_id = NEW.installation_id
+          AND p.status = 'active' AND d.status = 'active'
+          AND c.status = 'active'
+          AND e.position_id = NEW.position_id
+          AND e.status = 'active'
+          AND e.name = NEW.candidate_name
+          AND e.supervisor_id IS NEW.supervisor_id
+     ))
+  OR (NEW.status = 'hired' AND NEW.supervisor_id IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1
+        FROM employees s
+        JOIN positions sp ON sp.id = s.position_id
+        JOIN departments sd ON sd.id = sp.department_id
+        JOIN companies sc ON sc.id = sd.company_id
+        WHERE s.id = NEW.supervisor_id
+          AND s.status = 'active'
+          AND sd.company_id = NEW.company_id
+          AND sc.installation_id = NEW.installation_id
+          AND sp.status = 'active' AND sd.status = 'active'
+          AND sc.status = 'active'
+     ))
 BEGIN
     SELECT RAISE(ABORT, 'invalid hiring request transition');
 END;
@@ -218,6 +268,34 @@ WHEN EXISTS (
 )
 BEGIN
     SELECT RAISE(ABORT, 'hiring profile identity conflict');
+END;
+
+-- Vínculo do currículo persistido: só nasce de requisição já
+-- `hired`, para exatamente o funcionário contratado dela, com
+-- instalação/empresa coincidentes, nome final da requisição e do
+-- funcionário e currículo fictício declarado com esse nome. SQL
+-- cru não anexa currículo a requisição pendente, a funcionário
+-- qualquer nem a empresa divergente.
+CREATE TRIGGER IF NOT EXISTS employee_hiring_profiles_guard_insert
+BEFORE INSERT ON employee_hiring_profiles
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM hiring_requests h
+    JOIN employees e ON e.id = h.hired_employee_id
+    WHERE h.id = NEW.hiring_request_id
+      AND h.status = 'hired'
+      AND h.hired_employee_id = NEW.employee_id
+      AND h.installation_id = NEW.installation_id
+      AND h.company_id = NEW.company_id
+      AND h.candidate_name = NEW.candidate_name
+      AND e.position_id = h.position_id
+      AND e.name = NEW.candidate_name
+      AND json_extract(NEW.candidate_cv_json, '$.fictitious') = 1
+      AND json_extract(NEW.candidate_cv_json, '$.name')
+          = NEW.candidate_name
+)
+BEGIN
+    SELECT RAISE(ABORT, 'hiring profile scope mismatch');
 END;
 
 CREATE TRIGGER IF NOT EXISTS employee_hiring_profiles_reject_update

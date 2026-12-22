@@ -27,6 +27,7 @@ struct Fixture {
     app: crate::TinaApp,
     path: PathBuf,
     company: String,
+    position: String,
     employee: String,
     supervisor: String,
 }
@@ -77,6 +78,7 @@ impl Fixture {
             app,
             path,
             company: company.id,
+            position: position.id,
             employee: employee.id,
             supervisor: supervisor.id,
         }
@@ -447,4 +449,496 @@ async fn nome_editado_na_aprovacao_e_journal_040() {
     assert_eq!(journal, 1);
 
     fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn aprovacao_revalida_reporte_resolvido_manualmente() {
+    // B1: reporte resolvido com requisição pendente não
+    // fundamenta mais contratação.
+    let fixture = Fixture::new("b1-reporte-resolvido").await;
+    let report = fixture.file_report("missing_skill", "tarefa-b1").await;
+    let request = fixture
+        .app
+        .owner_create_hiring_request(&report.id)
+        .await
+        .expect("gerar requisição");
+    let employees_before = fixture.count("SELECT COUNT(*) FROM employees").await;
+
+    fixture
+        .app
+        .owner_resolve_capacity_report(&report.id, "dismissed", Some("resolvido manualmente"))
+        .await
+        .expect("resolver reporte manualmente");
+
+    // Aprovar falha de forma sanitizada, sem criar funcionário.
+    let error = fixture
+        .app
+        .owner_decide_hiring_request(&request.id, HiringDecision::Approve, None, None)
+        .await
+        .expect_err("aprovação sem fundamento vigente deve falhar");
+    assert!(
+        error
+            .to_string()
+            .contains("não está mais aberto e escalado"),
+        "erro sanitizado e claro: {error}"
+    );
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM employees").await,
+        employees_before
+    );
+    assert_eq!(
+        fixture
+            .count("SELECT COUNT(*) FROM employee_hiring_profiles")
+            .await,
+        0
+    );
+
+    // Gerar de novo também não devolve a pendente como vigente.
+    assert!(fixture
+        .app
+        .owner_create_hiring_request(&report.id)
+        .await
+        .is_err());
+
+    // Encerrar recusando continua permitido.
+    let rejected = fixture
+        .app
+        .owner_decide_hiring_request(&request.id, HiringDecision::Reject, None, None)
+        .await
+        .expect("recusar encerra a requisição órfã");
+    assert_eq!(rejected.status, HiringStatus::Rejected);
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn aprovacao_revalida_supervisor_e_cadeia_ativos() {
+    // B2: supervisor desativado entre proposta e decisão bloqueia.
+    let fixture = Fixture::new("b2-supervisor").await;
+    let report = fixture.file_report("capacity", "tarefa-b2").await;
+    let request = fixture
+        .app
+        .owner_create_hiring_request(&report.id)
+        .await
+        .expect("gerar requisição");
+    let employees_before = fixture.count("SELECT COUNT(*) FROM employees").await;
+
+    fixture
+        .app
+        .owner_deactivate_employee(&fixture.supervisor)
+        .await
+        .expect("desativar supervisor");
+    let error = fixture
+        .app
+        .owner_decide_hiring_request(&request.id, HiringDecision::Approve, None, None)
+        .await
+        .expect_err("aprovação sob supervisor inativo deve falhar");
+    assert!(
+        error.to_string().contains("supervisor"),
+        "erro claro: {error}"
+    );
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM employees").await,
+        employees_before
+    );
+
+    // Reativado o supervisor, a mesma requisição aprova.
+    fixture
+        .app
+        .owner_reactivate_employee(&fixture.supervisor)
+        .await
+        .expect("reativar supervisor");
+    let hired = fixture
+        .app
+        .owner_decide_hiring_request(&request.id, HiringDecision::Approve, None, None)
+        .await
+        .expect("aprovar após reativação");
+    assert_eq!(hired.status, HiringStatus::Hired);
+    fixture.cleanup().await;
+
+    // B2: cargo inativado no intervalo também bloqueia (SQL cru
+    // simula a inativação fora do fluxo de arquivamento).
+    let fixture = Fixture::new("b2-cargo").await;
+    let report = fixture.file_report("missing_tool", "tarefa-b2-cargo").await;
+    let request = fixture
+        .app
+        .owner_create_hiring_request(&report.id)
+        .await
+        .expect("gerar requisição");
+    let employees_before = fixture.count("SELECT COUNT(*) FROM employees").await;
+    sqlx::query("UPDATE positions SET status = 'inactive' WHERE id = ?")
+        .bind(&fixture.position)
+        .execute(fixture.app.database().pool())
+        .await
+        .expect("inativar cargo");
+    assert!(fixture
+        .app
+        .owner_decide_hiring_request(&request.id, HiringDecision::Approve, None, None)
+        .await
+        .is_err());
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM employees").await,
+        employees_before
+    );
+    fixture.cleanup().await;
+
+    // B2: empresa inativada no intervalo também bloqueia.
+    let fixture = Fixture::new("b2-empresa").await;
+    let report = fixture
+        .file_report("policy_denied", "tarefa-b2-empresa")
+        .await;
+    let request = fixture
+        .app
+        .owner_create_hiring_request(&report.id)
+        .await
+        .expect("gerar requisição");
+    let employees_before = fixture.count("SELECT COUNT(*) FROM employees").await;
+    sqlx::query("UPDATE companies SET status = 'inactive' WHERE id = ?")
+        .bind(&fixture.company)
+        .execute(fixture.app.database().pool())
+        .await
+        .expect("inativar empresa");
+    assert!(fixture
+        .app
+        .owner_decide_hiring_request(&request.id, HiringDecision::Approve, None, None)
+        .await
+        .is_err());
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM employees").await,
+        employees_before
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn guards_de_banco_isolamento_hired_e_perfil() {
+    // B3 + M1: SQL cru não contrata funcionário de outra empresa,
+    // não anexa currículo a pendente/funcionário qualquer/empresa
+    // divergente, não troca nome em rejeição nem aceita instante
+    // de decisão inválido.
+    let fixture = Fixture::new("b3-guards").await;
+    let report = fixture.file_report("missing_skill", "tarefa-b3").await;
+    let request = fixture
+        .app
+        .owner_create_hiring_request(&report.id)
+        .await
+        .expect("gerar requisição");
+    let pool = fixture.app.database().pool();
+
+    // Outra empresa com funcionário próprio.
+    let other_company = fixture
+        .app
+        .owner_create_company("Outra Empresa")
+        .await
+        .expect("outra empresa");
+    let other_department = fixture
+        .app
+        .owner_create_department(&other_company.id, "DEPT-OUTRA", "Outro Departamento", None)
+        .await
+        .expect("outro departamento");
+    let other_position = fixture
+        .app
+        .owner_create_position(&other_department.id, "Analista de Operações", 2, 500, None)
+        .await
+        .expect("outro cargo");
+    let outsider = fixture
+        .app
+        .owner_create_employee(&other_position.id, "Funcionário Externo", None, None)
+        .await
+        .expect("funcionário de outra empresa");
+
+    // hired com funcionário de outra empresa: barrado.
+    assert!(sqlx::query(
+        "UPDATE hiring_requests SET status = 'hired', \
+         owner_decision_at = datetime('now'), hired_employee_id = ? \
+         WHERE id = ?",
+    )
+    .bind(&outsider.id)
+    .bind(&request.id)
+    .execute(pool)
+    .await
+    .is_err());
+    // hired com funcionário da mesma empresa mas já existente
+    // (nome/supervisor divergentes da requisição): barrado.
+    assert!(sqlx::query(
+        "UPDATE hiring_requests SET status = 'hired', \
+         owner_decision_at = datetime('now'), hired_employee_id = ? \
+         WHERE id = ?",
+    )
+    .bind(&fixture.employee)
+    .bind(&request.id)
+    .execute(pool)
+    .await
+    .is_err());
+
+    // Perfil para requisição pendente: barrado, também com
+    // empresa divergente e funcionário qualquer.
+    for (employee_id, company_id) in [
+        (fixture.employee.as_str(), fixture.company.as_str()),
+        (outsider.id.as_str(), other_company.id.as_str()),
+        (fixture.employee.as_str(), other_company.id.as_str()),
+    ] {
+        assert!(sqlx::query(
+            "INSERT INTO employee_hiring_profiles \
+               (employee_id, hiring_request_id, installation_id, company_id, \
+                candidate_name, candidate_cv_json) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(employee_id)
+        .bind(&request.id)
+        .bind(INSTALLATION)
+        .bind(company_id)
+        .bind(&request.candidate_name)
+        .bind(request.candidate_cv.to_string())
+        .execute(pool)
+        .await
+        .is_err());
+    }
+
+    // M1: trocar o nome em rejeição e instante inválido: barrados.
+    assert!(sqlx::query(
+        "UPDATE hiring_requests SET status = 'rejected', \
+         candidate_name = 'Nome Trocado', \
+         owner_decision_at = datetime('now') WHERE id = ?",
+    )
+    .bind(&request.id)
+    .execute(pool)
+    .await
+    .is_err());
+    assert!(sqlx::query(
+        "UPDATE hiring_requests SET status = 'rejected', \
+         owner_decision_at = 'qualquer texto' WHERE id = ?",
+    )
+    .bind(&request.id)
+    .execute(pool)
+    .await
+    .is_err());
+
+    // Transição legítima por SQL cru (funcionário novo do cargo,
+    // supervisor e nome da requisição, reporte aberto escalado)
+    // passa; o perfil então exige vínculo exato.
+    let manual_id = "funcionario-manual-b3";
+    sqlx::query(
+        "INSERT INTO employees \
+           (id, position_id, name, supervisor_id, model_config, status, is_active) \
+         VALUES (?, ?, ?, ?, ?, 'active', 1)",
+    )
+    .bind(manual_id)
+    .bind(&fixture.position)
+    .bind(&request.candidate_name)
+    .bind(&fixture.supervisor)
+    .bind(&request.proposed_model_id)
+    .execute(pool)
+    .await
+    .expect("funcionário manual legítimo");
+    sqlx::query(
+        "UPDATE hiring_requests SET status = 'hired', \
+         owner_decision_at = datetime('now'), hired_employee_id = ? \
+         WHERE id = ?",
+    )
+    .bind(manual_id)
+    .bind(&request.id)
+    .execute(pool)
+    .await
+    .expect("transição hired legítima");
+
+    // Perfil com empresa divergente ou funcionário qualquer:
+    // barrado mesmo com a requisição hired.
+    for (employee_id, company_id) in [
+        (manual_id, other_company.id.as_str()),
+        (outsider.id.as_str(), fixture.company.as_str()),
+        (fixture.employee.as_str(), fixture.company.as_str()),
+    ] {
+        assert!(sqlx::query(
+            "INSERT INTO employee_hiring_profiles \
+               (employee_id, hiring_request_id, installation_id, company_id, \
+                candidate_name, candidate_cv_json) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(employee_id)
+        .bind(&request.id)
+        .bind(INSTALLATION)
+        .bind(company_id)
+        .bind(&request.candidate_name)
+        .bind(request.candidate_cv.to_string())
+        .execute(pool)
+        .await
+        .is_err());
+    }
+    // Perfil exato passa.
+    sqlx::query(
+        "INSERT INTO employee_hiring_profiles \
+           (employee_id, hiring_request_id, installation_id, company_id, \
+            candidate_name, candidate_cv_json) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(manual_id)
+    .bind(&request.id)
+    .bind(INSTALLATION)
+    .bind(&fixture.company)
+    .bind(&request.candidate_name)
+    .bind(request.candidate_cv.to_string())
+    .execute(pool)
+    .await
+    .expect("perfil legítimo");
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn nome_editado_invalido_ou_colidente_e_aprovacao_apos_ajustes() {
+    // M5: nome editado inválido/colidente não contrata; nova
+    // proposta após ajustes pode ser aprovada.
+    let fixture = Fixture::new("m5-nome").await;
+    let report = fixture.file_report("capacity", "tarefa-m5").await;
+    let request = fixture
+        .app
+        .owner_create_hiring_request(&report.id)
+        .await
+        .expect("gerar requisição");
+    fixture
+        .app
+        .owner_create_employee(&fixture.position, "Helena Duarte", None, None)
+        .await
+        .expect("funcionária com nome colidente");
+    let employees_before = fixture.count("SELECT COUNT(*) FROM employees").await;
+
+    assert!(fixture
+        .app
+        .owner_decide_hiring_request(&request.id, HiringDecision::Approve, None, Some("Helena"),)
+        .await
+        .is_err());
+    assert!(fixture
+        .app
+        .owner_decide_hiring_request(
+            &request.id,
+            HiringDecision::Approve,
+            None,
+            Some("Helena Duarte"),
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM employees").await,
+        employees_before
+    );
+
+    // Ajustes encerram; nova proposta do mesmo reporte aprova.
+    fixture
+        .app
+        .owner_decide_hiring_request(
+            &request.id,
+            HiringDecision::RequestAdjustments,
+            Some("outro nome, por favor"),
+            None,
+        )
+        .await
+        .expect("solicitar ajustes");
+    let second = fixture
+        .app
+        .owner_create_hiring_request(&report.id)
+        .await
+        .expect("nova proposta após ajustes");
+    let hired = fixture
+        .app
+        .owner_decide_hiring_request(&second.id, HiringDecision::Approve, None, None)
+        .await
+        .expect("aprovar após ajustes");
+    assert_eq!(hired.status, HiringStatus::Hired);
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn upgrade_039_para_040_preserva_dados() {
+    // M5: banco até a 039 com dados, depois a 040 por cima.
+    use std::borrow::Cow;
+    use std::time::Duration;
+
+    use sqlx::migrate::{Migration, Migrator};
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-hiring-upgrade-{timestamp}.db"));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .busy_timeout(Duration::from_secs(5))
+                .foreign_keys(true),
+        )
+        .await
+        .expect("pool descartável");
+
+    let through_039 = Migrator {
+        migrations: Cow::Owned(
+            sqlx::migrate!("./migration")
+                .iter()
+                .filter(|m: &&Migration| m.version <= 39 && !m.migration_type.is_down_migration())
+                .cloned()
+                .collect(),
+        ),
+        ..Migrator::DEFAULT
+    };
+    through_039.run(&pool).await.expect("migrations até a 039");
+
+    for sql in [
+        "INSERT INTO installations(id, name, root_path, version, owner_uuid) \
+         VALUES ('hiring-install', 'Instalação Upgrade', '/tmp/tina-hiring-upgrade', \
+                 '0.0.0-test', 'owner-hiring-test')",
+        "INSERT INTO companies(id, installation_id, name, status, kind) \
+         VALUES ('C-UP', 'hiring-install', 'Empresa Upgrade', 'active', 'business')",
+        "INSERT INTO departments(id, company_id, name, code, status) \
+         VALUES ('D-UP', 'C-UP', 'Departamento Upgrade', 'DUP', 'active')",
+        "INSERT INTO positions(id, department_id, name, level, authority_level, status) \
+         VALUES ('P-UP', 'D-UP', 'Analista Upgrade', 2, 500, 'active')",
+        "INSERT INTO employees(id, position_id, name, model_config, is_active, status) \
+         VALUES ('E-UP-1', 'P-UP', 'Supervisora Upgrade', 'nvidia/test', 1, 'active')",
+        "INSERT INTO employees(id, position_id, name, supervisor_id, model_config, is_active, status) \
+         VALUES ('E-UP-2', 'P-UP', 'Funcionária Upgrade', 'E-UP-1', 'nvidia/test', 1, 'active')",
+        "INSERT INTO agent_capacity_reports \
+           (id, installation_id, company_id, employee_id, supervisor_id, task_id, \
+            reason_code, handling, context_summary, evidence_json, state) \
+         VALUES ('R-UP', 'hiring-install', 'C-UP', 'E-UP-2', 'E-UP-1', 'tarefa-upgrade', \
+            'missing_skill', 'escalated_to_supervisor', 'contexto preservado', '[]', 'open')",
+    ] {
+        sqlx::query(sql)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("semear dado pré-040 ({sql}): {error}"));
+    }
+
+    sqlx::migrate!("./migration")
+        .run(&pool)
+        .await
+        .expect("migration 040 sobre banco 039 com dados");
+
+    let preserved: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM employees), \
+                (SELECT COUNT(*) FROM agent_capacity_reports \
+                  WHERE id = 'R-UP' AND state = 'open'), \
+                (SELECT COUNT(*) FROM _sqlx_migrations \
+                  WHERE version = 40 AND success = 1)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("conferir upgrade");
+    assert_eq!(preserved, (2, 1, 1));
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('hiring_requests', 'employee_hiring_profiles')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("tabelas da 040");
+    assert_eq!(tables, 2);
+
+    pool.close().await;
+    cleanup_test_db(&path);
 }

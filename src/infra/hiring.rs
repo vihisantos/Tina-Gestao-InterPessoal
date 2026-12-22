@@ -138,6 +138,118 @@ async fn fetch_request(
         .into_request()
 }
 
+/// Revalida, dentro da transação, que o reporte de origem segue
+/// aberto e escalado e pertence ao escopo esperado. Reporte
+/// resolvido manualmente com requisição pendente não fundamenta
+/// mais contratação: aprovar (ou devolver a pendente como se
+/// estivesse vigente) falha de forma sanitizada, sem criar
+/// funcionário. Encerrar a requisição recusando ou pedindo
+/// ajustes continua permitido.
+async fn revalidate_origin_report(
+    tx: &mut SqliteConnection,
+    installation_id: &str,
+    company_id: &str,
+    report_id: &str,
+    task_id: &str,
+) -> Result<()> {
+    let report: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT state, handling, company_id, task_id \
+         FROM agent_capacity_reports \
+         WHERE id = ? AND installation_id = ?",
+    )
+    .bind(report_id)
+    .bind(installation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let vigente = matches!(
+        report,
+        Some((ref state, ref handling, ref company, ref task))
+            if state == "open"
+                && handling == "escalated_to_supervisor"
+                && company == company_id
+                && task == task_id
+    );
+    if !vigente {
+        return Err(TinaError::Validation(
+            "o reporte de origem não está mais aberto e escalado; \
+             a aprovação foi bloqueada sem criar funcionário. \
+             Solicite ajustes ou não contrate para encerrar esta requisição"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Revalida, no ato da aprovação, supervisor, cargo, departamento
+/// e empresa ativos e no mesmo escopo da requisição. O que foi
+/// inativado entre a proposta e a decisão bloqueia a contratação
+/// com erro de validação claro, sem criar funcionário.
+async fn revalidate_approval_context(
+    tx: &mut SqliteConnection,
+    installation_id: &str,
+    current: &HiringRequest,
+) -> Result<()> {
+    revalidate_origin_report(
+        tx,
+        installation_id,
+        &current.company_id,
+        &current.originating_report_id,
+        &current.originating_task_id,
+    )
+    .await?;
+
+    let chain_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM positions p \
+             JOIN departments d ON d.id = p.department_id \
+             JOIN companies c ON c.id = d.company_id \
+             WHERE p.id = ? AND p.department_id = ? \
+               AND d.company_id = ? AND c.installation_id = ? \
+               AND p.status = 'active' AND d.status = 'active' \
+               AND c.status = 'active')",
+    )
+    .bind(&current.position_id)
+    .bind(&current.department_id)
+    .bind(&current.company_id)
+    .bind(installation_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !chain_active {
+        return Err(TinaError::Validation(
+            "cargo, departamento ou empresa não estão mais ativos; \
+             a aprovação foi bloqueada sem criar funcionário"
+                .into(),
+        ));
+    }
+
+    if let Some(supervisor_id) = current.supervisor_id.as_deref() {
+        let supervisor_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM employees s \
+                 JOIN positions sp ON sp.id = s.position_id \
+                 JOIN departments sd ON sd.id = sp.department_id \
+                 JOIN companies sc ON sc.id = sd.company_id \
+                 WHERE s.id = ? AND s.status = 'active' \
+                   AND sd.company_id = ? AND sc.installation_id = ? \
+                   AND sp.status = 'active' AND sd.status = 'active' \
+                   AND sc.status = 'active')",
+        )
+        .bind(supervisor_id)
+        .bind(&current.company_id)
+        .bind(installation_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !supervisor_active {
+            return Err(TinaError::Validation(
+                "o supervisor da proposta não está mais ativo nesta empresa; \
+                 a aprovação foi bloqueada sem criar funcionário"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Contexto do reporte e do cargo para montar a proposta.
 #[derive(sqlx::FromRow, Debug)]
 struct ReportContext {
@@ -186,6 +298,16 @@ pub async fn create_hiring_request_from_report(
     .await?;
     if let Some((existing_id,)) = pending {
         let existing = fetch_request(&mut tx, installation_id, &existing_id).await?;
+        // A pendente só é devolvida se o fundamento segue vigente:
+        // reporte resolvido no intervalo não revive a proposta.
+        revalidate_origin_report(
+            &mut tx,
+            installation_id,
+            &existing.company_id,
+            &existing.originating_report_id,
+            &existing.originating_task_id,
+        )
+        .await?;
         commit_owner_write(tx, installation_id).await?;
         return Ok(existing);
     }
@@ -433,6 +555,11 @@ pub async fn decide_hiring_request(
         return Ok(decided);
     }
 
+    // Revalidação no ato da decisão: reporte aberto escalado e
+    // supervisor/cargo/departamento/empresa ativos. Falha aqui
+    // não cria funcionário nem encerra a requisição.
+    revalidate_approval_context(&mut tx, installation_id, &current).await?;
+
     // Aprovação: funcionário + perfil de modelo + currículo
     // persistido + decisão + resolução do reporte, uma transação.
     let final_name = edited_name.unwrap_or_else(|| current.candidate_name.clone());
@@ -501,6 +628,28 @@ pub async fn decide_hiring_request(
     .execute(&mut *tx)
     .await?;
 
+    // Decisão antes do currículo persistido: o guard de banco do
+    // perfil exige requisição já `hired` ligada a este funcionário.
+    let decided_rows = sqlx::query(
+        "UPDATE hiring_requests \
+         SET status = 'hired', candidate_name = ?, \
+             owner_decision_at = datetime('now'), decision_note = ?, \
+             hired_employee_id = ? \
+         WHERE id = ? AND installation_id = ? AND status = 'pending_owner'",
+    )
+    .bind(&final_name)
+    .bind(note.as_deref())
+    .bind(&employee_id)
+    .bind(request_id)
+    .bind(installation_id)
+    .execute(&mut *tx)
+    .await?;
+    if decided_rows.rows_affected() != 1 {
+        return Err(TinaError::Validation(
+            "esta requisição já foi decidida; gere uma nova proposta a partir do reporte".into(),
+        ));
+    }
+
     // Currículo fictício aprovado como parte do perfil, com o nome
     // final editado pelo proprietário quando houver.
     let mut approved_cv = current.candidate_cv.clone();
@@ -525,34 +674,29 @@ pub async fn decide_hiring_request(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query(
-        "UPDATE hiring_requests \
-         SET status = 'hired', candidate_name = ?, \
-             owner_decision_at = datetime('now'), decision_note = ?, \
-             hired_employee_id = ? \
-         WHERE id = ? AND installation_id = ? AND status = 'pending_owner'",
-    )
-    .bind(&final_name)
-    .bind(note.as_deref())
-    .bind(&employee_id)
-    .bind(request_id)
-    .bind(installation_id)
-    .execute(&mut *tx)
-    .await?;
-
     // Reporte original preservado e ligado: resolvido como
-    // fundamento da contratação, na mesma transação.
-    sqlx::query(
+    // fundamento da contratação, na mesma transação. Linhas
+    // afetadas conferidas: se o reporte deixou de estar aberto e
+    // escalado, a transação inteira volta atrás.
+    let report_rows = sqlx::query(
         "UPDATE agent_capacity_reports \
          SET state = 'resolved', resolution_code = 'hiring_requested', \
              resolution_note = 'contratação aprovada pelo proprietário', \
              resolved_by = 'owner', resolved_at = datetime('now') \
-         WHERE id = ? AND installation_id = ? AND state = 'open'",
+         WHERE id = ? AND installation_id = ? AND state = 'open' \
+           AND handling = 'escalated_to_supervisor'",
     )
     .bind(&current.originating_report_id)
     .bind(installation_id)
     .execute(&mut *tx)
     .await?;
+    if report_rows.rows_affected() != 1 {
+        return Err(TinaError::Validation(
+            "o reporte de origem não está mais aberto e escalado; \
+             a aprovação foi bloqueada sem criar funcionário"
+                .into(),
+        ));
+    }
 
     let decided = fetch_request(&mut tx, installation_id, request_id).await?;
     commit_owner_write(tx, installation_id).await?;

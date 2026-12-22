@@ -541,33 +541,34 @@ pub(crate) fn is_emoji_base_char(c: char) -> bool {
 }
 
 /// `true` se `base` aceita legitimamente o seletor `selector`
-/// logo após si, dado o caractere seguinte (`next`) e se a base
-/// faz parte de uma sequência com ZWJ (`in_zwj_sequence` — o
-/// ZWJ vem em seguida ligando a outro emoji, ou a base é o
-/// alvo de um ZWJ): VS15/VS16 após base com apresentação dupla
-/// real ([`has_dual_presentation`]); VS16 (nunca o VS15) após
+/// logo após si, dado o caractere seguinte (`next`):
+/// VS15/VS16 após base com apresentação dupla real
+/// ([`has_dual_presentation`]); VS16 (nunca o VS15) após
 /// base astral de apresentação texto padrão
 /// ([`has_astral_text_presentation`]), onde ele pede a forma
 /// emoji padronizada; VS16 após base de keycap
 /// (`0`–`9`, `#`, `*`) somente quando o U+20E3 do keycap vem
 /// em seguida — sem ele, o VS16 não muda o glifo e só abriria
-/// canal ternário (M-1 da #153); VS16 após base de emoji
-/// dentro de sequência com ZWJ, onde ele é componente da
-/// sequência padronizada (ex.: 🏳️‍🌈 U+1F3F3+VS16+ZWJ,
-/// 👁️‍🗨️); e seletor ideográfico após ideógrafo CJK. Qualquer
-/// outro pareamento (VS após letra comum ou símbolo sem forma
-/// emoji, VS1–VS13 U+FE00–U+FE0C, seletor no início do texto)
-/// não tem uso legítimo neste produto e é tratado como
-/// formatação invisível colada.
-pub(crate) fn variation_selector_fits(
-    base: char,
-    selector: char,
-    next: Option<char>,
-    in_zwj_sequence: bool,
-) -> bool {
+/// canal ternário (M-1 da #153); e seletor ideográfico após
+/// ideógrafo CJK. Qualquer outro pareamento (VS após letra
+/// comum ou símbolo sem forma emoji, VS1–VS13
+/// U+FE00–U+FE0C, seletor no início do texto) não tem uso
+/// legítimo neste produto e é tratado como formatação
+/// invisível colada.
+///
+/// Dentro de sequência com ZWJ vale a mesma regra, sem braço
+/// próprio (#173, resíduo O5 da PR #171): o VS16 só fica após
+/// base com apresentação dupla real — BMP `Emoji=YES` ou a
+/// classe astral de 97 bases. As 21 bases antes de VS16 nas
+/// sequências padronizadas do Unicode 16.0 já pertencem a
+/// esse conjunto, então compostos legítimos seguem íntegros
+/// (🏳️‍🌈 U+1F3F3+VS16+ZWJ, 👁️‍🗨️, ❤️‍🔥); VS16 após base de
+/// apresentação emoji padrão dentro de ZWJ não padronizado
+/// (ex.: 😀️‍😀, 🛐️‍😀) não muda glifo e sai na limpeza (e é
+/// evasivo em habilidades).
+pub(crate) fn variation_selector_fits(base: char, selector: char, next: Option<char>) -> bool {
     match selector {
         '\u{FE0F}' if matches!(base, '0'..='9' | '#' | '*') => next == Some('\u{20E3}'),
-        '\u{FE0F}' if in_zwj_sequence && is_emoji_base_char(base) => true,
         '\u{FE0F}' if has_astral_text_presentation(base) => true,
         '\u{FE0E}' | '\u{FE0F}' => has_dual_presentation(base),
         '\u{E0100}'..='\u{E01EF}' => matches!(
@@ -616,18 +617,12 @@ pub fn strip_invisible_formatting(text: &str) -> String {
     let mut cleaned = String::with_capacity(text.len());
     let mut last_base: Option<char> = None;
     let mut last_kept: Option<char> = None;
-    let mut base_after_zwj = false;
     let mut selector_kept_for_base = false;
     for (index, &c) in chars.iter().enumerate() {
         if is_variation_selector(c) {
-            let in_zwj_sequence = base_after_zwj
-                || (chars.get(index + 1) == Some(&'\u{200D}')
-                    && chars
-                        .get(index + 2)
-                        .is_some_and(|next| is_emoji_base_char(*next)));
             let keep = !selector_kept_for_base
                 && last_base.is_some_and(|base| {
-                    variation_selector_fits(base, c, chars.get(index + 1).copied(), in_zwj_sequence)
+                    variation_selector_fits(base, c, chars.get(index + 1).copied())
                 });
             if keep {
                 cleaned.push(c);
@@ -665,7 +660,6 @@ pub fn strip_invisible_formatting(text: &str) -> String {
             continue;
         }
         cleaned.push(c);
-        base_after_zwj = last_kept == Some('\u{200D}');
         last_base = Some(c);
         last_kept = Some(c);
         selector_kept_for_base = false;
@@ -1497,6 +1491,60 @@ mod input_tests {
         )
         .expect("conteúdo visível com ZWJ é aceito no caminho manual");
         assert!(candidate.content.contains('\u{200D}'));
+    }
+
+    #[test]
+    fn limpeza_estreita_vs16_em_zwj_as_bases_com_apresentacao_dupla() {
+        // #173 (O5 da PR #171): em sequência com ZWJ, o VS16 só
+        // fica após base com apresentação dupla real. Compostos
+        // padronizados seguem íntegros — as bases pré-VS16 deles
+        // são BMP `Emoji=YES` (❤) ou da classe astral de texto
+        // padrão (🏳, 👁, 🗨).
+        for composto in [
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",         // 🏳️‍🌈
+            "\u{1F441}\u{FE0F}\u{200D}\u{1F5E8}\u{FE0F}", // 👁️‍🗨️
+            "\u{2764}\u{FE0F}\u{200D}\u{1F525}",          // ❤️‍🔥
+            // Base com apresentação dupla em ZWJ não padronizado
+            // também mantém o VS16: o estreitamento é pela base,
+            // não pela sequência.
+            "\u{1F5A5}\u{FE0F}\u{200D}\u{1F600}", // 🖥️‍😀
+            "\u{2764}\u{FE0F}\u{200D}\u{1F600}",  // ❤️‍😀
+        ] {
+            assert_eq!(
+                strip_invisible_formatting(composto),
+                composto,
+                "VS16 após base com apresentação dupla deve ficar: {composto:?}"
+            );
+        }
+        // VS16 após base de apresentação emoji padrão em ZWJ não
+        // padronizado não muda glifo e sai; o ZWJ entre as bases
+        // de emoji continua preservado.
+        for (com_vs16, sem_vs16) in [
+            (
+                "\u{1F600}\u{FE0F}\u{200D}\u{1F600}",
+                "\u{1F600}\u{200D}\u{1F600}",
+            ), // 😀️‍😀
+            (
+                "\u{1F6D0}\u{FE0F}\u{200D}\u{1F600}",
+                "\u{1F6D0}\u{200D}\u{1F600}",
+            ), // 🛐️‍😀
+            // Também no alvo do ZWJ: 😀‍😀️ perde o VS16 final.
+            (
+                "\u{1F600}\u{200D}\u{1F600}\u{FE0F}",
+                "\u{1F600}\u{200D}\u{1F600}",
+            ),
+            // E no meio de cadeia: 😀️‍👩‍👧 perde só o VS16.
+            (
+                "\u{1F600}\u{FE0F}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+                "\u{1F600}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            ),
+        ] {
+            assert_eq!(
+                strip_invisible_formatting(com_vs16),
+                sem_vs16,
+                "VS16 sem apresentação dupla em ZWJ deve sair: {com_vs16:?}"
+            );
+        }
     }
 
     #[test]

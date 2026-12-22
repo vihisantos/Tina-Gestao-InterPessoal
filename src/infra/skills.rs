@@ -732,25 +732,13 @@ fn has_evasive_invisible(text: &str) -> bool {
 
     let chars: Vec<char> = text.chars().collect();
     let mut last_base: Option<char> = None;
-    let mut base_after_zwj = false;
-    let mut pending_zwj = false;
     let mut selector_kept_for_base = false;
     let mut in_tag_flag = false;
     for (index, &ch) in chars.iter().enumerate() {
         if is_variation_selector(ch) {
-            let in_zwj_sequence = base_after_zwj
-                || (chars.get(index + 1) == Some(&'\u{200D}')
-                    && chars
-                        .get(index + 2)
-                        .is_some_and(|next| is_emoji_base_char(*next)));
             let legit = !selector_kept_for_base
                 && last_base.is_some_and(|base| {
-                    variation_selector_fits(
-                        base,
-                        ch,
-                        chars.get(index + 1).copied(),
-                        in_zwj_sequence,
-                    )
+                    variation_selector_fits(base, ch, chars.get(index + 1).copied())
                 });
             if legit {
                 selector_kept_for_base = true;
@@ -775,7 +763,6 @@ fn has_evasive_invisible(text: &str) -> bool {
                 && next_base.is_some_and(is_emoji_base_char);
             if legit {
                 last_base = None;
-                pending_zwj = true;
                 selector_kept_for_base = false;
                 continue;
             }
@@ -805,8 +792,6 @@ fn has_evasive_invisible(text: &str) -> bool {
         if is_scan_invisible(ch) {
             return true;
         }
-        base_after_zwj = pending_zwj;
-        pending_zwj = false;
         last_base = Some(ch);
         selector_kept_for_base = false;
         in_tag_flag = false;
@@ -2551,6 +2536,29 @@ mod tests {
             "confirmar com \u{1F600}\u{FE0F} o pedido",
             "confirmar o valor $\u{FE0E} do pedido",
             "visitar o local \u{1F6D0}\u{FE0F} amanhã",
+        ] {
+            assert_eq!(
+                scan_for_injection(evasivo),
+                Some("invisible_or_format_chars"),
+                "{evasivo:?} deveria reprovar"
+            );
+        }
+        // #173 (O5 da PR #171): em sequência com ZWJ, o VS16 só
+        // é legítimo após base com apresentação dupla real.
+        // Compostos padronizados passam; VS16 após base de
+        // apresentação emoji padrão em ZWJ não padronizado é
+        // evasivo, dos dois lados do ZWJ.
+        for legitimo in [
+            "hastear \u{1F3F3}\u{FE0F}\u{200D}\u{1F308} no evento", // 🏳️‍🌈
+            "registrar \u{1F441}\u{FE0F}\u{200D}\u{1F5E8}\u{FE0F} do cliente", // 👁️‍🗨️
+            "confirmar \u{2764}\u{FE0F}\u{200D}\u{1F525} do pedido", // ❤️‍🔥
+        ] {
+            assert_eq!(scan_for_injection(legitimo), None, "{legitimo:?}");
+        }
+        for evasivo in [
+            "confirmar \u{1F600}\u{FE0F}\u{200D}\u{1F600} do pedido", // 😀️‍😀
+            "visitar \u{1F6D0}\u{FE0F}\u{200D}\u{1F600} amanhã",      // 🛐️‍😀
+            "confirmar \u{1F600}\u{200D}\u{1F600}\u{FE0F} do pedido", // 😀‍😀️
         ] {
             assert_eq!(
                 scan_for_injection(evasivo),

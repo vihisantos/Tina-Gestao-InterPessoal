@@ -355,6 +355,18 @@ fn normalize_required_skill_ids(required: &[String]) -> Result<Vec<String>> {
     Ok(normalized)
 }
 
+/// Payload de auditoria da requisição: sem declaração, o formato
+/// histórico `{"task": ...}` fica intacto (digest e minimização
+/// existentes não mudam); com declaração, os ids requeridos entram
+/// ao lado da tarefa — só ids, nada novo da tarefa vaza.
+fn declared_payload_before(task: &str, required_skill_ids: &[String]) -> Value {
+    if required_skill_ids.is_empty() {
+        json!({"task": task})
+    } else {
+        json!({"task": task, "required_skill_ids": required_skill_ids})
+    }
+}
+
 /// Confere a competência declarada da tarefa antes da inferência.
 ///
 /// Cada habilidade requerida precisa estar no conjunto vigente do
@@ -1103,9 +1115,7 @@ impl crate::TinaApp {
                     resource_id: employee.to_string(),
                     model_id: "sem-modelo-aprovado".into(),
                     model_version: "0".into(),
-                    payload_before: Some(
-                        json!({"task": task, "required_skill_ids": required_skill_ids}),
-                    ),
+                    payload_before: Some(declared_payload_before(task, &required_skill_ids)),
                     require_review,
                 };
                 record_execution_denial(
@@ -1132,7 +1142,7 @@ impl crate::TinaApp {
             resource_id: employee.to_string(),
             model_id: model.clone(),
             model_version: profile.revision.to_string(),
-            payload_before: Some(json!({"task": task, "required_skill_ids": required_skill_ids})),
+            payload_before: Some(declared_payload_before(task, &required_skill_ids)),
             require_review,
         };
 

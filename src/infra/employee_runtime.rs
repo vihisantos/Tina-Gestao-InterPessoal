@@ -264,6 +264,7 @@ async fn run_work<F, Fut>(
     task: &str,
     profile: &super::ApprovedAgentModelProfile,
     marker: Option<std::time::Instant>,
+    require_review: bool,
     complete: &mut F,
 ) -> Result<super::agent_execution::WorkOutput<EmployeeRun>>
 where
@@ -469,11 +470,22 @@ where
         .filter(|s| !s.trim().is_empty() && s.len() <= 32_768)
         .ok_or_else(|| TinaError::Inference("resposta inválida".into()))?
         .to_owned();
-    sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'employee',?,'experimental_run','success','owner',?,?)")
-        .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
-        .bind(employee).bind(&app.config.owner_uuid)
-        .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms,"skills":skill_refs,"skills_truncated":skills_truncated,"skills_total":skills_total,"memories":memory_refs,"memories_truncated":memories_truncated,"memories_total":memories_total}).to_string())
-        .execute(pool).await?;
+    // Trilha organizacional da execução (issue #160, item m4):
+    // sem revisão, o sucesso é gravado aqui, como sempre. Com
+    // revisão, nenhum `experimental_run` de sucesso nasce antes
+    // da decisão — o evento é gravado na decisão (sucesso na
+    // aprovação, negado na recusa) a partir do conteúdo retido,
+    // e a retenção já deixa o seu rastro pelo trigger da
+    // migration 037. O evento da ferramenta `list_positions`
+    // acima permanece: a ferramenta de leitura de fato executou,
+    // com ou sem revisão do resultado final.
+    if !require_review {
+        sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'employee',?,'experimental_run','success','owner',?,?)")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
+            .bind(employee).bind(&app.config.owner_uuid)
+            .bind(json!({"model":model.clone(),"tool":used,"inference_ms":inference_ms,"skills":skill_refs,"skills_truncated":skills_truncated,"skills_total":skills_total,"memories":memory_refs,"memories_truncated":memories_truncated,"memories_total":memories_total}).to_string())
+            .execute(pool).await?;
+    }
     let run = EmployeeRun {
         answer: answer.clone(),
         model: model.clone(),
@@ -729,7 +741,15 @@ impl crate::TinaApp {
             employee,
             request,
             recorder,
-            run_work(self, employee, task, &profile, marker, &mut complete),
+            run_work(
+                self,
+                employee,
+                task,
+                &profile,
+                marker,
+                require_review,
+                &mut complete,
+            ),
         )
         .await?;
         Ok(match outcome {

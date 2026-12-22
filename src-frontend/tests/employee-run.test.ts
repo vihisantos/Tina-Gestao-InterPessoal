@@ -78,7 +78,8 @@ describe('EmployeeRun', () => {
       expect(invokeMock).toHaveBeenCalledWith('run_employee', {
         employeeId: 'emp-1',
         task: 'Liste os cargos',
-        requireReview: false
+        requireReview: false,
+        requiredSkillIds: []
       })
     );
     await waitFor(() => expect(view.getByText(/Modelo: nvidia\/modelo-aprovado/)).toBeTruthy());
@@ -140,7 +141,8 @@ describe('EmployeeRun', () => {
       expect(invokeMock).toHaveBeenCalledWith('run_employee', {
         employeeId: 'emp-1',
         task: 'Prepare o relatório',
-        requireReview: true
+        requireReview: true,
+        requiredSkillIds: []
       })
     );
     await waitFor(() =>
@@ -250,5 +252,38 @@ describe('EmployeeRun', () => {
     await fireEvent.click(view.getByRole('button', { name: 'Aprovar modelo' }));
 
     expect(invokeMock).not.toHaveBeenCalledWith('chat_approve_agent_model', expect.anything());
+  });
+});
+
+describe('EmployeeRun — competência declarada', () => {
+  it('declara as habilidades requeridas marcadas e só lista publicadas da empresa', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'list_skill_library') {
+        return Promise.resolve([
+          { skill_id: 'skill-1', name: 'Revisar contratos', company_id: 'co-1', version: 2, status: 'published' },
+          { skill_id: 'skill-2', name: 'Rascunho interno', company_id: 'co-1', version: 1, status: 'draft' },
+          { skill_id: 'skill-3', name: 'De outra empresa', company_id: 'co-2', version: 1, status: 'published' }
+        ]);
+      }
+      if (command === 'run_employee') return Promise.resolve({ status: 'delivered', run: runResult });
+      return Promise.resolve(undefined);
+    });
+    const view = render(EmployeeRun, props());
+
+    const checkbox = await view.findByLabelText(/Revisar contratos \(versão 2\)/);
+    expect(view.queryByLabelText(/Rascunho interno/)).toBeNull();
+    expect(view.queryByLabelText(/De outra empresa/)).toBeNull();
+    await fireEvent.click(checkbox);
+    await fireEvent.input(view.getByLabelText('Instrução'), { target: { value: 'Revise o contrato' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Executar tarefa' }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('run_employee', {
+        employeeId: 'emp-1',
+        task: 'Revise o contrato',
+        requireReview: false,
+        requiredSkillIds: ['skill-1']
+      })
+    );
   });
 });

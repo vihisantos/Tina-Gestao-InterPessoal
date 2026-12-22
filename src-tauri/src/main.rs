@@ -120,10 +120,20 @@ async fn run_employee(
     employee_id: String,
     task: String,
     require_review: Option<bool>,
+    required_skill_ids: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     use tina::infra::employee_runtime::EmployeeRunOutcome;
+    // Competência declarada (#22): ids de habilidade requeridos
+    // declarados pelo proprietário na tela; o backend confere o
+    // vínculo vigente antes da inferência e registra o reporte
+    // `missing_skill` ao supervisor quando falta.
     let outcome = app
-        .owner_run_employee_with_review(&employee_id, &task, require_review.unwrap_or(false))
+        .owner_run_employee_declared(
+            &employee_id,
+            &task,
+            &required_skill_ids.unwrap_or_default(),
+            require_review.unwrap_or(false),
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(match outcome {

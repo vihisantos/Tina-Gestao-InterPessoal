@@ -638,3 +638,386 @@ async fn mesma_tarefa_motivos_diferentes_um_unico_reporte_aberto() {
 
     fixture.cleanup().await;
 }
+
+impl Fixture {
+    /// Publica habilidade simples (sem ferramentas requeridas) na
+    /// empresa indicada, sem vincular a ninguém.
+    async fn publish_skill(&self, company: &str, name: &str) -> (String, i64) {
+        let skill_id = self
+            .app
+            .owner_create_skill(company, name, "Objetivo de teste")
+            .await
+            .expect("create skill");
+        let version = self
+            .app
+            .owner_create_skill_version(&skill_id, r#"{"steps":["executar o procedimento"]}"#)
+            .await
+            .expect("create skill version");
+        let run = self
+            .app
+            .owner_validate_skill_version(&skill_id, version)
+            .await
+            .expect("validate skill version");
+        assert_eq!(run.result, "pass", "validação do fixture: {:?}", run.checks);
+        self.app
+            .owner_transition_skill_version(&skill_id, version, "published")
+            .await
+            .expect("publish skill version");
+        (skill_id, version)
+    }
+
+    async fn run_declared(
+        &self,
+        task: &str,
+        required: &[String],
+        fake: Arc<FakeComplete>,
+    ) -> Result<crate::infra::employee_runtime::EmployeeRun> {
+        match self
+            .app
+            .run_employee_declared(
+                &self.employee,
+                task,
+                required,
+                false,
+                &self.recorder,
+                complete_closure(fake),
+            )
+            .await?
+        {
+            crate::infra::employee_runtime::EmployeeRunOutcome::Delivered(run) => Ok(run),
+            crate::infra::employee_runtime::EmployeeRunOutcome::AwaitingReview { .. } => {
+                panic!("execução sem revisão não aguarda revisão")
+            }
+        }
+    }
+}
+
+/// Competência declarada (#22): habilidade requerida publicada na
+/// empresa mas sem vínculo vigente recusa a execução antes da
+/// inferência e gera um único reporte `missing_skill` ao
+/// supervisor, sem duplicar no retry nem quando a mesma tarefa
+/// depois falha por outro motivo; vinculado o funcionário, a
+/// mesma tarefa executa.
+#[tokio::test]
+async fn competencia_declarada_ausente_gera_reporte_missing_skill_unico() {
+    let fixture = Fixture::new("missing-skill").await;
+    let (skill_id, version) = fixture
+        .publish_skill(&fixture.company, "Revisar contratos")
+        .await;
+    let required = vec![skill_id.clone()];
+    let task = "Revise o contrato com a chave nvapi-SEGREDO-PLANTADO-9.";
+
+    for attempt in 0..2 {
+        let fake = FakeComplete::new(vec![]);
+        let error = fixture
+            .run_declared(task, &required, fake.clone())
+            .await
+            .expect_err("sem vínculo vigente, a execução é recusada");
+        assert!(
+            matches!(error, TinaError::PermissionDenied(_)),
+            "tentativa {attempt}: {error}"
+        );
+        assert_eq!(fake.calls(), 0, "nenhuma inferência sem a competência");
+    }
+
+    let reports = fixture.reports().await;
+    assert_eq!(reports.len(), 1, "retry não duplica a ocorrência aberta");
+    let report = &reports[0].report;
+    assert_eq!(report.reason, CapacityReason::MissingSkill);
+    assert_eq!(report.handling, ReportHandling::EscalatedToSupervisor);
+    assert_eq!(report.state, ReportState::Open);
+    assert_eq!(
+        report.supervisor_id.as_deref(),
+        Some(fixture.supervisor.as_str()),
+        "escala ao supervisor hierárquico real"
+    );
+    assert!(
+        report.context_summary.contains("Tarefa preservada:"),
+        "contexto preserva a tarefa: {}",
+        report.context_summary
+    );
+    assert!(
+        !report.context_summary.contains("SEGREDO-PLANTADO"),
+        "segredo da tarefa é redigido do contexto: {}",
+        report.context_summary
+    );
+    assert!(
+        report
+            .evidence
+            .iter()
+            .any(|item| item.contains("Revisar contratos") && item.contains(&skill_id)),
+        "evidência estruturada nomeia a habilidade declarada: {:?}",
+        report.evidence
+    );
+    let first_id = report.id.clone();
+
+    // Vinculada a competência, a mesma tarefa que agora falha por
+    // limite de capacidade não abre segundo reporte: um reporte
+    // aberto por tarefa, primeira detecção vence.
+    fixture
+        .app
+        .owner_assign_employee_skill(&fixture.employee, &skill_id, version, "treinamento")
+        .await
+        .expect("assign skill");
+    let fake = FakeComplete::new(vec![finish_response("length")]);
+    fixture
+        .run_declared(task, &required, fake)
+        .await
+        .expect_err("resposta incompleta falha a execução");
+    let reports = fixture.reports().await;
+    assert_eq!(reports.len(), 1, "outro motivo não duplica a ocorrência");
+    assert_eq!(reports[0].report.id, first_id);
+    assert_eq!(reports[0].report.reason, CapacityReason::MissingSkill);
+
+    // Com a competência vigente, a tarefa declarada executa.
+    let fake = FakeComplete::new(vec![stop_response("Contrato revisado.")]);
+    let run = fixture
+        .run_declared(task, &required, fake.clone())
+        .await
+        .expect("competência presente executa");
+    assert_eq!(run.answer, "Contrato revisado.");
+    assert_eq!(fake.calls(), 1);
+    assert_eq!(fixture.reports().await.len(), 1, "sucesso não gera reporte");
+
+    fixture.cleanup().await;
+}
+
+/// Competência declarada presente executa e, sem declaração, o
+/// comportamento atual fica intacto: nenhum reporte novo nasce,
+/// mesmo existindo habilidade publicada não vinculada.
+#[tokio::test]
+async fn competencia_presente_e_sem_declaracao_nao_geram_reporte() {
+    let fixture = Fixture::new("declared-ok").await;
+    let (skill_id, version) = fixture
+        .publish_skill(&fixture.company, "Atender clientes")
+        .await;
+    fixture
+        .app
+        .owner_assign_employee_skill(&fixture.employee, &skill_id, version, "contratação")
+        .await
+        .expect("assign skill");
+    // Outra habilidade publicada e não vinculada não interfere sem
+    // declaração.
+    fixture
+        .publish_skill(&fixture.company, "Fechar caixa")
+        .await;
+
+    let fake = FakeComplete::new(vec![stop_response("Atendimento feito.")]);
+    let run = fixture
+        .run_declared("Atenda o cliente.", &[skill_id], fake)
+        .await
+        .expect("competência declarada presente executa");
+    assert_eq!(run.answer, "Atendimento feito.");
+
+    let fake = FakeComplete::new(vec![stop_response("Resumo feito.")]);
+    let run = fixture
+        .app
+        .run_employee_with(
+            &fixture.employee,
+            "Resuma o dia.",
+            &fixture.recorder,
+            complete_closure(fake),
+        )
+        .await
+        .expect("sem declaração executa como sempre");
+    assert_eq!(run.answer, "Resumo feito.");
+    assert!(
+        fixture.reports().await.is_empty(),
+        "nenhum reporte sem falta declarada"
+    );
+
+    fixture.cleanup().await;
+}
+
+/// Declaração fora do escopo ou sem versão publicada recusa de
+/// forma fail-closed com erro sanitizado idêntico e sem reporte:
+/// habilidade de outra empresa, id inexistente e habilidade só em
+/// rascunho são indistinguíveis e não inventam competência.
+#[tokio::test]
+async fn declaracao_fora_de_escopo_ou_sem_publicacao_recusa_sem_reporte() {
+    let fixture = Fixture::new("declared-out-of-scope").await;
+    let other_company = fixture
+        .app
+        .owner_create_company("Outra Empresa")
+        .await
+        .expect("create other company");
+    let (foreign_skill, _) = fixture
+        .publish_skill(&other_company.id, "Habilidade Alheia Secreta")
+        .await;
+    let draft_skill = fixture
+        .app
+        .owner_create_skill(&fixture.company, "Habilidade Em Rascunho", "Objetivo")
+        .await
+        .expect("create draft skill");
+    fixture
+        .app
+        .owner_create_skill_version(&draft_skill, r#"{"steps":["rascunho"]}"#)
+        .await
+        .expect("create draft version");
+
+    let mut messages = Vec::new();
+    for declared in [foreign_skill, "id-inexistente".to_owned(), draft_skill] {
+        let fake = FakeComplete::new(vec![]);
+        let error = fixture
+            .run_declared("Execute a tarefa declarada.", &[declared], fake.clone())
+            .await
+            .expect_err("declaração indisponível recusa a execução");
+        assert!(matches!(error, TinaError::PermissionDenied(_)), "{error}");
+        assert_eq!(fake.calls(), 0, "nenhuma inferência na recusa");
+        messages.push(error.to_string());
+    }
+    assert!(
+        messages.windows(2).all(|pair| pair[0] == pair[1]),
+        "erro sanitizado idêntico, sem vazar existência nem escopo: {messages:?}"
+    );
+    assert!(
+        !messages[0].contains("Alheia") && !messages[0].contains("Rascunho"),
+        "nome fora do escopo não vaza: {}",
+        messages[0]
+    );
+    assert!(
+        fixture.reports().await.is_empty(),
+        "sem competência atribuível não nasce reporte"
+    );
+
+    fixture.cleanup().await;
+}
+
+/// Competência declarada retirada durante a execução (vínculo
+/// removido enquanto a inferência roda) recusa a entrega com o
+/// mesmo sinal `missing_skill` da falta prévia, sem duplicar o
+/// reporte no retry da mesma tarefa.
+#[tokio::test]
+async fn competencia_retirada_durante_execucao_recusa_entrega_sem_duplicar() {
+    let fixture = Fixture::new("declared-withdrawn").await;
+    let (skill_id, version) = fixture
+        .publish_skill(&fixture.company, "Auditar folha")
+        .await;
+    fixture
+        .app
+        .owner_assign_employee_skill(&fixture.employee, &skill_id, version, "contratação")
+        .await
+        .expect("assign skill");
+    let required = vec![skill_id.clone()];
+    let task = "Audite a folha do mês.";
+
+    // A retirada acontece dentro da inferência roteirizada: a
+    // revalidação anterior à entrega precisa recusar o resultado
+    // produzido sem a competência declarada.
+    let pool = fixture.app.database().pool().clone();
+    let employee = fixture.employee.clone();
+    let withdrawn_skill = skill_id.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_complete = calls.clone();
+    let complete = move |_payload: Value| {
+        let pool = pool.clone();
+        let employee = employee.clone();
+        let withdrawn_skill = withdrawn_skill.clone();
+        let calls = calls_in_complete.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            sqlx::query("DELETE FROM skill_assignments WHERE employee_id = ? AND skill_id = ?")
+                .bind(&employee)
+                .bind(&withdrawn_skill)
+                .execute(&pool)
+                .await
+                .expect("retirar vínculo durante a execução");
+            stop_response("Folha auditada.")
+        }) as Pin<Box<dyn Future<Output = Result<(Value, u64)>> + Send>>
+    };
+    let error = fixture
+        .app
+        .run_employee_declared(
+            &fixture.employee,
+            task,
+            &required,
+            false,
+            &fixture.recorder,
+            complete,
+        )
+        .await
+        .expect_err("entrega sem a competência declarada é recusada");
+    assert!(matches!(error, TinaError::PermissionDenied(_)), "{error}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "inferência já tinha rodado"
+    );
+
+    let reports = fixture.reports().await;
+    assert_eq!(reports.len(), 1, "retirada gera um único reporte");
+    assert_eq!(reports[0].report.reason, CapacityReason::MissingSkill);
+    assert_eq!(
+        reports[0].report.supervisor_id.as_deref(),
+        Some(fixture.supervisor.as_str())
+    );
+
+    // Retry da mesma tarefa, agora sem vínculo desde o início:
+    // recusa antes da inferência e não duplica a ocorrência.
+    let fake = FakeComplete::new(vec![]);
+    fixture
+        .run_declared(task, &required, fake.clone())
+        .await
+        .expect_err("sem vínculo, o retry também é recusado");
+    assert_eq!(fake.calls(), 0, "retry recusa antes da inferência");
+    assert_eq!(fixture.reports().await.len(), 1, "retry não duplica");
+
+    fixture.cleanup().await;
+}
+
+/// Normalização da declaração: duplicados e espaços são
+/// aparados/deduplicados e a tarefa executa; declaração malformada
+/// (vazia, extensa ou longa demais, inclusive 21 cópias do mesmo
+/// id, pois o teto vale antes do dedupe) é erro de validação do
+/// chamador, sem inferência e sem reporte.
+#[tokio::test]
+async fn declaracao_normaliza_duplicados_e_recusa_malformada() {
+    let fixture = Fixture::new("declared-normalize").await;
+    let (skill_id, version) = fixture
+        .publish_skill(&fixture.company, "Emitir relatório")
+        .await;
+    fixture
+        .app
+        .owner_assign_employee_skill(&fixture.employee, &skill_id, version, "contratação")
+        .await
+        .expect("assign skill");
+
+    let duplicated = vec![
+        format!("  {skill_id}  "),
+        skill_id.clone(),
+        format!("{skill_id} "),
+    ];
+    let fake = FakeComplete::new(vec![stop_response("Relatório emitido.")]);
+    let run = fixture
+        .run_declared("Emita o relatório.", &duplicated, fake.clone())
+        .await
+        .expect("duplicados normalizados executam");
+    assert_eq!(run.answer, "Relatório emitido.");
+    assert_eq!(fake.calls(), 1);
+
+    let malformed: Vec<Vec<String>> = vec![
+        vec![String::new()],
+        vec!["   ".to_owned()],
+        vec!["x".repeat(129)],
+        (0..21).map(|index| format!("habilidade-{index}")).collect(),
+        vec![skill_id.clone(); 21],
+    ];
+    for declared in malformed {
+        let fake = FakeComplete::new(vec![]);
+        let error = fixture
+            .run_declared("Emita o relatório.", &declared, fake.clone())
+            .await
+            .expect_err("declaração malformada é recusada");
+        assert!(
+            matches!(error, TinaError::Validation(_)),
+            "declaração {declared:?}: {error}"
+        );
+        assert_eq!(fake.calls(), 0, "nenhuma inferência na validação");
+    }
+    assert!(
+        fixture.reports().await.is_empty(),
+        "erro do chamador não gera reporte"
+    );
+
+    fixture.cleanup().await;
+}

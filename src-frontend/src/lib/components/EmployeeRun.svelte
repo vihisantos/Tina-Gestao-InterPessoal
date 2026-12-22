@@ -7,6 +7,7 @@
     executionReviewState,
     type ExecutionReviewState
   } from '$lib/supervision';
+  import { listSkillLibrary, type SkillLibraryEntry } from '$lib/skills';
   import Card from './Card.svelte';
   import Badge from './Badge.svelte';
   import Button from './Button.svelte';
@@ -49,6 +50,27 @@
   }
   let task = $state('');
   let requireReview = $state(false);
+  // Competência declarada da tarefa (#22): habilidades da empresa
+  // com versão publicada que o proprietário declara como
+  // requeridas; o backend confere o vínculo vigente do funcionário
+  // antes da inferência e, faltando alguma, recusa a execução e
+  // registra o reporte ao supervisor. Sem marcação, nada muda.
+  let requiredSkills = $state<SkillLibraryEntry[]>([]);
+  let requiredSkillIds = $state<string[]>([]);
+  async function loadRequiredSkills(company: string) {
+    try {
+      const library = await listSkillLibrary();
+      const published = library.filter(
+        (entry) => entry.company_id === company && entry.status === 'published'
+      );
+      requiredSkills = [...new Map(published.map((entry) => [entry.skill_id, entry])).values()];
+    } catch { requiredSkills = []; }
+  }
+  function toggleRequiredSkill(skillId: string, checked: boolean) {
+    requiredSkillIds = checked
+      ? [...requiredSkillIds, skillId]
+      : requiredSkillIds.filter((id) => id !== skillId);
+  }
   let awaitingReview = $state(false);
   // Revisão aguardando decisão: a tela de origem acompanha o
   // desfecho e mostra a resposta aprovada aqui mesmo (issue #160,
@@ -90,6 +112,9 @@
       generation++;
       task = '';
       requireReview = false;
+      requiredSkillIds = [];
+      requiredSkills = [];
+      if (companyId) void loadRequiredSkills(companyId);
       awaitingReview = false;
       pendingReviewId = '';
       reviewCheckBusy = false;
@@ -110,7 +135,7 @@
     const id = employeeId;
     busy = true; error = ''; result = null; awaitingReview = false; pendingReviewId = ''; reviewReturn = '';
     try {
-      const response = await invoke<RunOutcome>('run_employee', { employeeId: id, task, requireReview });
+      const response = await invoke<RunOutcome>('run_employee', { employeeId: id, task, requireReview, requiredSkillIds });
       if (current === generation) {
         if (response.status === 'awaitingReview') {
           awaitingReview = true;
@@ -273,6 +298,15 @@
   <h3>Executar tarefa experimental</h3>
   <p>Utiliza exclusivamente o perfil NVIDIA aprovado no escopo autenticado; sem aprovação a execução é negada. Ainda não representa contratação validada. A única ferramenta disponível é consulta de cargos, se concedida. A tarefa será enviada à NVIDIA.</p>
   <label>Instrução<textarea bind:value={task} maxlength={2000} disabled={busy} rows={4}></textarea></label>
+  {#if requiredSkills.length}
+    <fieldset class="required-skills">
+      <legend>Habilidades requeridas pela tarefa (opcional)</legend>
+      <p>Se o funcionário não tiver alguma das habilidades marcadas com vínculo vigente, a execução é recusada antes de começar e um reporte é registrado ao supervisor. Sem marcação, a execução segue como sempre.</p>
+      {#each requiredSkills as skill (skill.skill_id)}
+        <label class="review-toggle"><input type="checkbox" checked={requiredSkillIds.includes(skill.skill_id)} disabled={busy} onchange={(event) => toggleRequiredSkill(skill.skill_id, event.currentTarget.checked)} /> {skill.name} (versão {skill.version})</label>
+      {/each}
+    </fieldset>
+  {/if}
   <label class="review-toggle"><input type="checkbox" bind:checked={requireReview} disabled={busy} /> Exigir revisão do responsável antes da entrega</label>
   <button type="button" onclick={run} disabled={busy || !task.trim()}>{busy ? 'Executando…' : 'Executar tarefa'}</button>
   {#if error}<p role="alert">{error}</p>{/if}
@@ -294,6 +328,7 @@
 <style>
   label { display: grid; gap: .5rem; }
   .review-toggle { display: flex; align-items: center; gap: .5rem; }
+  .required-skills { display: grid; gap: .5rem; border: 1px solid var(--tina-border); border-radius: var(--tina-radius-sm); padding: .65rem; }
   textarea, input, button { font: inherit; color: inherit; background: var(--tina-surface); border: 1px solid var(--tina-border); padding: .65rem; border-radius: var(--tina-radius-sm); }
   .answer { white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

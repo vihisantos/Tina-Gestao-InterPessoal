@@ -17,13 +17,29 @@
 //! a tarefa, sem trocar modelo e sem conceder permissão. Falha de
 //! inferência (conexão, limite de taxa, tempo esgotado, resposta
 //! inválida, chave ausente) é técnica/transitória neste caminho:
-//! nunca gera reporte nem fundamenta contratação. Limites honestos:
-//! não há sinal estruturado de `missing_skill` (a tarefa não declara
-//! habilidade requerida e o texto livre do modelo não é interpretado
-//! como declaração de incapacidade) nem de ferramenta que o modelo
-//! tenta chamar fora do conjunto habilitado (pode ser alucinação);
-//! nesses casos nenhum reporte automático nasce e o registro segue
-//! pela tela de supervisão.
+//! nunca gera reporte nem fundamenta contratação.
+//!
+//! **Competência declarada da tarefa (#22):** a requisição de
+//! execução aceita a declaração estruturada de habilidades
+//! requeridas (ids da biblioteca), vinda do chamador — tela/IPC do
+//! proprietário — nunca do texto livre do modelo, que não é
+//! interpretado como declaração de incapacidade. Antes de qualquer
+//! inferência, cada habilidade declarada precisa estar atribuída
+//! ao funcionário com versão publicada vigente no escopo
+//! instalação + empresa. Faltando alguma cuja versão publicada
+//! existe na empresa (competência existente e atribuível), a
+//! execução é recusada e nasce o reporte automático
+//! `missing_skill` ao supervisor, sem trocar modelo nem conceder
+//! permissão. Habilidade declarada inexistente na empresa do
+//! funcionário (inclui habilidade de outra empresa/instalação,
+//! indistinguível por desenho) ou sem versão publicada recusa a
+//! execução de forma fail-closed com erro sanitizado e **sem**
+//! reporte: não há competência atribuível a reportar, é erro de
+//! declaração/biblioteca, e reportar inventaria uma competência.
+//! Sem declaração, o comportamento é o de sempre: nenhum reporte
+//! novo. Limite honesto restante: ferramenta que o modelo tenta
+//! chamar fora do conjunto habilitado não gera reporte automático
+//! (pode ser alucinação); o registro segue pela tela de supervisão.
 
 use std::sync::Mutex;
 
@@ -314,6 +330,100 @@ async fn ensure_skill_tools(
     Ok(())
 }
 
+/// Normaliza a declaração estruturada de habilidades requeridas
+/// da tarefa: apara, descarta duplicatas preservando a ordem e
+/// recusa declaração malformada (id vazio/extenso ou lista longa)
+/// como erro do chamador, antes de qualquer execução ou reporte.
+fn normalize_required_skill_ids(required: &[String]) -> Result<Vec<String>> {
+    if required.len() > 20 {
+        return Err(TinaError::Validation(
+            "declaração de habilidades requeridas extensa demais".into(),
+        ));
+    }
+    let mut normalized: Vec<String> = Vec::new();
+    for id in required {
+        let id = id.trim();
+        if id.is_empty() || id.chars().count() > 128 {
+            return Err(TinaError::Validation(
+                "identificador de habilidade requerida inválido".into(),
+            ));
+        }
+        if !normalized.iter().any(|seen| seen == id) {
+            normalized.push(id.to_owned());
+        }
+    }
+    Ok(normalized)
+}
+
+/// Confere a competência declarada da tarefa antes da inferência.
+///
+/// Cada habilidade requerida precisa estar no conjunto vigente do
+/// funcionário (atribuída, versão publicada, escopo instalação +
+/// empresa — o mesmo conjunto de `active_skills_for_employee`).
+/// Faltando uma com versão publicada na empresa do funcionário, a
+/// competência existe e é atribuível: registra o sinal
+/// estruturado de `missing_skill` para o reporte automático ao
+/// supervisor e recusa a execução, sem conceder nada. Habilidade
+/// fora do escopo da empresa (inexistente ou de outra
+/// empresa/instalação) ou sem versão publicada recusa com erro
+/// sanitizado idêntico nos dois casos e sem sinal: não há
+/// competência atribuível a reportar e a existência em outro
+/// escopo não vaza. Erro técnico da conferência (banco) não vira
+/// sinal.
+async fn ensure_required_skills(
+    pool: &SqlitePool,
+    installation: &str,
+    scope: &Scope,
+    required_skill_ids: &[String],
+    active: &[super::skills::ActiveSkill],
+    signal: &FailureSignal,
+) -> Result<()> {
+    for required_id in required_skill_ids {
+        if active.iter().any(|skill| &skill.skill_id == required_id) {
+            continue;
+        }
+        // Escopo estrito: só a empresa do funcionário nesta
+        // instalação. Nome e existência fora dela não aparecem.
+        let declared: Option<(String, bool)> = sqlx::query_as(
+            "SELECT s.name, EXISTS(SELECT 1 FROM skill_versions v              WHERE v.skill_id = s.id AND v.status = 'published')              FROM skills s JOIN companies c ON c.id = s.company_id              WHERE s.id = ? AND s.company_id = ? AND c.installation_id = ?                AND c.status = 'active'",
+        )
+        .bind(required_id)
+        .bind(&scope.company_id)
+        .bind(installation)
+        .fetch_optional(pool)
+        .await?;
+        match declared {
+            Some((name, true)) => {
+                record_failure_signal(
+                    signal,
+                    ExecutionFailureKind::MissingSkill,
+                    "A tarefa declarou uma habilidade requerida que o funcionário                      não tem atribuída com versão publicada vigente; a tarefa foi                      preservada sem execução."
+                        .into(),
+                    vec![format!(
+                        "habilidade requerida declarada sem vínculo vigente: {} ({})",
+                        short_label(&name),
+                        short_label(required_id)
+                    )],
+                );
+                return Err(TinaError::PermissionDenied(format!(
+                    "a tarefa requer a habilidade '{}', sem vínculo vigente para o funcionário; execução recusada e reporte registrado ao supervisor",
+                    name
+                )));
+            }
+            // Inexistente neste escopo ou sem versão publicada:
+            // mesma recusa sanitizada, sem reporte — reportar
+            // inventaria uma competência que não é atribuível.
+            _ => {
+                return Err(TinaError::PermissionDenied(
+                    "habilidade requerida declarada indisponível para esta tarefa; execução recusada"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Revalida as habilidades vigentes, no padrão de `ensure_profile`:
 /// retirada de versão, remoção de vínculo, nova atribuição ou
 /// mudança de nome, objetivo ou manifesto durante a execução
@@ -328,9 +438,17 @@ async fn ensure_skills_current(
     actor: &ActorContext,
     scope: &Scope,
     expected: &[super::skills::ActiveSkill],
+    required_skill_ids: &[String],
     signal: &FailureSignal,
 ) -> Result<()> {
     let current = super::skills::active_skills_for_employee(pool, installation, employee).await?;
+    // Competência declarada retirada durante a execução (vínculo
+    // removido ou versão descontinuada) é a mesma falta detectada
+    // antes da inferência: sinal de `missing_skill` e entrega
+    // recusada, sem entregar resultado produzido sem a competência
+    // que a tarefa declarou exigir.
+    ensure_required_skills(pool, installation, scope, required_skill_ids, &current, signal)
+        .await?;
     let unchanged = current.len() == expected.len()
         && current.iter().zip(expected.iter()).all(|(now, before)| {
             now.skill_id == before.skill_id
@@ -439,6 +557,7 @@ async fn run_work<F, Fut>(
     app: &crate::TinaApp,
     employee: &str,
     task: &str,
+    required_skill_ids: &[String],
     profile: &super::ApprovedAgentModelProfile,
     marker: Option<std::time::Instant>,
     require_review: bool,
@@ -481,6 +600,11 @@ where
     // recusa a execução aqui, antes de qualquer inferência: o
     // gateway registra o `denied`.
     let skills = super::skills::active_skills_for_employee(pool, installation, employee).await?;
+    // Competência declarada (#22): conferida antes das ferramentas
+    // e de qualquer inferência. Falta de habilidade requerida é a
+    // causa raiz quando ela e uma ferramenta faltam ao mesmo tempo.
+    ensure_required_skills(pool, installation, &initial, required_skill_ids, &skills, signal)
+        .await?;
     ensure_skill_tools(pool, &actor, &initial, &skills, signal).await?;
     let skills_total = skills.len();
     // O teto de exibição vale só para o texto de orientação: a
@@ -556,6 +680,7 @@ where
         &actor,
         &initial,
         &skills,
+        required_skill_ids,
         signal,
     )
     .await?;
@@ -606,6 +731,7 @@ where
             &actor,
             &initial,
             &skills,
+            required_skill_ids,
             signal,
         )
         .await?;
@@ -641,6 +767,7 @@ where
         &actor,
         &initial,
         &skills,
+        required_skill_ids,
         signal,
     )
     .await?;
@@ -773,13 +900,34 @@ impl crate::TinaApp {
         task: &str,
         require_review: bool,
     ) -> Result<EmployeeRunOutcome> {
+        self.owner_run_employee_declared(employee, task, &[], require_review)
+            .await
+    }
+
+    /// Executa uma tarefa experimental com a declaração estruturada
+    /// de habilidades requeridas (competência declarada, #22).
+    ///
+    /// A declaração vem do chamador (tela/IPC do proprietário) como
+    /// ids da biblioteca de habilidades — nunca do texto do
+    /// modelo. Habilidade requerida sem vínculo vigente recusa a
+    /// execução antes da inferência e registra o reporte
+    /// automático `missing_skill` ao supervisor; declaração vazia
+    /// mantém o comportamento atual, sem reporte novo.
+    pub async fn owner_run_employee_declared(
+        &self,
+        employee: &str,
+        task: &str,
+        required_skill_ids: &[String],
+        require_review: bool,
+    ) -> Result<EmployeeRunOutcome> {
         self.require_owner(Operation::Write)?;
         if task.trim().is_empty() || task.len() > 4000 {
             return Err(TinaError::Validation("tarefa vazia ou extensa".into()));
         }
+        let required_skill_ids = normalize_required_skill_ids(required_skill_ids)?;
         #[cfg(not(windows))]
         {
-            let _ = (employee, require_review);
+            let _ = (employee, require_review, &required_skill_ids);
             return Err(TinaError::Inference("cofre NVIDIA requer Windows".into()));
         }
         #[cfg(windows)]
@@ -816,9 +964,10 @@ impl crate::TinaApp {
                     super::nvidia_evaluation::complete(&client, &key, payload).await
                 }
             };
-            self.run_employee_with_review(
+            self.run_employee_declared(
                 employee,
                 task,
+                &required_skill_ids,
                 require_review,
                 &super::agent_execution::VaultAuditRecorder,
                 complete,
@@ -864,6 +1013,26 @@ impl crate::TinaApp {
         task: &str,
         require_review: bool,
         recorder: &dyn super::agent_execution::AuditEventRecorder,
+        complete: F,
+    ) -> Result<EmployeeRunOutcome>
+    where
+        F: FnMut(Value) -> Fut,
+        Fut: std::future::Future<Output = Result<(Value, u64)>>,
+    {
+        self.run_employee_declared(employee, task, &[], require_review, recorder, complete)
+            .await
+    }
+
+    /// Núcleo com a competência declarada da tarefa (#22): ids de
+    /// habilidade requeridos declarados pelo chamador, conferidos
+    /// antes da inferência (ver `ensure_required_skills`).
+    pub(crate) async fn run_employee_declared<F, Fut>(
+        &self,
+        employee: &str,
+        task: &str,
+        required_skill_ids: &[String],
+        require_review: bool,
+        recorder: &dyn super::agent_execution::AuditEventRecorder,
         mut complete: F,
     ) -> Result<EmployeeRunOutcome>
     where
@@ -884,6 +1053,7 @@ impl crate::TinaApp {
             Ok(())
         };
         check_session()?;
+        let required_skill_ids = normalize_required_skill_ids(required_skill_ids)?;
         let pool = self.database.pool();
         let installation = &self.config.installation_id;
         let owner_id = &self.config.owner_uuid;
@@ -919,7 +1089,7 @@ impl crate::TinaApp {
                     resource_id: employee.to_string(),
                     model_id: "sem-modelo-aprovado".into(),
                     model_version: "0".into(),
-                    payload_before: Some(json!({"task": task})),
+                    payload_before: Some(json!({"task": task, "required_skill_ids": required_skill_ids})),
                     require_review,
                 };
                 record_execution_denial(
@@ -946,7 +1116,7 @@ impl crate::TinaApp {
             resource_id: employee.to_string(),
             model_id: model.clone(),
             model_version: profile.revision.to_string(),
-            payload_before: Some(json!({"task": task})),
+            payload_before: Some(json!({"task": task, "required_skill_ids": required_skill_ids})),
             require_review,
         };
 
@@ -966,6 +1136,7 @@ impl crate::TinaApp {
                 self,
                 employee,
                 task,
+                &required_skill_ids,
                 &profile,
                 marker,
                 require_review,

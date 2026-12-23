@@ -16,6 +16,8 @@ pub mod chat;
 pub mod chat_tools;
 mod company;
 mod db;
+/// Delegação controlada registrada e acompanhável (#24).
+pub mod delegation;
 mod department;
 mod employee;
 mod employee_memory;

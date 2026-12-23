@@ -10,6 +10,7 @@ mod capacity_report;
 mod capacity_runtime;
 mod chat;
 mod chat_pending;
+mod delegation;
 mod employee;
 mod employee_memory;
 mod employee_runtime_profile;

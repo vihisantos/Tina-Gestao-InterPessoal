@@ -738,6 +738,9 @@ fn main() {
             commands::create_hiring_request,
             commands::list_company_hiring_requests,
             commands::decide_hiring_request,
+            commands::create_delegation,
+            commands::list_company_delegations,
+            commands::transition_delegation,
             commands::supervision_central_metrics
         ])
         .run(tauri::generate_context!())

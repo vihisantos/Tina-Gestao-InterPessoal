@@ -616,7 +616,7 @@ async fn upgrade_to_035_repairs_damage_from_pre_035_holes() {
     assert_eq!(
         versions,
         (1..=32)
-            .chain([34, 35, 36, 37, 38, 39, 40])
+            .chain([34, 35, 36, 37, 38, 39, 40, 41])
             .collect::<Vec<_>>()
     );
     let pendentes: i64 = sqlx::query_scalar(

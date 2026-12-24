@@ -115,25 +115,38 @@ A hierarquia é organizacional, não uma barreira de acesso para o proprietário
 
 ## Estado real da implementação
 
-O projeto está em desenvolvimento incremental. A documentação de arquitetura e o roadmap registram a visão e as etapas previstas; a presença de um módulo ou diretório não significa, por si só, que a funcionalidade esteja pronta ou integrada.
+**Snapshot documental:** 24/12/2026, com base no código e no histórico da branch `main` até o commit `154e669`. Este resumo é uma fotografia auditável, não uma garantia de que cada fluxo foi validado manualmente em uma instalação limpa.
 
-### Base disponível no bootstrap
+### Implementado e integrado na base atual
 
-A base inicial do aplicativo inclui:
+- Aplicativo desktop Tauri 2, frontend SvelteKit e núcleo Rust.
+- Bootstrap local, autenticação do proprietário e persistência SQLite com migrations.
+- Chat principal com NVIDIA NIM, streaming, histórico persistido, cancelamento e gestão da credencial.
+- Perfis de modelo NVIDIA aprovados por funcionário/cargo, conforme a decisão de produto da issue [#22](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/22).
+- Fundação de organizações, departamentos, funcionários, competências e autorização no backend.
+- Diretórios de organizações, pessoal e ferramentas, além de áreas de chat e Comando Central.
+- Execução de funcionário e delegação controlada com registro e acompanhamento, cuja entrega recente está associada à [issue #24](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/24).
 
-- Aplicação desktop com **Tauri 2**.
-- Frontend em **SvelteKit**.
-- Núcleo Rust carregado pelo runtime Tauri.
-- Inicialização e configuração local.
-- Persistência SQLite e infraestrutura inicial de migrations.
-- Comandos Tauri de bootstrap e comunicação inicial entre frontend e backend.
-- Tela inicial do aplicativo e fluxo de desenvolvimento com hot reload.
+### Parcial, em evolução ou ainda sem aceite final
 
-### Ainda não considerar disponível sem verificar a implementação
+- Ciclo completo de especialistas, supervisores, delegação e contratação: issues [#24](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/24), [#31](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/31) e [#34](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/34).
+- Aprovação humana e política de permissões por ferramenta: [#23](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/23).
+- Workflows, agenda e execução proativa: [#30](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/30).
+- Comando Central completo e supervisão operacional: [#35](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/35).
+- Chats persistentes por funcionário, sessões e navegação organizacional: [#76](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/76), [#77](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/77) e [#81](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/81).
+- Modo privado e continuidade avançada de contexto: [#36](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/36), [#78](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/78) e [#79](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/79).
 
-A visão completa inclui Tina Central operacional, organograma dinâmico, contratação e execução de funcionários IA, planejamento de tarefas, memória organizacional completa, Comando Central e auditoria ponta a ponta. Esses recursos devem ser considerados concluídos somente quando estiverem implementados, integrados e cobertos por verificações adequadas.
+Issues abertas representam trabalho pendente ou evolução planejada; não são prova de que nada foi implementado. Da mesma forma, fechar uma issue não substitui a verificação do comportamento integrado.
 
-Consulte o [ROADMAP.md](ROADMAP.md) para o planejamento por fases e o histórico técnico do repositório para confirmar o que foi efetivamente entregue.
+### Distribuição e limitações atuais
+
+- O fluxo de desenvolvimento está documentado por `npm install` e `npm run dev`.
+- A CI do repositório executa validações de governança, formatação Rust, compilação/testes Rust no Windows e verificações/build/testes do frontend.
+- A configuração versionada em `src-tauri/tauri.conf.json` mantém `bundle.active: false`. Portanto, **não há evidência nesta revisão de um instalador Windows de distribuição pronto**.
+- A execução da Tina e de seus agentes é local-first: depende do computador e dos serviços locais necessários estarem ativos. A Tina Cloud da issue [#154](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/154) é uma iniciativa futura, não infraestrutura operacional disponível.
+- A dívida de compatibilidade da migration inicial descrita em [AGENTS.md](AGENTS.md) precisa de estratégia segura antes de distribuir atualizações a instalações com bancos legados.
+
+Consulte [ROADMAP.md](ROADMAP.md) para o plano de consolidação do MVP e os critérios de saída. Não confunda build/teste de CI com teste manual de instalação, uso ponta a ponta ou distribuição.
 
 ---
 
@@ -357,6 +370,7 @@ Execute os testes no ambiente compatível com a plataforma e as dependências ne
 | Documento | Conteúdo |
 |---|---|
 | [AGENTS.md](AGENTS.md) | Regras operacionais para agentes, identidade visual e restrições de desenvolvimento |
+| [docs/PLANO-MVP.md](docs/PLANO-MVP.md) | Plano de consolidação do MVP, primeiro instalador e validação de release |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Arquitetura e responsabilidades dos componentes |
 | [ROADMAP.md](ROADMAP.md) | Fases, entregas e critérios de evolução |
 | [TECHNOLOGY_DECISIONS.md](TECHNOLOGY_DECISIONS.md) | Decisões e justificativas tecnológicas |

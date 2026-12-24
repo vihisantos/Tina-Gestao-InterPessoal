@@ -112,7 +112,7 @@
     try {
       const next = await invoke<EmployeeChatSession>('start_employee_chat', { employeeId, currentSessionId: selectedSessionId || null });
       if (current !== epoch) return;
-      sessions = [next, ...sessions.map((s) => s.id === selectedSessionId ? { ...s, archivedAt: s.archivedAt ?? new Date().toISOString() } : s)];
+      sessions = await invoke<EmployeeChatSession[]>('list_employee_chats', { employeeId });
       selectedSessionId = next.id; messages = [];
     } catch (cause) { if (current === epoch) error = friendlyError(cause); }
     finally { if (current === epoch) loading = false; }
@@ -127,8 +127,8 @@
         ? await invoke<EmployeeChatSession>(command, { employeeId, sourceSessionId: oldId })
         : await invoke<EmployeeChatSession>(command, { employeeId, sessionId: oldId });
       if (current !== epoch) return;
-      if (command === 'continue_employee_chat') { sessions = [result, ...sessions.map((s) => s.id === oldId ? { ...s, archivedAt: s.archivedAt ?? new Date().toISOString() } : s)]; selectedSessionId = result.id; messages = []; }
-      else { sessions = sessions.map((s) => s.id === result.id ? result : (command === 'reopen_employee_chat' && !s.archivedAt ? { ...s, archivedAt: new Date().toISOString() } : s)); }
+      sessions = await invoke<EmployeeChatSession[]>('list_employee_chats', { employeeId });
+      if (command === 'continue_employee_chat') { selectedSessionId = result.id; messages = []; }
     } catch (cause) { if (current === epoch) error = friendlyError(cause); }
     finally { if (current === epoch) loading = false; }
   }
@@ -268,7 +268,7 @@
         </div>
       </form>
     {:else}
-      <p class="inactive">Funcionário inativo: o histórico pode ser consultado, mas não é possível iniciar uma nova execução.</p>
+      <p class="inactive">{#if sessions.find((s) => s.id === selectedSessionId)?.archivedAt}Sessão arquivada: histórico preservado. Reabra para enviar novas mensagens ou crie uma continuação vinculada.{:else}Funcionário inativo: o histórico pode ser consultado, mas não é possível iniciar uma nova execução.{/if}</p>
     {/if}
   {/if}
 </section>

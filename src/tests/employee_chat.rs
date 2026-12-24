@@ -40,6 +40,11 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
         .owner_create_employee_chat(&first.id, "Atendimento")
         .await
         .unwrap();
+    app.lock_owner().unwrap();
+    assert!(app.owner_list_employee_chats(&first.id).await.is_err(),
+        "consultar sessões exige autenticação do proprietário");
+    app.unlock_owner_for_test().unwrap();
+
     assert_eq!(first_session.employee_id, first.id);
     assert_eq!(first_session.title, "Atendimento");
 

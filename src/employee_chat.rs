@@ -108,13 +108,15 @@ pub(crate) async fn rename_session(pool: &SqlitePool, installation: &str, employ
 /// Arquiva a sessão atual e cria outra em uma única transação.
 pub(crate) async fn start_session(pool: &SqlitePool, installation: &str, employee: &str, current: Option<&str>, id: &str, title: &str) -> Result<EmployeeChatSession> {
     let mut tx = pool.begin().await?;
+    // A primeira instrução é uma escrita: serializa transições concorrentes
+    // antes de validar a sessão selecionada e inserir a sucessora.
+    sqlx::query("UPDATE chat_sessions SET archived_at=COALESCE(archived_at, datetime('now')) WHERE installation_id=? AND employee_id=? AND archived_at IS NULL")
+        .bind(installation).bind(employee).execute(&mut *tx).await?;
     if let Some(current) = current {
         let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=? AND installation_id=? AND employee_id=?)")
             .bind(current).bind(installation).bind(employee).fetch_one(&mut *tx).await?;
         if exists != 1 { return Err(TinaError::Unauthorized("sessão atual não pertence a este funcionário".into())); }
     }
-    sqlx::query("UPDATE chat_sessions SET archived_at=COALESCE(archived_at, datetime('now')) WHERE installation_id=? AND employee_id=? AND archived_at IS NULL")
-        .bind(installation).bind(employee).execute(&mut *tx).await?;
     let row = create_session_in(&mut tx, installation, employee, id, title, None).await?;
     tx.commit().await?;
     Ok(row)
@@ -123,11 +125,11 @@ pub(crate) async fn start_session(pool: &SqlitePool, installation: &str, employe
 /// Cria uma continuação vinculada à origem e arquiva a origem atomicamente.
 pub(crate) async fn continue_session(pool: &SqlitePool, installation: &str, employee: &str, source: &str, id: &str) -> Result<EmployeeChatSession> {
     let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE chat_sessions SET archived_at=COALESCE(archived_at, datetime('now')) WHERE installation_id=? AND employee_id=? AND archived_at IS NULL")
+        .bind(installation).bind(employee).execute(&mut *tx).await?;
     let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=? AND installation_id=? AND employee_id=?)")
         .bind(source).bind(installation).bind(employee).fetch_one(&mut *tx).await?;
     if exists != 1 { return Err(TinaError::Unauthorized("sessão de origem não pertence a este funcionário".into())); }
-    sqlx::query("UPDATE chat_sessions SET archived_at=COALESCE(archived_at, datetime('now')) WHERE installation_id=? AND employee_id=? AND archived_at IS NULL")
-        .bind(installation).bind(employee).execute(&mut *tx).await?;
     let source_title: String = sqlx::query_scalar("SELECT title FROM chat_sessions WHERE id=? AND installation_id=? AND employee_id=?")
         .bind(source).bind(installation).bind(employee).fetch_one(&mut *tx).await?;
     let title = format!("Continuação: {}", source_title.chars().take(105).collect::<String>());
@@ -139,11 +141,11 @@ pub(crate) async fn continue_session(pool: &SqlitePool, installation: &str, empl
 /// Reabre uma sessão e arquiva qualquer outra ativa, sem tocar nas mensagens.
 pub(crate) async fn reopen_session(pool: &SqlitePool, installation: &str, employee: &str, session: &str) -> Result<EmployeeChatSession> {
     let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE chat_sessions SET archived_at=COALESCE(archived_at, datetime('now')) WHERE installation_id=? AND employee_id=? AND archived_at IS NULL AND id<>?")
+        .bind(installation).bind(employee).bind(session).execute(&mut *tx).await?;
     let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=? AND installation_id=? AND employee_id=?)")
         .bind(session).bind(installation).bind(employee).fetch_one(&mut *tx).await?;
     if exists!=1 { return Err(TinaError::Unauthorized("sessão não encontrada para este funcionário".into())); }
-    sqlx::query("UPDATE chat_sessions SET archived_at=COALESCE(archived_at, datetime('now')) WHERE installation_id=? AND employee_id=? AND archived_at IS NULL AND id<>?")
-        .bind(installation).bind(employee).bind(session).execute(&mut *tx).await?;
     sqlx::query("UPDATE chat_sessions SET archived_at=NULL WHERE id=? AND installation_id=? AND employee_id=?")
         .bind(session).bind(installation).bind(employee).execute(&mut *tx).await?;
     let sql = format!("SELECT {SESSION_COLUMNS} FROM chat_sessions WHERE id=? AND installation_id=? AND employee_id=?");

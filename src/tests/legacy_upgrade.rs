@@ -1060,7 +1060,9 @@ async fn migration_043_archives_legacy_duplicates_and_guards_continuations() {
     // A continuação cria uma nova sessão ativa; primeiro arquiva a sessão
     // ativa atual, respeitando o índice parcial de unicidade.
     sqlx::query("UPDATE chat_sessions SET archived_at=datetime('now') WHERE id='session-a-latest'")
-        .execute(db.pool()).await.unwrap();
+        .execute(db.pool())
+        .await
+        .unwrap();
 
     sqlx::query("INSERT INTO chat_sessions(id,installation_id,title,employee_id,continued_from_session_id) VALUES ('session-a-continuation','inst-chat','Continuação','employee-chat-a','session-a-old')")
         .execute(db.pool())

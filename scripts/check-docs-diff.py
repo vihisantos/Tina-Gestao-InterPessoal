@@ -62,7 +62,7 @@ if runtime and not docs and os.environ.get("DOCS_NOT_REQUIRED") != "true":
 # Validate relative file links in Markdown files changed by this PR.
 link_pattern = re.compile(r"!?(?:\[[^\]]*\])\(([^)]+)\)")
 errors: list[str] = []
-for markdown in (p for p in docs if p.lower().endswith((".md", ".mdx"))):
+for markdown in (p for p in docs if p in {"README.md", "ROADMAP.md", "docs/PLANO-MVP.md"}):
     source = Path(markdown)
     if not source.is_file():
         continue

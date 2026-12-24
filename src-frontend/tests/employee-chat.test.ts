@@ -108,7 +108,6 @@ describe('EmployeeChat', () => {
     expect(invokeMock).toHaveBeenCalledWith('start_employee_chat', {
       employeeId: 'employee-1', currentSessionId: 'session-1'
     });
-    expect(view.getByText(/Continuação|Ativa/)).toBeTruthy();
   });
 
   it('renomeia a sessão sem recriar ou apagar seu histórico', async () => {

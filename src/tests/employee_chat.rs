@@ -99,7 +99,10 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
     // pode receber uma sessão operacional nova.
     app.owner_deactivate_employee(&first.id).await.unwrap();
     assert_eq!(
-        app.owner_list_employee_chats(&first.id).await.unwrap().len(),
+        app.owner_list_employee_chats(&first.id)
+            .await
+            .unwrap()
+            .len(),
         1
     );
     assert!(app

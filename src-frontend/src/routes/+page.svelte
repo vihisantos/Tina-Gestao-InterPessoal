@@ -11,6 +11,7 @@
   import PersonnelDirectory from '$lib/components/PersonnelDirectory.svelte';
   import DepartmentProposal from '$lib/components/DepartmentProposal.svelte';
   import OrganizationDirectory from '$lib/components/OrganizationDirectory.svelte';
+  import OrganizationChart from '$lib/components/OrganizationChart.svelte';
   import ToolsDirectory from '$lib/components/ToolsDirectory.svelte';
   import ToolPlanCard from '$lib/components/ToolPlanCard.svelte';
   import PendingSummary from '$lib/components/PendingSummary.svelte';
@@ -75,7 +76,7 @@
   let pendingSend: { sessionId: string; messageId: string; content: string; title: string; creating: boolean } | null = $state(null);
   let retryAvailable = $derived(!!retryMessageId && messages.at(-1)?.id === retryMessageId && messages.at(-1)?.role === 'user');
   let chatLimits = $state<ChatLimits>({ maxUserMessageBytes: 4032 });
-  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'tools'>('chat');
+  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'tools'>('chat');
 
   // Comando Central: métricas agregadas de avaliação da instalação.
   let centralMetrics = $state<PerformanceCentralMetrics | null>(null);
@@ -610,6 +611,7 @@
         <button type="button" class:active={view === 'chat'} aria-current={view === 'chat' ? 'page' : undefined} onclick={() => (view = 'chat')}>Chat</button>
         <button type="button" class:active={view === 'central'} aria-current={view === 'central' ? 'page' : undefined} onclick={openCentral}>Comando Central</button>
         <button type="button" class:active={view === 'organizations'} aria-current={view === 'organizations' ? 'page' : undefined} onclick={() => (view = 'organizations')}>Organizações</button>
+        <button type="button" class:active={view === 'org-chart'} aria-current={view === 'org-chart' ? 'page' : undefined} onclick={() => (view = 'org-chart')}>Organograma</button>
         <button type="button" class:active={view === 'tools'} aria-current={view === 'tools' ? 'page' : undefined} onclick={() => (view = 'tools')}>Tools</button>
         <button type="button" class:active={view === 'pessoal'} aria-current={view === 'pessoal' ? 'page' : undefined} onclick={() => (view = 'pessoal')}>Pessoal</button>
       </nav>
@@ -812,6 +814,8 @@
         </section>
       {:else if view === 'organizations'}
         <OrganizationDirectory />
+      {:else if view === 'org-chart'}
+        <OrganizationChart />
       {:else if view === 'tools'}
         <ToolsDirectory />
       {:else}

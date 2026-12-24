@@ -4,6 +4,24 @@ ALTER TABLE chat_sessions ADD COLUMN archived_at TEXT;
 ALTER TABLE chat_sessions ADD COLUMN continued_from_session_id TEXT
     REFERENCES chat_sessions(id) ON DELETE RESTRICT;
 
+-- Normaliza instalações já existentes: mantém ativa apenas a sessão mais recente
+-- de cada funcionário; as demais continuam integralmente consultáveis.
+WITH ranked AS (
+    SELECT id, ROW_NUMBER() OVER (
+        PARTITION BY installation_id, employee_id
+        ORDER BY updated_at DESC, id DESC
+    ) AS position
+    FROM chat_sessions
+    WHERE employee_id IS NOT NULL AND archived_at IS NULL
+)
+UPDATE chat_sessions
+SET archived_at = COALESCE(archived_at, datetime('now'))
+WHERE id IN (SELECT id FROM ranked WHERE position > 1);
+
+CREATE UNIQUE INDEX idx_chat_sessions_one_active_employee
+    ON chat_sessions(installation_id, employee_id)
+    WHERE employee_id IS NOT NULL AND archived_at IS NULL;
+
 CREATE INDEX idx_chat_sessions_employee_lifecycle
     ON chat_sessions(installation_id, employee_id, archived_at, updated_at DESC)
     WHERE employee_id IS NOT NULL;

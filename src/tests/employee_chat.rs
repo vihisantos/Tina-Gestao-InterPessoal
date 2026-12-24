@@ -11,10 +11,7 @@ fn cleanup(path: &Path) {
 
 #[tokio::test]
 async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat() {
-    let path = std::env::temp_dir().join(format!(
-        "tina-employee-chat-{}.db",
-        uuid::Uuid::new_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("tina-employee-chat-{}.db", uuid::Uuid::new_v4()));
     let app = TinaApp::initialize_at(&path, "employee-chat-install", "employee-chat-owner")
         .await
         .unwrap();
@@ -57,7 +54,10 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
     .unwrap();
 
     assert_eq!(
-        app.owner_list_employee_chats(&first.id).await.unwrap().len(),
+        app.owner_list_employee_chats(&first.id)
+            .await
+            .unwrap()
+            .len(),
         1
     );
     assert!(app
@@ -79,23 +79,20 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
         .await
         .is_err());
 
-    let central_employee_id: Option<String> = sqlx::query_scalar(
-        "SELECT employee_id FROM chat_sessions WHERE id = ?",
-    )
-    .bind(&central.id)
-    .fetch_one(app.database().pool())
-    .await
-    .unwrap();
+    let central_employee_id: Option<String> =
+        sqlx::query_scalar("SELECT employee_id FROM chat_sessions WHERE id = ?")
+            .bind(&central.id)
+            .fetch_one(app.database().pool())
+            .await
+            .unwrap();
     assert_eq!(central_employee_id, None, "chat central permanece separado");
 
     // A identidade da sessão é imutável até por SQL direto.
-    let reassignment = sqlx::query(
-        "UPDATE chat_sessions SET employee_id = ? WHERE id = ?",
-    )
-    .bind(&second.id)
-    .bind(&first_session.id)
-    .execute(app.database().pool())
-    .await;
+    let reassignment = sqlx::query("UPDATE chat_sessions SET employee_id = ? WHERE id = ?")
+        .bind(&second.id)
+        .bind(&first_session.id)
+        .execute(app.database().pool())
+        .await;
     assert!(reassignment.is_err());
 
     // Funcionário inativo mantém acesso histórico do proprietário, mas não
@@ -133,14 +130,10 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
 
 #[tokio::test]
 async fn employee_chat_creation_rejects_an_employee_from_another_installation() {
-    let path_a = std::env::temp_dir().join(format!(
-        "tina-employee-chat-a-{}.db",
-        uuid::Uuid::new_v4()
-    ));
-    let path_b = std::env::temp_dir().join(format!(
-        "tina-employee-chat-b-{}.db",
-        uuid::Uuid::new_v4()
-    ));
+    let path_a =
+        std::env::temp_dir().join(format!("tina-employee-chat-a-{}.db", uuid::Uuid::new_v4()));
+    let path_b =
+        std::env::temp_dir().join(format!("tina-employee-chat-b-{}.db", uuid::Uuid::new_v4()));
 
     let app_a = TinaApp::initialize_at(&path_a, "employee-chat-a", "owner-a")
         .await

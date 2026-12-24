@@ -626,6 +626,7 @@ fn main() {
             commands::rename_employee_chat,
             commands::employee_chat_history,
             commands::employee_chat_append,
+            commands::employee_chat_append_reply,
             chat_list,
             chat_history,
             chat_rename,

@@ -232,7 +232,7 @@
   </header>
   {#if selectedSessionId}
     {@const selected = sessions.find((s) => s.id === selectedSessionId)}
-    <div class="session-meta"><span>{selected?.archivedAt ? "Arquivada" : "Ativa"} · Última atividade: {selected?.updatedAt}</span>
+    <div class="session-meta"><span>{selected?.archivedAt ? "Arquivada" : "Ativa"} · Criada: {selected?.createdAt} · Última atividade: {selected?.updatedAt}</span>
       {#if selected?.continuedFromSessionId}<span>Continuação da sessão {selected.continuedFromSessionId}</span>{/if}
       <div class="session-tools">
         {#if editingTitle}<input aria-label="Título da sessão" bind:value={titleDraft} maxlength="120" /><button type="button" onclick={renameSelected}>Salvar</button><button type="button" onclick={() => editingTitle = false}>Cancelar</button>

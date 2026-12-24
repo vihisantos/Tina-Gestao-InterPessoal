@@ -173,10 +173,8 @@
         requireReview: false,
         requiredSkillIds: []
       });
-      if (current !== epoch) return;
-
       if (outcome.status === 'awaitingReview') {
-        notice = 'A resposta ficou aguardando revisão na tela de Supervisão.';
+        if (current === epoch) notice = 'A resposta ficou aguardando revisão na tela de Supervisão.';
         return;
       }
 
@@ -186,8 +184,7 @@
         messageId: crypto.randomUUID(),
         content: outcome.run.answer
       });
-      if (current !== epoch) return;
-      messages = [...messages, reply];
+      if (current === epoch) messages = [...messages, reply];
     } catch (cause) {
       if (current === epoch) {
         error = `A mensagem foi mantida no histórico, mas a resposta não foi concluída: ${friendlyError(cause)}`;

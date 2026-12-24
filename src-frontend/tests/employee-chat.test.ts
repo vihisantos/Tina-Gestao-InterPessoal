@@ -44,7 +44,7 @@ describe('EmployeeChat', () => {
     const view = render(EmployeeChat, {
       props: { employeeId: 'employee-1', employeeName: 'Ana', active: true }
     });
-    await waitFor(() => expect(view.getByRole('combobox').value).toBe('session-1'));
+    await waitFor(() => expect((view.getByRole('combobox') as HTMLSelectElement).value).toBe('session-1'));
 
     await fireEvent.input(view.getByPlaceholderText('Enviar mensagem para Ana…'), {
       target: { value: 'Revise este contrato.' }

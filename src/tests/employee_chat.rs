@@ -58,28 +58,63 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
     .await
     .unwrap();
 
-    let renamed = app.owner_rename_employee_chat(&first.id, &first_session.id, "Atendimento jurídico").await.unwrap();
+    let renamed = app
+        .owner_rename_employee_chat(&first.id, &first_session.id, "Atendimento jurídico")
+        .await
+        .unwrap();
     assert_eq!(renamed.title, "Atendimento jurídico");
 
-    let continuation = app.owner_continue_employee_chat(&first.id, &first_session.id).await.unwrap();
+    let continuation = app
+        .owner_continue_employee_chat(&first.id, &first_session.id)
+        .await
+        .unwrap();
     assert_eq!(continuation.continued_from_session_id.as_deref(), Some(first_session.id.as_str()));
     assert!(continuation.archived_at.is_none());
-    let source_after_continue = app.owner_list_employee_chats(&first.id).await.unwrap()
-        .into_iter().find(|row| row.id == first_session.id).unwrap();
+    let source_after_continue = app
+        .owner_list_employee_chats(&first.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == first_session.id)
+        .unwrap();
     assert!(source_after_continue.archived_at.is_some());
-    let preserved = app.owner_employee_chat_messages(&first.id, &first_session.id).await.unwrap();
+    let preserved = app
+        .owner_employee_chat_messages(&first.id, &first_session.id)
+        .await
+        .unwrap();
     assert_eq!(preserved.len(), 1, "arquivar/continuar preserva mensagens");
-    assert!(app.owner_append_employee_chat_message(
-        &first.id, &first_session.id, &uuid::Uuid::new_v4().to_string(), "não deve gravar"
-    ).await.is_err(), "sessão arquivada não aceita novas mensagens");
+    assert!(
+        app.owner_append_employee_chat_message(
+            &first.id,
+            &first_session.id,
+            &uuid::Uuid::new_v4().to_string(),
+            "não deve gravar",
+        )
+        .await
+        .is_err(),
+        "sessão arquivada não aceita novas mensagens"
+    );
 
-    let reopened = app.owner_reopen_employee_chat(&first.id, &first_session.id).await.unwrap();
+    let reopened = app
+        .owner_reopen_employee_chat(&first.id, &first_session.id)
+        .await
+        .unwrap();
     assert!(reopened.archived_at.is_none());
-    let continuation_after_reopen = app.owner_list_employee_chats(&first.id).await.unwrap()
-        .into_iter().find(|row| row.id == continuation.id).unwrap();
-    assert!(continuation_after_reopen.archived_at.is_some(), "reabrir arquiva a sessão ativa anterior");
+    let continuation_after_reopen = app
+        .owner_list_employee_chats(&first.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == continuation.id)
+        .unwrap();
+    assert!(
+        continuation_after_reopen.archived_at.is_some(),
+        "reabrir arquiva a sessão ativa anterior"
+    );
 
-    app.owner_archive_employee_chat(&first.id, &first_session.id).await.unwrap();
+    app.owner_archive_employee_chat(&first.id, &first_session.id)
+        .await
+        .unwrap();
     assert_eq!(
         app.owner_list_employee_chats(&first.id)
             .await
@@ -202,24 +237,54 @@ async fn employee_chat_creation_rejects_an_employee_from_another_installation() 
 
 #[tokio::test]
 async fn concurrent_new_chats_leave_exactly_one_active_session() {
-    let path = std::env::temp_dir().join(format!("tina-employee-chat-race-{}.db", uuid::Uuid::new_v4()));
-    let app = TinaApp::initialize_at(&path, "employee-chat-race", "employee-chat-race-owner").await.unwrap();
+    let path =
+        std::env::temp_dir().join(format!("tina-employee-chat-race-{}.db", uuid::Uuid::new_v4()));
+    let app = TinaApp::initialize_at(&path, "employee-chat-race", "employee-chat-race-owner")
+        .await
+        .unwrap();
     app.unlock_owner_for_test().unwrap();
-    let company = app.owner_create_company("Empresa concorrência").await.unwrap();
-    let department = app.owner_create_department(&company.id, "RACE", "Departamento", None).await.unwrap();
-    let position = app.owner_create_position(&department.id, "Analista", 1, 100, None).await.unwrap();
-    let employee = app.owner_create_employee(&position.id, "Funcionário concorrência", None, None).await.unwrap();
-    let initial = app.owner_create_employee_chat(&employee.id, "Inicial").await.unwrap();
+    let company = app
+        .owner_create_company("Empresa concorrência")
+        .await
+        .unwrap();
+    let department = app
+        .owner_create_department(&company.id, "RACE", "Departamento", None)
+        .await
+        .unwrap();
+    let position = app
+        .owner_create_position(&department.id, "Analista", 1, 100, None)
+        .await
+        .unwrap();
+    let employee = app
+        .owner_create_employee(&position.id, "Funcionário concorrência", None, None)
+        .await
+        .unwrap();
+    let initial = app
+        .owner_create_employee_chat(&employee.id, "Inicial")
+        .await
+        .unwrap();
 
     let (first, second) = tokio::join!(
         app.owner_start_employee_chat(&employee.id, Some(&initial.id)),
         app.owner_start_employee_chat(&employee.id, Some(&initial.id))
     );
-    assert!(first.is_ok() || second.is_ok(), "ao menos uma transição deve concluir");
+    assert!(
+        first.is_ok() || second.is_ok(),
+        "ao menos uma transição deve concluir"
+    );
     let active: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM chat_sessions WHERE installation_id=? AND employee_id=? AND archived_at IS NULL"
-    ).bind("employee-chat-race").bind(&employee.id).fetch_one(app.database().pool()).await.unwrap();
-    assert_eq!(active, 1, "o índice e as transações impedem sessões ativas duplicadas");
+        "SELECT COUNT(*) FROM chat_sessions
+         WHERE installation_id=? AND employee_id=? AND archived_at IS NULL",
+    )
+    .bind("employee-chat-race")
+    .bind(&employee.id)
+    .fetch_one(app.database().pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        active, 1,
+        "o índice e as transações impedem sessões ativas duplicadas"
+    );
 
     drop(app);
     cleanup(&path);

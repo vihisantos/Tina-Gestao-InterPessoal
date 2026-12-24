@@ -985,3 +985,100 @@ async fn gap_fill_from_main_journal_applies_pilha_b_and_034() {
     integrity_ok(&path).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[tokio::test]
+async fn migration_043_archives_legacy_duplicates_and_guards_continuations() {
+    let dir = tmp("employee-chat-lifecycle");
+    let path = dir.join("tina.db");
+    {
+        let pool = raw_pool(&path).await;
+        migrator_through(42).run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO installations(id,name,root_path,version,owner_uuid) VALUES ('inst-chat','Chat','/tmp/chat','0.1.0','owner-chat')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO companies(id,installation_id,name,kind) VALUES ('company-chat','inst-chat','Empresa Chat','business')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO departments(id,company_id,name,code) VALUES ('dept-chat','company-chat','Departamento','CHAT')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO positions(id,department_id,name) VALUES ('position-chat','dept-chat','Analista')")
+            .execute(&pool).await.unwrap();
+        for employee in ["employee-chat-a", "employee-chat-b"] {
+            sqlx::query("INSERT INTO employees(id,position_id,name,model_config) VALUES (?, 'position-chat', ?, '{}')")
+                .bind(employee)
+                .bind(employee)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for (id, employee, updated_at) in [
+            ("session-a-old", "employee-chat-a", "2026-01-01 10:00:00"),
+            ("session-a-latest", "employee-chat-a", "2026-01-02 10:00:00"),
+            ("session-b-old", "employee-chat-b", "2026-01-01 10:00:00"),
+            ("session-b-latest", "employee-chat-b", "2026-01-02 10:00:00"),
+        ] {
+            sqlx::query("INSERT INTO chat_sessions(id,installation_id,title,employee_id,updated_at) VALUES (?, 'inst-chat', ?, ?, ?)")
+                .bind(id)
+                .bind(id)
+                .bind(employee)
+                .bind(updated_at)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO chat_messages(id,session_id,installation_id,role,content) VALUES (?, ?, 'inst-chat', 'user', 'histórico preservado')")
+                .bind(format!("message-{id}"))
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    for (employee, expected_archived, expected_active) in [
+        ("employee-chat-a", 1_i64, 1_i64),
+        ("employee-chat-b", 1_i64, 1_i64),
+    ] {
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT
+                SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END),
+                SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END)
+             FROM chat_sessions WHERE installation_id='inst-chat' AND employee_id=?",
+        )
+        .bind(employee)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(counts, (expected_archived, expected_active));
+    }
+    let preserved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_messages WHERE installation_id='inst-chat'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(preserved, 4, "migration não remove mensagens antigas");
+
+    sqlx::query("INSERT INTO chat_sessions(id,installation_id,title,employee_id,continued_from_session_id) VALUES ('session-a-continuation','inst-chat','Continuação','employee-chat-a','session-a-old')")
+        .execute(db.pool()).await.unwrap();
+
+    assert!(
+        sqlx::query("INSERT INTO chat_sessions(id,installation_id,title,employee_id,continued_from_session_id) VALUES ('session-cross-scope','inst-chat','Inválida','employee-chat-a','session-b-old')")
+            .execute(db.pool()).await.is_err(),
+        "continuação não pode apontar para sessão de outro funcionário"
+    );
+    assert!(
+        sqlx::query("UPDATE chat_sessions SET continued_from_session_id='session-a-latest' WHERE id='session-a-continuation'")
+            .execute(db.pool()).await.is_err(),
+        "referência de continuação é imutável"
+    );
+    assert!(
+        sqlx::query("INSERT INTO chat_sessions(id,installation_id,title,employee_id) VALUES ('session-duplicate-active','inst-chat','Duplicada','employee-chat-a')")
+            .execute(db.pool()).await.is_err(),
+        "índice parcial impede duas sessões ativas para o mesmo funcionário"
+    );
+
+    drop(db);
+    integrity_ok(&path).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

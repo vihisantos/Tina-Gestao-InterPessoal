@@ -39,7 +39,9 @@ fn validate_title(title: &str) -> Result<String> {
 
 fn validate_id(id: &str) -> Result<()> {
     if Uuid::parse_str(id).is_err() {
-        return Err(TinaError::Validation("identificador de sessão inválido".into()));
+        return Err(TinaError::Validation(
+            "identificador de sessão inválido".into(),
+        ));
     }
     Ok(())
 }
@@ -224,10 +226,7 @@ pub(crate) async fn append_message(
     } else {
         100_000
     };
-    if !matches!(role, "user" | "assistant")
-        || content.trim().is_empty()
-        || content.len() > limit
-    {
+    if !matches!(role, "user" | "assistant") || content.trim().is_empty() || content.len() > limit {
         return Err(TinaError::Validation(
             "mensagem inválida ou extensa demais".into(),
         ));
@@ -313,12 +312,8 @@ impl TinaApp {
     ) -> Result<Vec<EmployeeChatSession>> {
         self.require_owner(Operation::Read)?;
         let db = self.owner_database(Operation::Read)?;
-        let sessions = list_sessions(
-            db.pool(),
-            &self.config().installation_id,
-            employee_id,
-        )
-        .await?;
+        let sessions =
+            list_sessions(db.pool(), &self.config().installation_id, employee_id).await?;
         self.require_owner(Operation::Read)?;
         Ok(sessions)
     }

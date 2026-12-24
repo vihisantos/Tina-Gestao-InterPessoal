@@ -127,7 +127,7 @@
   }
 
   async function lifecycle(command: 'archive_employee_chat' | 'reopen_employee_chat' | 'continue_employee_chat') {
-    if (!selectedSessionId || busy || loading || !active) return;
+    if (!selectedSessionId || busy || loading || (command !== 'archive_employee_chat' && !active)) return;
     const current = ++epoch; loading = true; error = '';
     try {
       const oldId = selectedSessionId;
@@ -238,7 +238,7 @@
         {#if editingTitle}<input aria-label="Título da sessão" bind:value={titleDraft} maxlength="120" /><button type="button" onclick={renameSelected}>Salvar</button><button type="button" onclick={() => editingTitle = false}>Cancelar</button>
         {:else}<button type="button" onclick={() => { titleDraft = selected?.title ?? ""; editingTitle = true; }}>Renomear</button>{/if}
         {#if selected?.archivedAt}<button type="button" onclick={() => lifecycle("reopen_employee_chat")} disabled={!active}>Reabrir</button><button type="button" onclick={() => lifecycle("continue_employee_chat")} disabled={!active}>Continuar conversa</button>
-        {:else}<button type="button" onclick={() => lifecycle("archive_employee_chat")}>Arquivar</button>{/if}
+        {:else}<button type="button" onclick={() => lifecycle("archive_employee_chat")} disabled={loading || busy}>Arquivar</button>{/if}
       </div>
     </div>
   {/if}

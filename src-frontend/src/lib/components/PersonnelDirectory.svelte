@@ -4,6 +4,7 @@
   import EmployeeSpace from './EmployeeSpace.svelte';
   import EmployeeProfile from './EmployeeProfile.svelte';
   import EmployeeRun from './EmployeeRun.svelte';
+  import EmployeeChat from './EmployeeChat.svelte';
   import type { EmployeeDirectoryEntry } from '../personnel';
 
   let employees = $state<EmployeeDirectoryEntry[]>([]);
@@ -43,7 +44,10 @@
   <EmployeeProfile name={selected.name} position={selected.position} department={selected.department}
     company={selected.company} active={selected.active} supervisor={selected.supervisor ?? undefined}
     responsibilities={selected.responsibilities ?? undefined} />
-  {#if selected.active}{#key selected.id}<EmployeeRun employeeId={selected.id} companyId={selected.companyId} departmentId={selected.departmentId} positionId={selected.positionId} />{/key}{/if}
+  {#key selected.id}
+    <EmployeeChat employeeId={selected.id} employeeName={selected.name} active={selected.active} />
+    {#if selected.active}<EmployeeRun employeeId={selected.id} companyId={selected.companyId} departmentId={selected.departmentId} positionId={selected.positionId} />{/if}
+  {/key}
 {:else}
   <EmployeeSpace {employees} {loading} {error} onopen={id => (selectedId = id)} />
 {/if}

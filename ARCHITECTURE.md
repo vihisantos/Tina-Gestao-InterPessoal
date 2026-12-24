@@ -5,6 +5,8 @@
 
 ---
 
+> **Nota de atualização — 24/12/2026:** este documento nasceu como fundação arquitetural em novembro de 2026 e contém propostas históricas que já não representam decisões vigentes (por exemplo, servidor HTTP/WebSocket próprio e roteamento dinâmico de modelos). Para o estado implementado, consulte [README.md](README.md) e [ROADMAP.md](ROADMAP.md). A aplicação atual usa Tauri 2 como fronteira desktop/IPC, núcleo Rust e frontend SvelteKit; não há servidor HTTP/WebSocket próprio no fluxo normal. O modelo NVIDIA é aprovado por perfil/cargo, conforme [decisão registrada na issue #22](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/22). Não use diagramas ou propostas antigas deste documento como evidência de funcionalidade implementada.
+
 ## 1. Visão Geral
 
 A Tina é uma plataforma de inteligência pessoal e operacional que atua como **inteligência central** e **chefe das assistentes**. Ela é projetada para ser uma arquitetura modular, expansível e independente, capaz de acompanhar toda a vida do usuário e administrar organizações, empresas, departamentos, equipes e agentes especializados.
@@ -544,3 +546,37 @@ WHERE d.company_id = ?;
 ---
 
 *Documento revisado com base nas correções solicitadas pelo proprietário. A arquitetura mantém-se modular e expansível, com foco em local-first operation e segurança robusta.*
+
+---
+
+## Estado arquitetural observado em 24/12/2026
+
+Esta seção complementa a fundação histórica acima e prevalece quando houver divergência sobre o sistema atualmente compilado.
+
+```text
+Tina Desktop
+├── Frontend SvelteKit
+│   └── invoke / events
+├── Tauri 2
+│   └── comandos IPC e ciclo de vida desktop
+├── Núcleo Rust (crate tina)
+│   ├── domínio e autorização
+│   ├── runtime de funcionários e tarefas
+│   ├── cliente NVIDIA NIM
+│   └── persistência SQLx
+└── Dados locais
+    ├── SQLite e migrations
+    └── cofre de credenciais do Windows
+```
+
+### Regras atuais de implementação
+
+- O frontend apresenta estado; operações sensíveis, validação de escopo e autorização pertencem ao backend Rust.
+- O proprietário é resolvido/autorizado no backend. IDs enviados pela interface não são prova de autorização.
+- Funcionários possuem contexto, competências, ferramentas e modelo aprovados conforme o cargo; não herdam privilégios do proprietário.
+- A hierarquia encaminha impedimentos e delegações, mas o proprietário mantém acesso direto a qualquer funcionário.
+- NVIDIA NIM é serviço externo de inferência; persistência e estado operacional permanecem locais.
+- Execuções não devem ser anunciadas como contínuas quando a Tina/PC está desligada. Estado persistido deve ser retomado apenas conforme regras de segurança e idempotência.
+- A Tina Cloud não faz parte do runtime atual; sua fundação é acompanhada separadamente pela issue #154.
+
+A implementação deve ser verificada nos manifests, código e testes da revisão em análise. Este texto não substitui inspeção do código nem os critérios de aceite das issues.

@@ -1,7 +1,9 @@
 # TECHNOLOGY_DECISIONS.md
 
 **Versão:** 1.0.0 (2026-11-17)  
-**Status:** Decisões técnicas para Fase 0  
+**Status:** Registro histórico de decisões iniciais — revisar contra decisões vigentes  
+
+> **Atualização — 24/12/2026:** este documento registra alternativas e decisões preliminares de novembro de 2026. Alguns itens foram superados pela implementação e por decisões posteriores do proprietário. Em particular, não implementar model router dinâmico, troca de modelo por complexidade ou múltiplos provedores como padrão; os modelos NVIDIA são aprovados por perfil/cargo ([issue #22](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/22)). O runtime desktop atual é Tauri 2 + SvelteKit + Rust/SQLite; confirme dependências reais em `Cargo.toml`, `src-tauri/Cargo.toml` e `package.json`. Este arquivo não deve ser tratado isoladamente como especificação atual.
 
 ---
 

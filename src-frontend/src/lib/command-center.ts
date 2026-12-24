@@ -20,7 +20,7 @@ export function buildOrganizationOverview(
     for (const snapshot of snapshots) snapshotsByEmployee.set(snapshot.employeeId, snapshot);
   }
 
-  return companies.map((company, index) => {
+  return companies.map(company => {
     const members = employees.filter(employee => employee.companyId === company.id);
     const leaders = members.filter(employee => !employee.supervisor);
     const snapshots = members.map(employee => snapshotsByEmployee.get(employee.id)).filter(
@@ -33,7 +33,7 @@ export function buildOrganizationOverview(
         : 'Não identificado';
     const hasMissingState = snapshots.length !== members.length;
     const hasAttentionState = snapshots.some(snapshot =>
-      ['awaiting_approval', 'suspended', 'terminated'].includes(snapshot.state)
+      ['awaiting_approval', 'suspended'].includes(snapshot.state)
     );
     const status: OrganizationOverview['status'] =
       company.status === 'suspended' ? 'Crítico'

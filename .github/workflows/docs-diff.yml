@@ -1,0 +1,44 @@
+name: docs-diff
+
+on:
+  pull_request:
+    branches: ['**']
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-diff-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  documentation-diff:
+    name: Documentation diff and links
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set documentation policy
+        id: policy
+        shell: bash
+        env:
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          if echo "$PR_LABELS" | grep -q '"docs-not-required"'; then
+            echo "docs_not_required=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs_not_required=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check runtime-to-documentation diff and local links
+        env:
+          DOCS_DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+          DOCS_DIFF_HEAD: ${{ github.event.pull_request.head.sha }}
+          DOCS_NOT_REQUIRED: ${{ steps.policy.outputs.docs_not_required }}
+        run: python3 scripts/check-docs-diff.py

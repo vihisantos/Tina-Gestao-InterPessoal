@@ -613,7 +613,7 @@ async fn upgrade_to_035_repairs_damage_from_pre_035_holes() {
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(versions, (1..=32).chain(34..=42).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=32).chain(34..=43).collect::<Vec<_>>());
     let pendentes: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM chat_department_proposals WHERE session_id='S1' AND lifecycle_status='pending') + (SELECT COUNT(*) FROM chat_organization_proposals WHERE session_id='S1' AND lifecycle_status='pending')",
     )

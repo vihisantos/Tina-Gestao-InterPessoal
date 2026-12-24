@@ -24,6 +24,7 @@ use crate::orchestration::plan::PlanCard;
 pub mod config;
 pub mod core;
 pub mod error;
+
 /// Sessões persistentes de chat por identidade de funcionário.
 pub mod employee_chat;
 

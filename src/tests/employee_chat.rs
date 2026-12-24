@@ -41,8 +41,10 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
         .await
         .unwrap();
     app.lock_owner().unwrap();
-    assert!(app.owner_list_employee_chats(&first.id).await.is_err(),
-        "consultar sessões exige autenticação do proprietário");
+    assert!(
+        app.owner_list_employee_chats(&first.id).await.is_err(),
+        "consultar sessões exige autenticação do proprietário"
+    );
     app.unlock_owner_for_test().unwrap();
 
     assert_eq!(first_session.employee_id, first.id);
@@ -68,7 +70,10 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
         .owner_continue_employee_chat(&first.id, &first_session.id)
         .await
         .unwrap();
-    assert_eq!(continuation.continued_from_session_id.as_deref(), Some(first_session.id.as_str()));
+    assert_eq!(
+        continuation.continued_from_session_id.as_deref(),
+        Some(first_session.id.as_str())
+    );
     assert!(continuation.archived_at.is_none());
     let source_after_continue = app
         .owner_list_employee_chats(&first.id)
@@ -234,11 +239,12 @@ async fn employee_chat_creation_rejects_an_employee_from_another_installation() 
     cleanup(&path_b);
 }
 
-
 #[tokio::test]
 async fn concurrent_new_chats_leave_exactly_one_active_session() {
-    let path =
-        std::env::temp_dir().join(format!("tina-employee-chat-race-{}.db", uuid::Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!(
+        "tina-employee-chat-race-{}.db",
+        uuid::Uuid::new_v4()
+    ));
     let app = TinaApp::initialize_at(&path, "employee-chat-race", "employee-chat-race-owner")
         .await
         .unwrap();

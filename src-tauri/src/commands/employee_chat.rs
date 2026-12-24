@@ -69,3 +69,18 @@ pub async fn employee_chat_append(
         .await
         .map_err(|error| error.ipc_message("chat do funcionário"))
 }
+
+/// Persiste a resposta final do funcionário na sessão individual.
+#[tauri::command]
+pub async fn employee_chat_append_reply(
+    state: State<'_, TinaApp>,
+    employee_id: String,
+    session_id: String,
+    message_id: String,
+    content: String,
+) -> Result<ChatMessage, String> {
+    state
+        .owner_append_employee_chat_reply(&employee_id, &session_id, &message_id, &content)
+        .await
+        .map_err(|error| error.ipc_message("chat do funcionário"))
+}

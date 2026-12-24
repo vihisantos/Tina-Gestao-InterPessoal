@@ -201,6 +201,8 @@ incorporadas, limitando o `Migrator` até a versão desejada. Os testes cobrem:
 - backfill da 020 em múltiplas sessões sem elo `superseded_by` entre sessões;
 - forward-fix 034 reparando os elos quebrados gravados pela 020 original
   (NULL e elos cruzados) e barrando novos elos inválidos por gatilho;
+- migration 043 arquivando sessões ativas excedentes por funcionário, mantendo
+  mensagens e referências, e instalando a unicidade de sessão ativa;
 - gap-fill a partir do journal da main (001–012 + 022–031) aplicando
   013–021, 032 e 034–043 abaixo do máximo já aplicado, preservando os dados;
 - divergência apenas LF/CRLF: startup falha sem tocar no banco; a ferramenta

@@ -66,6 +66,7 @@
     sessions = [];
     selectedSessionId = '';
     messages = [];
+    continuationContext = [];
     try {
       let rows = await invoke<EmployeeChatSession[]>('list_employee_chats', {
         employeeId: employee
@@ -100,6 +101,7 @@
     const current = ++epoch;
     selectedSessionId = sessionId;
     messages = [];
+    continuationContext = [];
     error = '';
     notice = '';
     loading = true;

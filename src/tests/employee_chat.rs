@@ -170,7 +170,8 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
             .await
             .unwrap()
             .len(),
-        1
+        2,
+        "desativar o funcionário preserva todas as sessões, inclusive arquivadas"
     );
     assert!(app
         .owner_create_employee_chat(&first.id, "Nova sessão")

@@ -15,6 +15,7 @@
   import ToolPlanCard from '$lib/components/ToolPlanCard.svelte';
   import PendingSummary from '$lib/components/PendingSummary.svelte';
   import { chatPendingSummary, type ChatPendingSummary } from '$lib/chat/pending';
+  import { buildOrganizationOverview, type OrganizationOverview } from '$lib/command-center';
   import {
     OUTCOME_LABELS,
     performanceCentralMetrics,
@@ -84,12 +85,25 @@
   // Comando Central: quadro de supervisão da equipe (issue #158).
   let supervisionMetrics = $state<SupervisionCentralMetrics | null>(null);
   let supervisionError = $state('');
+  let organizationOverview = $state<OrganizationOverview[]>([]);
+  let organizationOverviewError = $state('');
 
   async function loadCentral() {
     if (!ownerStatus?.unlocked || centralLoading) return;
     centralLoading = true;
     centralError = '';
     supervisionError = '';
+    organizationOverviewError = '';
+    try {
+      const companies = await invoke<{ id: string; name: string; status: string }[]>('list_companies');
+      const employees = await invoke<import('$lib/personnel').EmployeeDirectoryEntry[]>('list_employee_directory');
+      const snapshots = await Promise.all(companies.map(company =>
+        invoke<import('$lib/supervision').OperationalSnapshot[]>('list_company_operational_states', { companyId: company.id })
+      ));
+      organizationOverview = buildOrganizationOverview(companies, employees, snapshots);
+    } catch (cause) {
+      organizationOverviewError = String(cause);
+    }
     try {
       centralMetrics = await performanceCentralMetrics();
     } catch (cause) {
@@ -647,6 +661,31 @@
       </section>
       {:else if view === 'central'}
         <section class="central-shell" aria-label="Comando Central">
+          <Card title="Organizações e diretores">
+            <p class="detail">Visão por organização, com responsáveis identificados pela hierarquia persistida e estado operacional registrado. Nenhum status ou horário é estimado.</p>
+            {#if centralLoading && organizationOverview.length === 0}
+              <p class="detail">Carregando organizações…</p>
+            {:else if organizationOverviewError}
+              <p class="error" role="alert">Não foi possível carregar as organizações: {organizationOverviewError}</p>
+              <Button onclick={() => void loadCentral()}>Tentar novamente</Button>
+            {:else if organizationOverview.length === 0}
+              <p class="detail">Nenhuma organização cadastrada nesta instalação.</p>
+            {:else}
+              <div class="organization-overview" role="table" aria-label="Resumo das organizações">
+                <div class="organization-overview-row organization-overview-header" role="row">
+                  <span role="columnheader">Organização</span><span role="columnheader">Diretor IA</span><span role="columnheader">Status</span><span role="columnheader">Última atualização</span>
+                </div>
+                {#each organizationOverview as organization (organization.id)}
+                  <div class="organization-overview-row" role="row">
+                    <strong role="cell">{organization.name}</strong>
+                    <span role="cell">{organization.director}</span>
+                    <span role="cell">{organization.status}</span>
+                    <span role="cell">{organization.lastUpdated ? formatInstant(organization.lastUpdated) : 'Sem registro'}</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </Card>
           <Card title="Avaliações profissionais">
             {#snippet badge()}
               <Badge tone={centralMetrics && centralMetrics.draftsPending > 0 ? 'ok' : 'default'}>
@@ -837,6 +876,9 @@
   .chat-shell button, .chat-shell input { padding: .65rem; border: 1px solid var(--tina-border); border-radius: 8px; font: inherit; }
   .pessoal-shell { max-width: 52rem; }
   .central-shell { max-width: 52rem; }
+  .organization-overview { display: grid; gap: 0; margin-top: .75rem; overflow-x: auto; }
+  .organization-overview-row { display: grid; grid-template-columns: minmax(10rem, 1.3fr) minmax(9rem, 1fr) minmax(6rem, .6fr) minmax(11rem, 1fr); gap: .75rem; align-items: center; padding: .75rem .5rem; border-bottom: 1px solid var(--tina-border); min-width: 38rem; font-size: .9rem; }
+  .organization-overview-header { color: var(--tina-text-muted); font-size: .78rem; font-weight: 700; }
   .central-metrics { display: flex; gap: .75rem; flex-wrap: wrap; margin: .75rem 0; }
   .central-metric { display: flex; flex-direction: column; gap: .15rem; min-width: 9rem; padding: .75rem 1rem; border: 1px solid var(--tina-border); border-radius: var(--tina-radius-md); background: var(--tina-surface-tint); }
   .central-value { font-size: 1.5rem; font-weight: 700; color: var(--tina-pink-deep); }

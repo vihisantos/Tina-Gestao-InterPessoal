@@ -1,6 +1,17 @@
 export type OverviewCompany = { id: string; name: string; status: string };
-export type OverviewEmployee = { id: string; name: string; companyId: string; supervisor?: string | null };
-export type OverviewSnapshot = { employeeId: string; state: string; stateSince: string };
+export type OverviewEmployee = {
+  id: string;
+  name: string;
+  companyId: string;
+  active: boolean;
+  supervisor?: string | null;
+};
+export type OverviewSnapshot = {
+  employeeId: string;
+  state: string;
+  cadastralActive: boolean;
+  stateSince: string;
+};
 export type OrganizationOverview = {
   id: string;
   name: string;
@@ -31,14 +42,24 @@ export function buildOrganizationOverview(
       : leaders.length > 1
         ? `Múltiplos responsáveis (${leaders.length})`
         : 'Não identificado';
-    const hasMissingState = snapshots.length !== members.length;
-    const hasAttentionState = snapshots.some(snapshot =>
-      ['awaiting_approval', 'suspended'].includes(snapshot.state)
-    );
+    const hasUnresolvedActiveMember = members.some(employee => {
+      if (!employee.active) return false;
+      const snapshot = snapshotsByEmployee.get(employee.id);
+      return !snapshot
+        || !snapshot.cadastralActive
+        || !['available', 'working', 'terminated'].includes(snapshot.state);
+    });
+    const hasActiveTeam = members.some(employee => {
+      const snapshot = snapshotsByEmployee.get(employee.id);
+      return employee.active
+        && snapshot?.cadastralActive === true
+        && ['available', 'working'].includes(snapshot.state);
+    });
     const status: OrganizationOverview['status'] =
       company.status === 'suspended' ? 'Crítico'
-        : company.status !== 'active' || hasMissingState || hasAttentionState ? 'Atenção'
-          : members.length === 0 ? 'Sem equipe' : 'OK';
+        : company.status !== 'active' ? 'Atenção'
+          : members.length === 0 ? 'Sem equipe'
+            : hasUnresolvedActiveMember || !hasActiveTeam ? 'Atenção' : 'OK';
     const latest = snapshots.map(snapshot => snapshot.stateSince).filter(Boolean).sort().at(-1) ?? null;
     return { id: company.id, name: company.name, director, status, lastUpdated: latest };
   });

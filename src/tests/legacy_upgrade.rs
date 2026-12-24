@@ -986,7 +986,6 @@ async fn gap_fill_from_main_journal_applies_pilha_b_and_034() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[tokio::test]
 async fn migration_043_archives_legacy_duplicates_and_guards_continuations() {
     let dir = tmp("employee-chat-lifecycle");
@@ -1051,12 +1050,11 @@ async fn migration_043_archives_legacy_duplicates_and_guards_continuations() {
         .unwrap();
         assert_eq!(counts, (expected_archived, expected_active));
     }
-    let preserved: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM chat_messages WHERE installation_id='inst-chat'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let preserved: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM chat_messages WHERE installation_id='inst-chat'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(preserved, 4, "migration não remove mensagens antigas");
 
     sqlx::query("INSERT INTO chat_sessions(id,installation_id,title,employee_id,continued_from_session_id) VALUES ('session-a-continuation','inst-chat','Continuação','employee-chat-a','session-a-old')")

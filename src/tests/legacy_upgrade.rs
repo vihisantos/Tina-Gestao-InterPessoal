@@ -927,9 +927,7 @@ async fn gap_fill_from_main_journal_applies_pilha_b_and_034() {
     let path = dir.join("tina.db");
     assert_eq!(
         expected_versions(),
-        (1..=32)
-            .chain(34..=42)
-            .collect::<Vec<_>>(),
+        (1..=32).chain(34..=42).collect::<Vec<_>>(),
         "journal canônico final: 1..=32 + 34..=42, com 033 vaga"
     );
     let seeded: Vec<i64> = (1..=12).chain(22..=31).collect();

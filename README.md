@@ -12,7 +12,7 @@
   <img src="src-tauri/icons/icon.png" alt="Ícone da Tina" width="72" />
 </p>
 
-> **Estado do projeto:** aplicativo desktop em desenvolvimento. O repositório contém o bootstrap funcional em Tauri 2, o frontend SvelteKit e a fundação Rust/SQLite. A agência completa — com organograma operacional, funcionários de IA, planejamento, execução e Comando Central — é a visão de produto em implementação por etapas, não uma funcionalidade que deva ser presumida como pronta.
+> **Estado do projeto (24/12/2026):** alpha técnico avançado em consolidação. A base desktop Tauri 2 + SvelteKit + Rust/SQLite já inclui chat principal com NVIDIA NIM, persistência e componentes do domínio organizacional/runtime de funcionários. Contratação, governança de ferramentas, workflows, navegação completa e Comando Central ainda estão em evolução. Não há instalador Windows de distribuição comprovado nesta revisão; consulte o [estado real](#estado-real-da-implementação) e o [roadmap](ROADMAP.md).
 
 ---
 

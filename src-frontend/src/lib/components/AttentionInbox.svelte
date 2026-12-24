@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { chatPendingSummary, pendingItems, type ChatPendingSummary, EMPTY_PENDING_SUMMARY } from '../chat/pending';
+  import { chatPendingSummary, pendingItems, type ChatPendingSummary } from '../chat/pending';
 
   type Filter = 'all' | 'supervision' | 'chat' | 'reviews' | 'memory';
   let summary = $state<ChatPendingSummary | null>(null);

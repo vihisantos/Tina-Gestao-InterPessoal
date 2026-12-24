@@ -53,12 +53,34 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
     .await
     .unwrap();
 
+    let renamed = app.owner_rename_employee_chat(&first.id, &first_session.id, "Atendimento jurídico").await.unwrap();
+    assert_eq!(renamed.title, "Atendimento jurídico");
+
+    let continuation = app.owner_continue_employee_chat(&first.id, &first_session.id).await.unwrap();
+    assert_eq!(continuation.continued_from_session_id.as_deref(), Some(first_session.id.as_str()));
+    assert!(continuation.archived_at.is_none());
+    let source_after_continue = app.owner_list_employee_chats(&first.id).await.unwrap()
+        .into_iter().find(|row| row.id == first_session.id).unwrap();
+    assert!(source_after_continue.archived_at.is_some());
+    let preserved = app.owner_employee_chat_messages(&first.id, &first_session.id).await.unwrap();
+    assert_eq!(preserved.len(), 1, "arquivar/continuar preserva mensagens");
+    assert!(app.owner_append_employee_chat_message(
+        &first.id, &first_session.id, &uuid::Uuid::new_v4().to_string(), "não deve gravar"
+    ).await.is_err(), "sessão arquivada não aceita novas mensagens");
+
+    let reopened = app.owner_reopen_employee_chat(&first.id, &first_session.id).await.unwrap();
+    assert!(reopened.archived_at.is_none());
+    let continuation_after_reopen = app.owner_list_employee_chats(&first.id).await.unwrap()
+        .into_iter().find(|row| row.id == continuation.id).unwrap();
+    assert!(continuation_after_reopen.archived_at.is_some(), "reabrir arquiva a sessão ativa anterior");
+
+    app.owner_archive_employee_chat(&first.id, &first_session.id).await.unwrap();
     assert_eq!(
         app.owner_list_employee_chats(&first.id)
             .await
             .unwrap()
             .len(),
-        1
+        2
     );
     assert!(app
         .owner_list_employee_chats(&second.id)
@@ -118,8 +140,9 @@ async fn employee_chats_are_isolated_persistent_and_distinct_from_central_chat()
         .unwrap();
     reopened.unlock_owner_for_test().unwrap();
     let sessions = reopened.owner_list_employee_chats(&first.id).await.unwrap();
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].id, first_session.id);
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|row| row.id == first_session.id));
+    assert!(sessions.iter().any(|row| row.id == continuation.id));
     let messages = reopened
         .owner_employee_chat_messages(&first.id, &first_session.id)
         .await

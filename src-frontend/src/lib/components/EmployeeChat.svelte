@@ -199,7 +199,7 @@
   <header class="chat-header">
     <div>
       <h3>Chat individual</h3>
-      <p>Conversa vinculada à identidade permanente de {employeeName}.</p>
+      <p>Conversa vinculada à identidade permanente de {employeeName}. As respostas usam o modelo NVIDIA aprovado e as permissões atuais; se ainda não houver modelo aprovado, configure no painel abaixo.</p>
     </div>
     <div class="session-actions">
       <label>

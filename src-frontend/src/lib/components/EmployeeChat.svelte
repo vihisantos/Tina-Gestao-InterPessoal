@@ -29,6 +29,7 @@
   let sessions = $state<EmployeeChatSession[]>([]);
   let selectedSessionId = $state('');
   let messages = $state<ChatMessage[]>([]);
+  let continuationContext = $state<ChatMessage[]>([]);
   let draft = $state('');
   let loading = $state(true);
   let busy = $state(false);
@@ -48,6 +49,11 @@
       employeeId: employee,
       sessionId
     });
+    if (current !== epoch) return;
+    const sourceId = sessions.find((session) => session.id === sessionId)?.continuedFromSessionId;
+    continuationContext = sourceId
+      ? await invoke<ChatMessage[]>('employee_chat_history', { employeeId: employee, sessionId: sourceId })
+      : [];
     if (current !== epoch) return;
     messages = history;
   }
@@ -113,7 +119,7 @@
       const next = await invoke<EmployeeChatSession>('start_employee_chat', { employeeId, currentSessionId: selectedSessionId || null });
       if (current !== epoch) return;
       sessions = await invoke<EmployeeChatSession[]>('list_employee_chats', { employeeId });
-      selectedSessionId = next.id; messages = [];
+      selectedSessionId = next.id; messages = []; continuationContext = [];
     } catch (cause) { if (current === epoch) error = friendlyError(cause); }
     finally { if (current === epoch) loading = false; }
   }
@@ -128,7 +134,7 @@
         : await invoke<EmployeeChatSession>(command, { employeeId, sessionId: oldId });
       if (current !== epoch) return;
       sessions = await invoke<EmployeeChatSession[]>('list_employee_chats', { employeeId });
-      if (command === 'continue_employee_chat') { selectedSessionId = result.id; messages = []; }
+      if (command === 'continue_employee_chat') { selectedSessionId = result.id; messages = []; continuationContext = await invoke<ChatMessage[]>('employee_chat_history', { employeeId, sessionId: oldId }); }
     } catch (cause) { if (current === epoch) error = friendlyError(cause); }
     finally { if (current === epoch) loading = false; }
   }
@@ -186,7 +192,7 @@
 
       const outcome = await invoke<RunOutcome>('run_employee', {
         employeeId,
-        task: conversationTask(nextHistory),
+        task: conversationTask([...continuationContext, ...nextHistory]),
         requireReview: false,
         requiredSkillIds: []
       });

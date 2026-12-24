@@ -17,7 +17,7 @@ O banco ativo da instalação atual (`%APPDATA%\tina\tina.db`) foi reparado
 anteriormente, com autorização explícita, para as versões `[1, 7, 8, 9, 10, 11]`.
 Ele **não precisa de novo reparo de checksum nesta etapa** e não foi alterado.
 Ao distribuir esta branch, ele precisará receber as migrations pendentes até
-o journal final 1..=32 + 34 + 35 pela inicialização normal; faça backup
+o journal final 1..=32 + 34..=42 pela inicialização normal; faça backup
 antes. Não execute a ferramenta “por precaução”.
 
 ## O que a inicialização faz
@@ -143,6 +143,14 @@ Migrations embutidas na versão final:
 | 31 | `031_employee_operational_state.sql` |
 | 32 | `032_agent_model_profiles.sql` |
 | 34 | `034_proposal_superseded_by_forward_fix.sql` |
+| 35 | `035_pilha_b_invariant_guards.sql` |
+| 36 | `036_employee_prontuario_origem.sql` |
+| 37 | `037_employee_execution_reviews.sql` |
+| 38 | `038_skill_validation_runs.sql` |
+| 39 | `039_agent_capacity_reports.sql` |
+| 40 | `040_hiring_requests.sql` |
+| 41 | `041_controlled_delegations.sql` |
+| 42 | `042_employee_chat_sessions.sql` |
 
 As versões 16, 17 e 18 vêm da PR #74; a 19 foi reservada pela PR #73 para não
 colidir com essa numeração. A 20 unifica o ciclo de vida das cinco famílias de
@@ -162,9 +170,13 @@ A versão 33 fica vaga de propósito. A 034 é o forward-fix da decisão D3
 subconsulta sem correlação, podia gravar a vencedora de outra sessão em
 acesso a ferramentas e minutas — e a correção entra somente na 034, que
 saneia os elos inválidos para a sucessora imediata da mesma instalação e
-sessão e instala gatilhos de validação permanentes. Bancos com journal
-parcial (por exemplo, só 001–012 + 022–031 da main) recebem 013–021, 032 e
-034 por gap-fill do migrator, sem troca de bytes de migration aplicada.
+sessão e instala gatilhos de validação permanentes. As versões 035–041
+acrescentam guardas de invariantes, origem do prontuário, revisão de execução,
+validação de skills, reportes de capacidade, contratação e delegação
+controlada. A 042 vincula sessões de chat à identidade estável do funcionário,
+mantendo sessões legadas da Tina Central com `employee_id` nulo e impedindo
+reatribuição. Bancos com journals parciais recebem as versões ausentes por
+gap-fill do migrator, sem troca de bytes de migration aplicada.
 
 ## Cobertura automatizada de upgrade
 
@@ -202,9 +214,8 @@ Nenhum teste apaga `tina.db`, WAL/SHM, TOML ou credenciais reais.
 python -c "import os,sqlite3; p=os.path.join(os.environ['APPDATA'],'tina','tina.db'); c=sqlite3.connect('file:'+p.replace('\\\\','/')+'?mode=ro',uri=True); print(c.execute('PRAGMA integrity_check').fetchone()[0]); print(c.execute('SELECT version FROM _sqlx_migrations ORDER BY version').fetchall())"
 ```
 
-Nesta branch o journal esperado é `1..12,23..31`. Se retornar `ok` com esse
-conjunto, o banco está consistente e não deve ser modificado. Bancos que ainda
-estão em `1..11` devem ser atualizados pela inicialização normal, com backup.
-Um journal em `1..12,23..25` ou `1..12,23..25,29` recebe as migrations
-restantes de forma aditiva, sem apagar dados. A recuperação do checksum histórico da `001_initial.sql` não faz
+Uma instalação atualizada nesta linha deve conter as versões `1..32, 34..42`
+(a 33 permanece reservada). Bancos legados podem ter journals parciais; o SQLx
+aplica somente as versões ausentes por gap-fill, sem apagar dados. Faça backup
+antes de qualquer atualização. A recuperação do checksum histórico da `001_initial.sql` não faz
 parte desta branch e exige autorização explícita e diagnóstico separado.

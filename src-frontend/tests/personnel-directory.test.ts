@@ -12,7 +12,12 @@ beforeEach(() => { invokeMock.mockReset(); });
 
 describe('PersonnelDirectory', () => {
   it('carrega somente os registros retornados pelo IPC e permite abrir o perfil', async () => {
-    invokeMock.mockResolvedValue([row]);
+    invokeMock.mockImplementation((command: string) => {
+    if (command === 'list_employee_directory') return Promise.resolve([row]);
+    if (command === 'list_employee_chats') return Promise.resolve([]);
+    if (command === 'employee_chat_history') return Promise.resolve([]);
+    return Promise.resolve(undefined);
+  });
     const view = render(PersonnelDirectory);
     await waitFor(() => expect(view.getByText(row.name)).toBeTruthy());
     expect(invokeMock).toHaveBeenCalledWith('list_employee_directory');

@@ -12,6 +12,7 @@ mod chat;
 mod chat_pending;
 mod delegation;
 mod employee;
+mod employee_chat;
 mod employee_memory;
 mod employee_runtime_profile;
 mod execution_review;

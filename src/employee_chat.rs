@@ -381,4 +381,28 @@ impl TinaApp {
         self.require_owner(Operation::Write)?;
         Ok(message)
     }
+
+    /// Persiste resposta concluída do funcionário na mesma sessão e identidade.
+    pub async fn owner_append_employee_chat_reply(
+        &self,
+        employee_id: &str,
+        session_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> Result<ChatMessage> {
+        self.require_owner(Operation::Write)?;
+        let db = self.owner_database(Operation::Write)?;
+        let message = append_message(
+            db.pool(),
+            &self.config().installation_id,
+            employee_id,
+            session_id,
+            message_id,
+            "assistant",
+            content,
+        )
+        .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(message)
+    }
 }

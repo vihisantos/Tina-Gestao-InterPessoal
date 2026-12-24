@@ -46,7 +46,8 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-const SESSION_COLUMNS: &str = "id, employee_id, title, created_at, updated_at, archived_at, continued_from_session_id";
+const SESSION_COLUMNS: &str =
+    "id, employee_id, title, created_at, updated_at, archived_at, continued_from_session_id";
 
 async fn ensure_employee_installation(
     pool: &SqlitePool,
@@ -285,15 +286,7 @@ pub(crate) async fn continue_session(
         source_title.chars().take(105).collect::<String>()
     );
 
-    let row = create_session_in(
-        &mut *tx,
-        installation,
-        employee,
-        id,
-        &title,
-        Some(source),
-    )
-    .await?;
+    let row = create_session_in(&mut *tx, installation, employee, id, &title, Some(source)).await?;
     tx.commit().await?;
     Ok(row)
 }
@@ -448,8 +441,7 @@ pub(crate) async fn append_message(
         100_000
     };
 
-    if !matches!(role, "user" | "assistant") || content.trim().is_empty() || content.len() > limit
-    {
+    if !matches!(role, "user" | "assistant") || content.trim().is_empty() || content.len() > limit {
         return Err(TinaError::Validation(
             "mensagem inválida ou extensa demais".into(),
         ));

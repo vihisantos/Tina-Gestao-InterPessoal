@@ -10,7 +10,9 @@ const session = {
   employeeId: 'employee-1',
   title: 'Conversa inicial',
   createdAt: '2026-12-24 10:00:00',
-  updatedAt: '2026-12-24 10:00:00'
+  updatedAt: '2026-12-24 10:00:00',
+  archivedAt: null,
+  continuedFromSessionId: null
 };
 const userMessage = {
   id: 'message-user',
@@ -85,6 +87,38 @@ describe('EmployeeChat', () => {
       employeeId: 'employee-1',
       title: 'Conversa inicial'
     });
+  });
+
+  it('inicia um chat novo arquivando a sessão ativa anterior', async () => {
+    const next = { ...session, id: 'session-2', title: 'Nova conversa' };
+    let rows = [session];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'list_employee_chats') return Promise.resolve(rows);
+      if (command === 'start_employee_chat') {
+        rows = [{ ...next }, { ...session, archivedAt: '2026-12-24 10:05:00' }];
+        return Promise.resolve(next);
+      }
+      if (command === 'employee_chat_history') return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+    const view = render(EmployeeChat, { props: { employeeId: 'employee-1', employeeName: 'Ana', active: true } });
+    await waitFor(() => expect((view.getByRole('combobox') as HTMLSelectElement).value).toBe('session-1'));
+    await fireEvent.click(view.getByRole('button', { name: 'Novo chat' }));
+    await waitFor(() => expect((view.getByRole('combobox') as HTMLSelectElement).value).toBe('session-2'));
+    expect(invokeMock).toHaveBeenCalledWith('start_employee_chat', {
+      employeeId: 'employee-1', currentSessionId: 'session-1'
+    });
+  });
+
+  it('renomeia a sessão sem recriar ou apagar seu histórico', async () => {
+    const view = render(EmployeeChat, { props: { employeeId: 'employee-1', employeeName: 'Ana', active: true } });
+    await waitFor(() => expect(view.getByRole('combobox')).toBeTruthy());
+    await fireEvent.click(view.getByRole('button', { name: 'Renomear' }));
+    await fireEvent.input(view.getByLabelText('Título da sessão'), { target: { value: 'Revisão contratual' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Salvar' }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('rename_employee_chat', {
+      employeeId: 'employee-1', sessionId: 'session-1', title: 'Revisão contratual'
+    }));
   });
 
   it('preserva consulta do histórico para funcionário inativo e bloqueia novo envio', async () => {

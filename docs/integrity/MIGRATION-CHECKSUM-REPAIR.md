@@ -151,6 +151,7 @@ Migrations embutidas na versão final:
 | 40 | `040_hiring_requests.sql` |
 | 41 | `041_controlled_delegations.sql` |
 | 42 | `042_employee_chat_sessions.sql` |
+| 43 | `043_employee_chat_lifecycle.sql` |
 
 As versões 16, 17 e 18 vêm da PR #74; a 19 foi reservada pela PR #73 para não
 colidir com essa numeração. A 20 unifica o ciclo de vida das cinco famílias de
@@ -175,7 +176,10 @@ acrescentam guardas de invariantes, origem do prontuário, revisão de execuçã
 validação de skills, reportes de capacidade, contratação e delegação
 controlada. A 042 vincula sessões de chat à identidade estável do funcionário,
 mantendo sessões legadas da Tina Central com `employee_id` nulo e impedindo
-reatribuição. Bancos com journals parciais recebem as versões ausentes por
+reatribuição. A 043 adiciona arquivamento sem exclusão, continuação com vínculo
+imutável à origem, reabertura controlada e unicidade de uma sessão ativa por
+funcionário; sessões anteriores são preservadas e normalizadas como arquivadas.
+Bancos com journals parciais recebem as versões ausentes por
 gap-fill do migrator, sem troca de bytes de migration aplicada.
 
 ## Cobertura automatizada de upgrade
@@ -197,8 +201,10 @@ incorporadas, limitando o `Migrator` até a versão desejada. Os testes cobrem:
 - backfill da 020 em múltiplas sessões sem elo `superseded_by` entre sessões;
 - forward-fix 034 reparando os elos quebrados gravados pela 020 original
   (NULL e elos cruzados) e barrando novos elos inválidos por gatilho;
+- migration 043 arquivando sessões ativas excedentes por funcionário, mantendo
+  mensagens e referências, e instalando a unicidade de sessão ativa;
 - gap-fill a partir do journal da main (001–012 + 022–031) aplicando
-  013–021, 032 e 034 abaixo do máximo já aplicado, preservando os dados;
+  013–021, 032 e 034–043 abaixo do máximo já aplicado, preservando os dados;
 - divergência apenas LF/CRLF: startup falha sem tocar no banco; a ferramenta
   explícita cria backup verificado e repara somente o checksum;
 - divergência real de SQL: nem a inicialização nem a ferramenta explícita
@@ -214,7 +220,7 @@ Nenhum teste apaga `tina.db`, WAL/SHM, TOML ou credenciais reais.
 python -c "import os,sqlite3; p=os.path.join(os.environ['APPDATA'],'tina','tina.db'); c=sqlite3.connect('file:'+p.replace('\\\\','/')+'?mode=ro',uri=True); print(c.execute('PRAGMA integrity_check').fetchone()[0]); print(c.execute('SELECT version FROM _sqlx_migrations ORDER BY version').fetchall())"
 ```
 
-Uma instalação atualizada nesta linha deve conter as versões `1..32, 34..42`
+Uma instalação atualizada nesta linha deve conter as versões `1..32, 34..43`
 (a 33 permanece reservada). Bancos legados podem ter journals parciais; o SQLx
 aplica somente as versões ausentes por gap-fill, sem apagar dados. Faça backup
 antes de qualquer atualização. A recuperação do checksum histórico da `001_initial.sql` não faz

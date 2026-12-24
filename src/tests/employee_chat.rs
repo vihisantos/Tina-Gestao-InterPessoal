@@ -193,3 +193,29 @@ async fn employee_chat_creation_rejects_an_employee_from_another_installation() 
     cleanup(&path_a);
     cleanup(&path_b);
 }
+
+
+#[tokio::test]
+async fn concurrent_new_chats_leave_exactly_one_active_session() {
+    let path = std::env::temp_dir().join(format!("tina-employee-chat-race-{}.db", uuid::Uuid::new_v4()));
+    let app = TinaApp::initialize_at(&path, "employee-chat-race", "employee-chat-race-owner").await.unwrap();
+    app.unlock_owner_for_test().unwrap();
+    let company = app.owner_create_company("Empresa concorrência").await.unwrap();
+    let department = app.owner_create_department(&company.id, "RACE", "Departamento", None).await.unwrap();
+    let position = app.owner_create_position(&department.id, "Analista", 1, 100, None).await.unwrap();
+    let employee = app.owner_create_employee(&position.id, "Funcionário concorrência", None, None).await.unwrap();
+    let initial = app.owner_create_employee_chat(&employee.id, "Inicial").await.unwrap();
+
+    let (first, second) = tokio::join!(
+        app.owner_start_employee_chat(&employee.id, Some(&initial.id)),
+        app.owner_start_employee_chat(&employee.id, Some(&initial.id))
+    );
+    assert!(first.is_ok() || second.is_ok(), "ao menos uma transição deve concluir");
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_sessions WHERE installation_id=? AND employee_id=? AND archived_at IS NULL"
+    ).bind("employee-chat-race").bind(&employee.id).fetch_one(app.database().pool()).await.unwrap();
+    assert_eq!(active, 1, "o índice e as transações impedem sessões ativas duplicadas");
+
+    drop(app);
+    cleanup(&path);
+}

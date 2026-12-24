@@ -7,6 +7,8 @@
     title: string;
     createdAt: string;
     updatedAt: string;
+    archivedAt: string | null;
+    continuedFromSessionId: string | null;
   };
   type ChatMessage = {
     id: string;
@@ -32,6 +34,8 @@
   let busy = $state(false);
   let error = $state('');
   let notice = $state('');
+  let editingTitle = $state(false);
+  let titleDraft = $state('');
   let epoch = 0;
 
   function friendlyError(cause: unknown) {
@@ -104,26 +108,39 @@
 
   async function newSession() {
     if (!active || busy || loading) return;
-    const current = ++epoch;
-    loading = true;
-    error = '';
-    notice = '';
+    const current = ++epoch; loading = true; error = '';
     try {
-      const session = await invoke<EmployeeChatSession>('create_employee_chat', {
-        employeeId,
-        title: 'Nova conversa'
-      });
+      const next = await invoke<EmployeeChatSession>('start_employee_chat', { employeeId, currentSessionId: selectedSessionId || null });
       if (current !== epoch) return;
-      sessions = [session, ...sessions];
-      selectedSessionId = session.id;
-      messages = [];
-    } catch (cause) {
-      if (current === epoch) error = friendlyError(cause);
-    } finally {
-      if (current === epoch) loading = false;
-    }
+      sessions = [next, ...sessions.map((s) => s.id === selectedSessionId ? { ...s, archivedAt: s.archivedAt ?? new Date().toISOString() } : s)];
+      selectedSessionId = next.id; messages = [];
+    } catch (cause) { if (current === epoch) error = friendlyError(cause); }
+    finally { if (current === epoch) loading = false; }
   }
 
+  async function lifecycle(command: 'archive_employee_chat' | 'reopen_employee_chat' | 'continue_employee_chat') {
+    if (!selectedSessionId || busy || loading || !active) return;
+    const current = ++epoch; loading = true; error = '';
+    try {
+      const oldId = selectedSessionId;
+      const result = command === 'continue_employee_chat'
+        ? await invoke<EmployeeChatSession>(command, { employeeId, sourceSessionId: oldId })
+        : await invoke<EmployeeChatSession>(command, { employeeId, sessionId: oldId });
+      if (current !== epoch) return;
+      if (command === 'continue_employee_chat') { sessions = [result, ...sessions.map((s) => s.id === oldId ? { ...s, archivedAt: s.archivedAt ?? new Date().toISOString() } : s)]; selectedSessionId = result.id; messages = []; }
+      else { sessions = sessions.map((s) => s.id === result.id ? result : (command === 'reopen_employee_chat' && !s.archivedAt ? { ...s, archivedAt: new Date().toISOString() } : s)); }
+    } catch (cause) { if (current === epoch) error = friendlyError(cause); }
+    finally { if (current === epoch) loading = false; }
+  }
+
+  async function renameSelected() {
+    if (!selectedSessionId || !titleDraft.trim() || busy || loading) return;
+    const current = ++epoch; loading = true; error = '';
+    try { const result = await invoke<EmployeeChatSession>('rename_employee_chat', { employeeId, sessionId: selectedSessionId, title: titleDraft });
+      if (current !== epoch) return; sessions = sessions.map((s) => s.id === result.id ? result : s); editingTitle = false;
+    } catch (cause) { if (current === epoch) error = friendlyError(cause); }
+    finally { if (current === epoch) loading = false; }
+  }
   function conversationTask(history: ChatMessage[]) {
     const prefix =
       'Continue a conversa com o proprietário. Use o histórico recente como contexto e responda à última mensagem. Não invente ações ou resultados.\n\n';
@@ -197,22 +214,26 @@
 
 <section class="employee-chat" aria-label={`Chat de ${employeeName}`}>
   <header class="chat-header">
-    <div>
-      <h3>Chat individual</h3>
-      <p>Conversa vinculada à identidade permanente de {employeeName}. As respostas usam o modelo NVIDIA aprovado e as permissões atuais; se ainda não houver modelo aprovado, configure no painel abaixo.</p>
-    </div>
+    <div><h3>Chat individual</h3><p>Conversa vinculada à identidade permanente de {employeeName}. As respostas usam o modelo aprovado e as permissões atuais.</p></div>
     <div class="session-actions">
-      <label>
-        <span class="sr-only">Sessão</span>
-        <select value={selectedSessionId} onchange={(event) => openSession(event.currentTarget.value)} disabled={loading || busy || sessions.length === 0}>
-          {#each sessions as session (session.id)}
-            <option value={session.id}>{session.title}</option>
-          {/each}
-        </select>
-      </label>
+      <label><span class="sr-only">Sessão</span><select value={selectedSessionId} onchange={(event) => openSession(event.currentTarget.value)} disabled={loading || busy || sessions.length === 0}>
+        {#each sessions as session (session.id)}<option value={session.id}>{session.title}{session.archivedAt ? " · Arquivada" : " · Ativa"}</option>{/each}
+      </select></label>
       <button type="button" onclick={newSession} disabled={!active || loading || busy}>Novo chat</button>
     </div>
   </header>
+  {#if selectedSessionId}
+    {@const selected = sessions.find((s) => s.id === selectedSessionId)}
+    <div class="session-meta"><span>{selected?.archivedAt ? "Arquivada" : "Ativa"} · Última atividade: {selected?.updatedAt}</span>
+      {#if selected?.continuedFromSessionId}<span>Continuação da sessão {selected.continuedFromSessionId}</span>{/if}
+      <div class="session-tools">
+        {#if editingTitle}<input aria-label="Título da sessão" bind:value={titleDraft} maxlength="120" /><button type="button" onclick={renameSelected}>Salvar</button><button type="button" onclick={() => editingTitle = false}>Cancelar</button>
+        {:else}<button type="button" onclick={() => { titleDraft = selected?.title ?? ""; editingTitle = true; }}>Renomear</button>{/if}
+        {#if selected?.archivedAt}<button type="button" onclick={() => lifecycle("reopen_employee_chat")} disabled={!active}>Reabrir</button><button type="button" onclick={() => lifecycle("continue_employee_chat")} disabled={!active}>Continuar conversa</button>
+        {:else}<button type="button" onclick={() => lifecycle("archive_employee_chat")}>Arquivar</button>{/if}
+      </div>
+    </div>
+  {/if}
 
   {#if loading}
     <p role="status">Carregando conversa…</p>
@@ -238,7 +259,7 @@
     </div>
     {#if notice}<p class="notice" role="status">{notice}</p>{/if}
     {#if error}<p role="alert">{error}</p>{/if}
-    {#if active}
+    {#if active && !sessions.find((s) => s.id === selectedSessionId)?.archivedAt}
       <form onsubmit={(event) => { event.preventDefault(); void send(); }}>
         <textarea bind:value={draft} maxlength="750" rows="3" placeholder={`Enviar mensagem para ${employeeName}…`} disabled={busy || loading}></textarea>
         <div class="composer-footer">
@@ -258,6 +279,9 @@
   .chat-header h3, .chat-header p { margin: 0; }
   .chat-header p, .composer-footer span, .inactive { color: var(--tina-text-muted); font-size: .85rem; }
   .session-actions { flex-wrap: wrap; }
+  .session-meta { display: grid; gap: .5rem; color: var(--tina-text-muted); font-size: .8rem; }
+  .session-tools { display: flex; gap: .4rem; flex-wrap: wrap; }
+  .session-tools button, .session-tools input { font: inherit; padding: .5rem; }
   .session-actions select { max-width: 14rem; }
   .messages { display: grid; gap: .7rem; max-height: 26rem; overflow: auto; padding: .25rem; }
   .message { justify-self: start; max-width: min(90%, 48rem); border: 1px solid var(--tina-border); border-radius: var(--tina-radius-lg); padding: .65rem .8rem; background: var(--tina-surface-raised, var(--tina-surface)); }

@@ -1,7 +1,7 @@
 //! Sessões de chat vinculadas à identidade permanente do funcionário (#76/#77).
 
 use serde::Serialize;
-use sqlx::{SqlitePool, Row};
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::core::authorization::Operation;
@@ -85,7 +85,7 @@ async fn create_session_in(
 
 pub(crate) async fn create_session(pool: &SqlitePool, installation: &str, employee: &str, id: &str, title: &str) -> Result<EmployeeChatSession> {
     let mut tx = pool.begin().await?;
-    let row = create_session_in(&mut tx, installation, employee, id, title, None).await?;
+    let row = create_session_in(&mut *tx, installation, employee, id, title, None).await?;
     tx.commit().await?;
     Ok(row)
 }
@@ -127,7 +127,7 @@ pub(crate) async fn continue_session(pool: &SqlitePool, installation: &str, empl
     let source_title: String = sqlx::query_scalar("SELECT title FROM chat_sessions WHERE id=? AND installation_id=? AND employee_id=?")
         .bind(source).bind(installation).bind(employee).fetch_one(&mut *tx).await?;
     let title = format!("Continuação: {}", source_title.chars().take(105).collect::<String>());
-    let row = create_session_in(&mut tx, installation, employee, id, &title, Some(source)).await?;
+    let row = create_session_in(&mut *tx, installation, employee, id, &title, Some(source)).await?;
     tx.commit().await?;
     Ok(row)
 }

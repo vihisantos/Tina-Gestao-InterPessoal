@@ -117,7 +117,7 @@ pub(crate) async fn start_session(pool: &SqlitePool, installation: &str, employe
             .bind(current).bind(installation).bind(employee).fetch_one(&mut *tx).await?;
         if exists != 1 { return Err(TinaError::Unauthorized("sessão atual não pertence a este funcionário".into())); }
     }
-    let row = create_session_in(&mut tx, installation, employee, id, title, None).await?;
+    let row = create_session_in(&mut *tx, installation, employee, id, title, None).await?;
     tx.commit().await?;
     Ok(row)
 }

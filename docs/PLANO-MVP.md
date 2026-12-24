@@ -1,0 +1,163 @@
+# Plano de consolidação do MVP e primeiro instalador
+
+**Data de planejamento:** 24/12/2026  
+**Objetivo:** sair da sessão com uma decisão objetiva sobre o que já pode ser testado, uma execução local reproduzível e um caminho seguro até o primeiro instalador experimental.
+
+> **Escopo honesto:** não é responsável prometer concluir todas as issues de autonomia, hierarquia, workflows, memória e Tina Cloud em um único dia. A meta de hoje é validar a base, encontrar bloqueadores reais, fechar o fluxo principal e preparar ou iniciar a distribuição experimental sem comprometer dados.
+
+## Resultado esperado da sessão
+
+1. Estado do repositório e do ambiente local documentado.
+2. Frontend, backend e testes executados com resultados registrados.
+3. Fluxo mínimo do proprietário e chat principal validado manualmente.
+4. Bloqueadores de segurança, migrações e UX priorizados.
+5. Decisão baseada em evidências: gerar instalador experimental hoje ou bloquear a distribuição e abrir tarefas específicas.
+6. Issues e próximos passos organizados, sem declarar funcionalidades incompletas como prontas.
+
+## Roteiro de trabalho para hoje
+
+### Etapa 0 — Congelar o ponto de partida
+
+- [ ] Confirmar branch, commit e árvore de trabalho local.
+- [ ] Atualizar a cópia local a partir da branch aprovada, sem sobrescrever alterações não commitadas.
+- [ ] Confirmar que não há migrations ou alterações locais não registradas.
+- [ ] Salvar o SHA inicial e os resultados de CI como baseline.
+
+**Gate:** não iniciar alterações de produto se houver mudanças locais desconhecidas ou divergência de branch sem diagnóstico.
+
+### Etapa 1 — Reproduzir a validação técnica
+
+Executar na máquina Windows de desenvolvimento:
+
+```powershell
+npm ci
+npm run frontend:check
+npm run frontend:build
+npm run frontend:test
+cargo +stable fmt --all -- --check
+cargo +stable check --workspace --locked
+cargo +stable test --workspace --locked
+```
+
+- [ ] Registrar versão de Windows, Node/npm, Rust e WebView2.
+- [ ] Comparar resultados com a CI do GitHub.
+- [ ] Corrigir somente falhas reproduzíveis e manter cada correção em branch/PR própria.
+- [ ] Não considerar testes de CI equivalentes a teste manual de instalação.
+
+**Gate:** todos os comandos aplicáveis passam ou cada falha vira bloqueador rastreado, com log sem segredos.
+
+### Etapa 2 — Validar o fluxo principal da Tina
+
+Em execução de desenvolvimento:
+
+- [ ] Abrir a aplicação e confirmar bootstrap.
+- [ ] Criar/desbloquear o proprietário.
+- [ ] Configurar credencial NVIDIA NIM pelo fluxo da aplicação.
+- [ ] Criar uma conversa e enviar uma mensagem simples.
+- [ ] Confirmar streaming, resposta final e tratamento de erro.
+- [ ] Fechar e reabrir a aplicação; confirmar que sessão e mensagens persistiram.
+- [ ] Confirmar que a chave não aparece em logs, banco, frontend ou arquivos versionados.
+- [ ] Testar cancelamento de geração e recuperação de falha.
+
+**Gate:** o chat só é considerado demonstrado quando a resposta real do provedor e a persistência após reinício forem observadas.
+
+### Etapa 3 — Validar governança antes de ampliar autonomia
+
+- [ ] Revisar autorização no backend para ações de funcionário.
+- [ ] Verificar que funcionário não herda `Actor::Owner` nem credenciais do proprietário.
+- [ ] Testar isolamento entre duas empresas/escopos.
+- [ ] Confirmar que ações sensíveis são negadas por padrão ou exigem aprovação específica.
+- [ ] Testar aprovação repetida, cancelamento, falha e idempotência.
+- [ ] Confirmar trilha de auditoria para solicitação, aprovador, executor e resultado.
+
+**Gate:** se algum teste negativo permitir escalada de privilégio ou acesso cruzado, bloquear a liberação de execução autônoma.
+
+Issues principais: [#23](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/23), [#24](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/24), [#31](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/31) e [#34](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/34).
+
+### Etapa 4 — Validar a experiência mínima de gestão
+
+- [ ] Criar ou consultar uma organização.
+- [ ] Confirmar departamentos e funcionários vinculados ao escopo correto.
+- [ ] Confirmar cargo, superior, competências e modelo aprovado.
+- [ ] Executar uma tarefa simples autorizada e observar o resultado.
+- [ ] Confirmar que o proprietário consegue acessar diretamente o funcionário.
+- [ ] Registrar lacunas de navegação, chat individual, sessões e Comando Central.
+
+Issues relacionadas: [#30](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/30), [#35](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/35), [#76](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/76), [#77](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/77) e [#81](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/81).
+
+### Etapa 5 — Resolver a segurança de atualização do banco
+
+- [ ] Reproduzir a divergência histórica de checksum da migration inicial em cópia descartável de banco representativo.
+- [ ] Inventariar quais versões/bancos podem ser afetados.
+- [ ] Desenhar estratégia forward-only com backup verificável e confirmação explícita.
+- [ ] Criar testes de upgrade, rollback operacional/recuperação e falha segura.
+- [ ] Não editar migration publicada, alterar checksum silenciosamente ou apagar banco para fazer o teste passar.
+
+**Gate:** não distribuir atualização para instalações existentes enquanto a estratégia não preservar dados comprovadamente.
+
+### Etapa 6 — Preparar o instalador Windows
+
+Somente após os gates anteriores:
+
+- [ ] Definir formato de distribuição (MSI/NSIS) e metadados.
+- [ ] Revisar `bundle.active`, ícones, identificador e configuração Tauri.
+- [ ] Gerar bundle de release em ambiente Windows.
+- [ ] Instalar em máquina/VM limpa sem toolchain de desenvolvimento.
+- [ ] Testar primeira inicialização, criação do proprietário e configuração NVIDIA.
+- [ ] Testar fechar/reabrir e persistência.
+- [ ] Testar upgrade de uma versão anterior com banco de teste.
+- [ ] Definir claramente se desinstalação preserva ou remove os dados.
+- [ ] Publicar artefato somente como alpha, com checksum, instruções e limitações.
+
+**Gate:** bundle compilado não equivale a instalador validado. Se instalação limpa ou upgrade falhar, não publicar release.
+
+## Ordem de prioridade após a sessão
+
+### P0 — necessário para um alpha seguro
+
+- Fluxo proprietário + chat principal persistente.
+- Segurança de credenciais e isolamento.
+- Aprovação e autorização de ações sensíveis.
+- Estratégia de compatibilidade de migrations.
+- Bundle e instalação/upgrade Windows.
+- Backup, recuperação e política de desinstalação.
+
+### P1 — consolidar a agência utilizável
+
+- Ciclo completo de contratação, competências e escalonamento.
+- Chats/sessões por funcionário.
+- Navegação organizacional e Comando Central com dados reais.
+- Agenda/workflows e recuperação de tarefas locais.
+- Memória privada e continuidade de contexto conforme os requisitos aprovados.
+
+### P2 — depois do MVP
+
+- Planilhas, financeiro, briefing, reuniões, inbox e biblioteca de skills.
+- Tina Cloud e operação de deployments, em trilha separada e sem antecipar execução remota.
+
+## Critérios para declarar o primeiro alpha instalável
+
+- Instalação limpa em Windows sem ambiente de desenvolvimento.
+- Primeiro bootstrap e autenticação do proprietário.
+- Chat NVIDIA NIM real com credencial protegida.
+- Histórico preservado após reinicialização.
+- Sem falhas críticas de autorização ou isolamento.
+- Upgrade testado sem perda de dados.
+- Desinstalação com política de dados explícita.
+- CI e checklist manual verdes.
+- Release identificada como alpha, com limitações e instruções.
+
+## Registro da sessão
+
+Preencher ao final:
+
+- Commit/branch testados:
+- Ambiente Windows:
+- Resultados dos comandos:
+- Resultado do fluxo manual:
+- Resultado dos testes de segurança:
+- Estado da migration legada:
+- Bundle gerado:
+- Instalação limpa validada:
+- Decisão: **publicar alpha / bloquear publicação**:
+- Issues criadas ou atualizadas:

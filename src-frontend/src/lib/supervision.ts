@@ -1070,3 +1070,63 @@ export function transitionDelegation(
     request: { action, note, completionKey }
   });
 }
+
+/** Habilidade requerida que o candidato tem publicada e vinculada. */
+export type MatchedSkill = {
+  skillId: string;
+  name: string;
+  version: number;
+};
+
+/** Funcionário apto a receber a demanda, com os sinais da rota. */
+export type RouteCandidate = {
+  employeeId: string;
+  employeeName: string;
+  positionId: string;
+  positionName: string;
+  departmentId: string;
+  departmentName: string;
+  supervisorId: string | null;
+  supervisorName: string | null;
+  operationalState: 'available' | 'working';
+  operationalStateLabel: string;
+  matchedSkills: MatchedSkill[];
+  /** Delegações controladas abertas (carga de desempate). */
+  openDelegations: number;
+};
+
+/** Resultado da consulta de rota (issue #34), somente leitura. */
+export type RouteOutcome = {
+  companyId: string;
+  departmentId: string | null;
+  requiredSkillIds: string[];
+  candidates: RouteCandidate[];
+  /** Primeiro apto, para pré-seleção no formulário de delegação. */
+  recommendedEmployeeId: string | null;
+  /** Motivo explícito de não haver candidato, quando for o caso. */
+  noCandidateReason: string | null;
+};
+
+/**
+ * Consulta quem pode receber uma demanda com as habilidades
+ * requeridas nesta empresa (e departamento, quando filtrado).
+ * Não cria delegação nem muda estado: aptidão, isolamento e
+ * ordenação por carga são do backend.
+ */
+export function routeDemand(request: {
+  companyId: string;
+  departmentId: string | null;
+  requiredSkillIds: string[];
+}): Promise<RouteOutcome> {
+  return invoke<RouteOutcome>('route_demand', { request });
+}
+
+/**
+ * Rótulo curto da carga do candidato para a lista da rota:
+ * delegações controladas abertas dele nesta empresa.
+ */
+export function routeLoadLabel(candidate: Pick<RouteCandidate, 'openDelegations'>): string {
+  if (candidate.openDelegations === 0) return 'sem delegação aberta';
+  if (candidate.openDelegations === 1) return '1 delegação aberta';
+  return `${candidate.openDelegations} delegações abertas`;
+}

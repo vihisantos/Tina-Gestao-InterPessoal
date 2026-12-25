@@ -751,6 +751,7 @@ fn main() {
             commands::create_delegation,
             commands::list_company_delegations,
             commands::transition_delegation,
+            commands::route_demand,
             commands::supervision_central_metrics
         ])
         .run(tauri::generate_context!())

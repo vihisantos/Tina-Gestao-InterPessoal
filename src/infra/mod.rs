@@ -42,6 +42,8 @@ pub mod performance_draft;
 mod position;
 mod professional_records;
 mod redis;
+/// Roteamento de demanda por habilidade publicada e carga (#34).
+pub mod routing;
 /// Biblioteca de habilidades reutilizáveis e sua ligação com a execução (#39).
 pub mod skills;
 mod telemetry;

@@ -29,6 +29,8 @@ import {
   presenceRows,
   presenceTone,
   responsibleLabel,
+  routeDemand,
+  routeLoadLabel,
   reviewByEmployee,
   reviewContentText,
   supervisionActions,
@@ -671,5 +673,33 @@ describe('delegação controlada', () => {
     for (const state of ['completed', 'failed', 'cancelled'] as const) {
       expect(delegationActions({ state, requiresApproval: true })).toEqual([]);
     }
+  });
+});
+
+describe('roteamento de demanda', () => {
+  it('consulta a rota só com seletores, sem criar delegação', async () => {
+    invokeMock.mockResolvedValue({
+      companyId: 'comp-1',
+      departmentId: null,
+      requiredSkillIds: ['skill-1'],
+      candidates: [],
+      recommendedEmployeeId: null,
+      noCandidateReason: 'sem candidato: nenhum funcionário desta empresa tem todas as habilidades requeridas publicadas e vinculadas'
+    });
+    const outcome = await routeDemand({
+      companyId: 'comp-1',
+      departmentId: null,
+      requiredSkillIds: ['skill-1']
+    });
+    expect(invokeMock).toHaveBeenCalledWith('route_demand', {
+      request: { companyId: 'comp-1', departmentId: null, requiredSkillIds: ['skill-1'] }
+    });
+    expect(outcome.noCandidateReason).toContain('sem candidato');
+  });
+
+  it('rotula a carga de delegações abertas do candidato', () => {
+    expect(routeLoadLabel({ openDelegations: 0 })).toBe('sem delegação aberta');
+    expect(routeLoadLabel({ openDelegations: 1 })).toBe('1 delegação aberta');
+    expect(routeLoadLabel({ openDelegations: 3 })).toBe('3 delegações abertas');
   });
 });

@@ -22,6 +22,7 @@ pub mod owner_auth;
 pub mod performance;
 pub mod position;
 pub mod prontuario;
+pub mod routing;
 mod scheduler;
 mod tina;
 
@@ -38,5 +39,6 @@ pub use installation::*;
 pub use memory::*;
 pub use operational_state::*;
 pub use position::*;
+pub use routing::*;
 pub use scheduler::*;
 pub use tina::*;

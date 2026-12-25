@@ -21,6 +21,8 @@
     listCompanyDelegations,
     listCompanyHiringRequests,
     resolveCapacityReport,
+    routeDemand,
+    routeLoadLabel,
     transitionDelegation,
     STATE_LABELS,
     approvalQueue,
@@ -58,8 +60,10 @@
     type OperationalTransition,
     type PresenceRow,
     type Responsibility,
+    type RouteOutcome,
     type SupervisionAction
   } from '$lib/supervision';
+  import { listSkillLibrary, type SkillLibraryEntry } from '$lib/skills';
 
   let companies = $state<CompanyOption[]>([]);
   let companyId = $state('');
@@ -100,6 +104,11 @@
   let delegationRequiresApproval = $state(true);
   let delegationOrigin = $state<'tina' | 'supervisor'>('tina');
   let delegationNotes = $state<Record<string, string>>({});
+  let routeSkillLibrary = $state<SkillLibraryEntry[]>([]);
+  let routeSkillIds = $state<string[]>([]);
+  let routeDepartmentId = $state('');
+  let routeOutcome = $state<RouteOutcome | null>(null);
+  let routeError = $state('');
 
   let detailReason = $state('');
   let detailDelegation = $state('');
@@ -138,6 +147,24 @@
       capacityContext.trim().length >= 10 &&
       capacityContext.trim().length <= 2000
   );
+  const routeSkillOptions = $derived.by(() => {
+    const bySkill = new Map<string, SkillLibraryEntry>();
+    for (const entry of routeSkillLibrary) {
+      if (entry.company_id !== companyId || entry.status !== 'published') continue;
+      const current = bySkill.get(entry.skill_id);
+      if (!current || entry.version > current.version) bySkill.set(entry.skill_id, entry);
+    }
+    return [...bySkill.values()].sort((a, b) => a.name.localeCompare(b.name));
+  });
+  const routeDepartmentOptions = $derived.by(() => {
+    const byDepartment = new Map<string, string>();
+    for (const employee of companyEmployees) {
+      byDepartment.set(employee.departmentId, employee.department);
+    }
+    return [...byDepartment.entries()]
+      .map(([id, name]) => ({ id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  });
   const detailReasonValid = $derived(isValidTransitionReason(detailReason));
   const detailLink = $derived(currentDelegationLink(selectedRow?.snapshot ?? null));
 
@@ -182,6 +209,10 @@
     delegationAssigneeId = '';
     delegationTask = '';
     delegationNotes = {};
+    routeSkillIds = [];
+    routeDepartmentId = '';
+    routeOutcome = null;
+    routeError = '';
     capacityEmployeeId = '';
     resolutionChoices = {};
     resolutionNotes = {};
@@ -240,6 +271,16 @@
         if (currentEpoch !== epoch) return;
         delegations = [];
         delegationLoadError = friendlyError(cause);
+      }
+      // Biblioteca de habilidades para a consulta de rota (#34):
+      // só as publicadas desta empresa viram opção, no derivado.
+      try {
+        const skillRows = await listSkillLibrary();
+        if (currentEpoch !== epoch) return;
+        routeSkillLibrary = skillRows;
+      } catch {
+        if (currentEpoch !== epoch) return;
+        routeSkillLibrary = [];
       }
       // Responsável de cada funcionário aguardando aprovação: a fila
       // mostra quem responde antes da decisão.
@@ -407,6 +448,42 @@
     if (!companyId) return;
     delegations = await listCompanyDelegations(companyId);
     delegationLoadError = '';
+  }
+
+  function toggleRouteSkill(skillId: string, checked: boolean) {
+    routeSkillIds = checked
+      ? [...routeSkillIds, skillId]
+      : routeSkillIds.filter((id) => id !== skillId);
+    routeOutcome = null;
+    routeError = '';
+  }
+
+  async function consultRoute() {
+    if (busyId || !companyId || routeSkillIds.length === 0) return;
+    busyId = 'route-demand';
+    error = '';
+    notice = '';
+    routeError = '';
+    try {
+      const outcome = await routeDemand({
+        companyId,
+        departmentId: routeDepartmentId === '' ? null : routeDepartmentId,
+        requiredSkillIds: routeSkillIds
+      });
+      routeOutcome = outcome;
+      if (outcome.recommendedEmployeeId) {
+        // Pré-seleciona o recomendado no formulário de delegação;
+        // delegar continua exigindo a confirmação no formulário.
+        delegationAssigneeId = outcome.recommendedEmployeeId;
+        const recommended = outcome.candidates[0];
+        notice = `Rota consultada: ${recommended.employeeName} é o recomendado (${recommended.operationalStateLabel}, ${routeLoadLabel(recommended)}) e já ficou pré-selecionado como especialista.`;
+      }
+    } catch (cause) {
+      routeOutcome = null;
+      routeError = friendlyError(cause);
+    } finally {
+      busyId = '';
+    }
   }
 
   async function submitDelegation() {
@@ -967,6 +1044,94 @@
     </p>
     {#if delegationLoadError}
       <p class="error" role="alert">{delegationLoadError}</p>
+    {/if}
+    <h4>Consultar rota da demanda</h4>
+    <p class="meta">
+      Escolha as habilidades que a demanda exige: a Tina lista quem desta empresa
+      tem todas publicadas e vinculadas e está apto agora, desempatando pela
+      menor carga de delegações abertas. Consultar não cria delegação; o
+      recomendado só fica pré-selecionado no formulário abaixo.
+    </p>
+    {#if routeSkillOptions.length === 0}
+      <p class="empty">
+        Nenhuma habilidade publicada nesta empresa ainda. Publique uma na
+        biblioteca de habilidades para consultar a rota.
+      </p>
+    {:else}
+      {#each routeSkillOptions as skill (skill.skill_id)}
+        <label for="route-skill-{skill.skill_id}">
+          <input
+            id="route-skill-{skill.skill_id}"
+            type="checkbox"
+            checked={routeSkillIds.includes(skill.skill_id)}
+            onchange={(event) =>
+              toggleRouteSkill(skill.skill_id, event.currentTarget.checked)}
+            disabled={busyId !== ''}
+          />
+          {skill.name} (versão {skill.version})
+        </label>
+      {/each}
+    {/if}
+    <label for="route-department">Departamento (opcional)</label>
+    <select id="route-department" bind:value={routeDepartmentId} disabled={busyId !== ''}>
+      <option value="">Todos os departamentos</option>
+      {#each routeDepartmentOptions as department (department.id)}
+        <option value={department.id}>{department.name}</option>
+      {/each}
+    </select>
+    <div class="actions">
+      <Button
+        variant="secondary"
+        onclick={() => void consultRoute()}
+        disabled={busyId !== '' || routeSkillIds.length === 0}
+      >
+        Consultar rota
+      </Button>
+    </div>
+    {#if routeError}
+      <p class="error" role="alert">{routeError}</p>
+    {/if}
+    {#if routeOutcome}
+      {#if routeOutcome.noCandidateReason}
+        <p class="notice" role="status">{routeOutcome.noCandidateReason}</p>
+      {:else}
+        <ul class="rows">
+          {#each routeOutcome.candidates as candidate, index (candidate.employeeId)}
+            <li class="row" class:selected={delegationAssigneeId === candidate.employeeId}>
+              <div class="row-main">
+                <strong>
+                  {candidate.employeeName}
+                  {#if index === 0}· recomendado{/if}
+                </strong>
+                <span class="meta">
+                  {candidate.positionName} · {candidate.departmentName} ·
+                  {candidate.operationalStateLabel} · {routeLoadLabel(candidate)}
+                  {#if candidate.supervisorName}
+                    · supervisor {candidate.supervisorName}
+                  {/if}
+                </span>
+                <span class="meta">
+                  {candidate.matchedSkills
+                    .map((skill) => `${skill.name} v${skill.version}`)
+                    .join(', ')}
+                </span>
+              </div>
+              <div class="row-side">
+                <Badge tone={index === 0 ? 'ok' : 'default'}>
+                  {candidate.operationalStateLabel}
+                </Badge>
+                <Button
+                  variant="secondary"
+                  onclick={() => (delegationAssigneeId = candidate.employeeId)}
+                  disabled={busyId !== ''}
+                >
+                  Usar na delegação
+                </Button>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
     {/if}
     <label for="delegation-delegator">Quem delega</label>
     <select id="delegation-delegator" bind:value={delegationDelegatorId} disabled={busyId !== ''}>

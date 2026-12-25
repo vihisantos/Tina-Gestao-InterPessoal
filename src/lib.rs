@@ -3789,6 +3789,37 @@ impl TinaApp {
         Ok(updated)
     }
 
+    /// Roteamento de demanda (issue #34): quem pode receber uma
+    /// demanda com as habilidades requeridas nesta empresa (e
+    /// departamento, quando filtrado), em ordem determinística com
+    /// a carga de delegações controladas abertas como desempate.
+    /// Somente leitura: não cria delegação nem muda estado; sem
+    /// apto, o resultado traz o motivo explícito.
+    pub async fn owner_route_demand(
+        &self,
+        company_id: &str,
+        department_id: Option<&str>,
+        required_skill_ids: &[String],
+    ) -> Result<crate::core::RouteOutcome> {
+        self.require_owner(Operation::Read)?;
+        let belongs = infra::CompanyRepository::new(self.database.pool())
+            .belongs_to_installation(company_id, &self.config.installation_id)
+            .await?;
+        if !belongs {
+            return Err(TinaError::Unauthorized("empresa fora da instalação".into()));
+        }
+        let outcome = infra::routing::route_demand(
+            self.database.pool(),
+            &self.config.installation_id,
+            company_id,
+            department_id,
+            required_skill_ids,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(outcome)
+    }
+
     /// Estado operacional atual de um funcionário (issue #61).
     pub async fn owner_employee_operational_state(
         &self,

@@ -483,15 +483,20 @@ impl<'a> AgentModelProfileRepository<'a> {
 /// segue ambíguo e só o contexto o desambigua em
 /// `token_segments`, sempre sem vírgula anterior: determinante,
 /// numeral ou "e" de pilha como token imediatamente anterior, ou
-/// pilha curta de até dois adjetivos plurais intervenientes (com
-/// um "e" opcional entre eles) ancorada em determinante ou
-/// numeral e seguida de substantivo plural de conteúdo. Numeral
-/// inclui a classe fechada, algarismo puro (com indicador
-/// ordinal opcional) e ordinais além de terceiro. Fora desse
-/// contexto vale o contraste, e o resíduo (ex.: "conforme mas
-/// listas" nu, sem âncora; pilha com mais de dois adjetivos
-/// intervenientes ou sem âncora; numeral em forma mista como
-/// "2a") segue ambíguo na issue #172.
+/// pilha curta de até dois adjetivos plurais intervenientes em
+/// "-as"/"-es"/"-is" (com um "e" opcional entre eles) ancorada
+/// em determinante ou numeral e seguida de substantivo plural
+/// aceito pela heurística de conteúdo (pelo menos quatro
+/// letras, terminado em "-s" mas não em "-os"). Numeral inclui
+/// a classe fechada, algarismo puro (com indicador ordinal
+/// opcional) e ordinais além de terceiro. Fora desse contexto
+/// vale o contraste, e o resíduo (ex.: "conforme mas listas"
+/// nu, sem âncora; pilha com mais de dois adjetivos
+/// intervenientes ou sem âncora; interveniente fora de
+/// "-as"/"-es"/"-is", como "suas comuns mas listas";
+/// substantivo seguinte em "-os", como "suas novas mas fotos";
+/// numeral em forma mista como "2a") segue ambíguo na issue
+/// #172.
 fn normalize_text(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut normalized = String::with_capacity(text.len());
@@ -1181,7 +1186,12 @@ const ORDINAL_STEMS: &[&str] = &[
 /// listas"). Forma mista alfanumérica ("2a") fica fora e segue
 /// o resíduo nomeado da issue #172. A vírgula anterior continua
 /// preservando o contraste elíptico ("não 2, mas 3 imagens"),
-/// porque quem chama exige ausência de vírgula.
+/// porque quem chama exige ausência de vírgula. Sem vírgula, o
+/// contraste elíptico com algarismo ou ordinal antes do "mas"
+/// ("não 2 mas 3 imagens", "não quartas mas quintas imagens",
+/// "não analisa quartos mas imagens") vira falso negativo
+/// seguro, com incerteza declarada: custo nomeado da classe,
+/// M1 da auditoria da PR #202.
 fn is_numeral_token(token: &str) -> bool {
     if NUMERAL_TOKENS.contains(&token) {
         return true;
@@ -1201,22 +1211,29 @@ fn is_numeral_token(token: &str) -> bool {
 }
 
 /// Adjetivo plural interveniente na pilha antes do "mas" sem
-/// acento ("suas novas mas listas"): forma feminina plural em
-/// "-as" ou invariante plural em "-es"/"-is" ("recentes",
-/// "difíceis" sem acento), concordando com o adjetivo "más".
-/// Token funcional, determinante, numeral, pronome, negação ou
-/// conectivo nunca é interveniente, e advérbios plurais em
-/// "-is" de classe fechada ("mais", "demais") ficam fora. A
-/// morfologia sozinha não separa adjetivo de substantivo
-/// feminino plural ("novas" × "listas"): quem delimita é a
-/// janela curta ancorada em determinante ou numeral, sem
-/// vírgula, seguida de substantivo plural de conteúdo, em
-/// `mas_is_adjective_in_pile`. O custo nomeado é o contraste
-/// elíptico sem vírgula com substantivo plural depois do "mas"
-/// ("não analisa as novas mas imagens", lido como "as novas
-/// más imagens") virar falso negativo seguro, com incerteza
-/// declarada; com vírgula ou com verbo depois do "mas" o
-/// contraste segue fechando o positivo.
+/// acento ("suas novas mas listas"): pelo menos quatro letras,
+/// forma feminina plural em "-as" ou invariante plural em
+/// "-es"/"-is" ("recentes", "difíceis" sem acento), concordando
+/// com o adjetivo "más". Interveniente fora dessas terminações
+/// segue contraste, resíduo nomeado da issue #172 (B1 da
+/// auditoria da PR #202): "-ns" ("suas comuns mas listas"),
+/// masculino plural em "-os" ("seus novos mas listas") e forma
+/// com menos de quatro letras. Token funcional, determinante,
+/// numeral, pronome, negação ou conectivo nunca é interveniente,
+/// e advérbios plurais em "-is" de classe fechada ("mais",
+/// "demais") ficam fora. A morfologia sozinha não separa
+/// adjetivo de substantivo feminino plural ("novas" ×
+/// "listas"): quem delimita é a janela curta ancorada em
+/// determinante ou numeral, sem vírgula, seguida de substantivo
+/// plural aceito pela heurística de conteúdo, em
+/// `mas_is_adjective_in_pile`. O custo nomeado é a classe do
+/// contraste elíptico sem vírgula em contexto coberto virar
+/// falso negativo seguro, com incerteza declarada: substantivo
+/// no lugar do adjetivo interveniente ("não analisa as novas
+/// mas imagens", lido como "as novas más imagens"; "não analisa
+/// suas listas mas imagens") e token imediato determinante ou
+/// numeral (ver `is_numeral_token`); com vírgula ou com verbo
+/// depois do "mas" o contraste segue fechando o positivo.
 fn is_plural_adjective_token(token: &str) -> bool {
     token.chars().count() >= 4
         && token.chars().all(|c| c.is_alphabetic())
@@ -1238,12 +1255,22 @@ fn is_plural_adjective_token(token: &str) -> bool {
 /// opcional entre eles ("suas novas e antigas mas listas"),
 /// até uma âncora determinante ou numeral, sem vírgula antes
 /// de nenhum interveniente nem do "mas", e exige substantivo
-/// plural de conteúdo logo depois do "mas", sem vírgula, para
-/// o contraste com verbo depois ("não analisa as listas mas
-/// analisa imagens") seguir contraste. Sem âncora ("conforme
-/// mas listas" nu, "conforme novas antigas mas listas"), com
-/// mais de dois intervenientes ou com substantivo singular
-/// depois, segue contraste: resíduo nomeado da issue #172.
+/// plural aceito pela heurística de conteúdo logo depois do
+/// "mas", sem vírgula, para o contraste com verbo depois ("não
+/// analisa as listas mas analisa imagens") seguir contraste. A
+/// condição do substantivo seguinte é exata: pelo menos quatro
+/// letras, terminado em "-s" mas não em "-os" e aprovado por
+/// `is_content_noun` (sem morfologia adjetival, participial ou
+/// verbal). Sem âncora ("conforme mas listas" nu, "conforme
+/// novas antigas mas listas"), com mais de dois intervenientes,
+/// com interveniente fora de "-as"/"-es"/"-is" ("suas comuns
+/// mas listas"), com substantivo singular depois ou com
+/// substantivo seguinte em "-os" mesmo feminino plural ("suas
+/// novas mas fotos", "suas novas mas relatórios"), com menos
+/// de quatro letras ("suas novas mas pés") ou rejeitado por
+/// `is_content_noun` ("suas novas mas analisadas listas"),
+/// segue contraste e pode encerrar o alcance da negação:
+/// resíduo nomeado da issue #172 (B1 da auditoria da PR #202).
 fn mas_is_adjective_in_pile(
     tokens: &[String],
     comma_before: &[bool],
@@ -1252,9 +1279,12 @@ fn mas_is_adjective_in_pile(
     let Some((next, next_comma)) = following else {
         return false;
     };
-    // Substantivo plural de conteúdo depois do "mas": plural em
-    // "-s" que não seja masculino em "-os" ("listas", "imagens",
-    // "condições" sem acento), para concordar com "más".
+    // Substantivo plural depois do "mas": pelo menos quatro
+    // letras, plural em "-s" mas não em "-os" ("listas",
+    // "imagens", "condições" sem acento; "fotos" e "relatórios"
+    // ficam fora) e aprovado por `is_content_noun`, para
+    // concordar com "más". Fora disso segue contraste: resíduo
+    // nomeado da issue #172.
     if next_comma
         || next.chars().count() < 4
         || !next.ends_with('s')
@@ -1399,9 +1429,16 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
             // novas mas listas") fecha pela varredura curta de
             // `mas_is_adjective_in_pile`. Fora desses contextos
             // (ex.: "conforme mas listas" nu, sem âncora; pilha
-            // com mais de dois adjetivos intervenientes) o "mas"
-            // segue ambíguo e vale como contraste, resíduo
-            // nomeado na issue #172. O adjetivo entra no segmento
+            // com mais de dois adjetivos intervenientes;
+            // interveniente fora de "-as"/"-es"/"-is", como
+            // "suas comuns mas listas"; substantivo seguinte em
+            // "-os", como "suas novas mas fotos") o "mas" segue
+            // ambíguo e vale como contraste, resíduo nomeado na
+            // issue #172. O custo nomeado da classe é o contraste
+            // elíptico sem vírgula em contexto coberto ("não
+            // analisa suas listas mas imagens", "não 2 mas 3
+            // imagens") virar falso negativo seguro. O adjetivo
+            // entra no segmento
             // como o marcador "maas" de `normalize_text`.
             let following = raw_tokens
                 .get(index + 1)
@@ -4533,7 +4570,17 @@ mod recommendation_tests {
         // ordinal, e o resíduo delimitado segue contraste
         // ("conforme mas listas" nu, sem âncora; pilha com três
         // adjetivos intervenientes; substantivo singular depois
-        // do "mas" da pilha).
+        // do "mas" da pilha). B1 da auditoria da PR #202: a
+        // condição morfológica exata da pilha deixa fora, como
+        // resíduo nomeado da #172, substantivo seguinte em "-os"
+        // mesmo feminino plural ("suas novas mas fotos",
+        // "suas novas mas relatórios"), substantivo seguinte com
+        // menos de quatro letras ("suas novas mas pés") ou
+        // rejeitado pela heurística de conteúdo ("suas novas
+        // mas analisadas listas") e adjetivo interveniente fora
+        // de "-as"/"-es"/"-is" ("suas comuns mas listas", em
+        // "-ns"); todos seguem contraste aqui, sem inversão
+        // nova além do resíduo nomeado.
         for responsibilities in [
             "Não cuida de fotos, mas analisa imagens",
             "Não é texto, mas imagem",
@@ -4550,6 +4597,11 @@ mod recommendation_tests {
             "Não, conforme mas listas de relatórios, analisa imagens",
             "Não, conforme suas novas recentes antigas mas listas de relatórios, analisa imagens",
             "Não, conforme suas novas mas lista de relatórios, analisa imagens",
+            "Não, conforme suas novas mas fotos de relatórios, analisa imagens",
+            "Não, conforme suas novas mas relatórios de imagens, analisa imagens",
+            "Não, conforme suas novas mas pés de relatórios, analisa imagens",
+            "Não, conforme suas novas mas analisadas listas de relatórios, analisa imagens",
+            "Não, conforme suas comuns mas listas de relatórios, analisa imagens",
             "Não, peru revisa relatórios, analisa imagens",
         ] {
             let recommendation =
@@ -4562,6 +4614,49 @@ mod recommendation_tests {
             assert!(
                 !recommendation.uncertain,
                 "positivo de contraste não declara incerteza: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn contraste_eliptico_sem_virgula_vira_falso_negativo_seguro() {
+        // M1 da auditoria da PR #202: o custo nomeado é a classe
+        // inteira do contraste elíptico sem vírgula em contexto
+        // coberto, não só o exemplo da pilha. Substantivo no
+        // lugar do adjetivo interveniente ("não analisa as novas
+        // mas imagens", "não analisa suas listas mas imagens") e
+        // token imediato determinante ou numeral, mesmo
+        // substantivo ou algarismo ("não 2 mas 3 imagens", "não
+        // quartas mas quintas imagens", "não analisa quartos
+        // mas imagens"), leem o "mas" como adjetivo e viram
+        // falso negativo seguro: tier padrão, incerteza
+        // declarada e nenhum sinal visual afirmado. Com vírgula
+        // anterior o contraste segue fechando o positivo, como
+        // nas guardas do teste de contraste genuíno.
+        for responsibilities in [
+            "Não analisa as novas mas imagens",
+            "Não analisa suas listas mas imagens",
+            "Não 2 mas 3 imagens",
+            "Não quartas mas quintas imagens",
+            "Não analisa quartos mas imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
             );
         }
     }

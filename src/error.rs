@@ -185,7 +185,8 @@ impl TinaError {
     }
 }
 
-/// URL com credencial embutida (`https://usuario:senha@host`) é
+/// URL com credencial embutida (`https://usuario:senha@host` ou
+/// a forma sem esquema `//usuario:senha@host`) é
 /// detalhe interno: o `@` antes do primeiro `/`, `?` ou `#` após o
 /// esquema só aparece com userinfo. Link web comum, sem userinfo,
 /// continua atravessando (R1).
@@ -201,6 +202,47 @@ fn has_url_with_credential(lowered: &str) -> bool {
             return true;
         }
         rest = &after_scheme[authority_end..];
+    }
+    // Forma sem esquema (M2 menor da auditoria da #194):
+    // `//usuario:senha@host` também embute credencial. Exige
+    // dois-pontos no userinfo para não barrar texto comum com
+    // `//` ou arroba solta, e a autoridade encerra em espaço ou
+    // delimitador, como no mascaramento de links.
+    let mut rest = lowered;
+    while let Some(pos) = rest.find("//") {
+        let after = &rest[pos + 2..];
+        let authority_end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '?'
+                            | '#'
+                            | ';'
+                            | ','
+                            | '<'
+                            | '>'
+                            | '"'
+                            | '\''
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | '|'
+                            | '\\'
+                            | '`'
+                    )
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') && !host.is_empty() {
+                return true;
+            }
+        }
+        rest = &after[authority_end..];
     }
     false
 }
@@ -296,23 +338,95 @@ fn inference_ipc_message(message: &str) -> Option<String> {
     Some(guidance.to_string())
 }
 
-/// Classificação fechada das orientações de ferramenta que o
-/// proprietário precisa ler no `chat_generate` (M3 da #169): o
-/// plano ativo orienta a decisão pendente. Falhas internas de
-/// protocolo de ferramenta não atravessam como texto livre.
+/// Classificação fechada das orientações de ferramenta e de
+/// plano que o proprietário precisa ler (M3 e M3 restante da
+/// #169): plano ativo, plano já decidido ou em estado que não
+/// permite cancelar, retomar ou substituir, e plano alterado
+/// após a apresentação. Falhas internas de protocolo de
+/// ferramenta não atravessam como texto livre.
 fn tool_ipc_message(message: &str) -> Option<String> {
-    match message.trim() {
+    let message = message.trim();
+    // Plano ativo com o id embutido (criação do plano): a
+    // orientação atravessa sem o identificador interno.
+    if message.starts_with("já existe um plano ativo (")
+        && message.ends_with("); aprove, recuse ou cancele antes de continuar")
+    {
+        return Some(
+            "Já existe um plano ativo. Aprove, recuse ou cancele o plano atual antes de continuar."
+                .to_string(),
+        );
+    }
+    // Estado do plano/etapa só atravessa traduzido e vindo da
+    // lista fechada de estados conhecidos; estado desconhecido
+    // (texto futuro ou contaminado) vira a genérica da área.
+    for (prefix, guidance) in [
+        (
+            "plano não está aguardando autorização: ",
+            "Este plano não está aguardando autorização",
+        ),
+        (
+            "plano não pode ser cancelado no estado ",
+            "Este plano não pode ser cancelado",
+        ),
+        (
+            "plano não pode ser retomado no estado ",
+            "Este plano não pode ser retomado",
+        ),
+        (
+            "etapa em estado não executável: ",
+            "Uma etapa do plano não está executável",
+        ),
+    ] {
+        if let Some(state) = message.strip_prefix(prefix) {
+            let label = plan_state_label(state.trim())?;
+            return Some(format!("{guidance} (estado atual: {label})."));
+        }
+    }
+    let guidance = match message {
         "já existe um plano ativo; aprove, recuse, cancele ou substitua o plano atual antes de continuar" => {
-            Some(
-                "Já existe um plano ativo. Aprove, recuse, cancele ou substitua o plano atual antes de continuar."
-                    .to_string(),
-            )
+            "Já existe um plano ativo. Aprove, recuse, cancele ou substitua o plano atual antes de continuar."
         }
         "mensagem ausente" => {
-            Some("Nenhuma mensagem disponível para continuar. Envie uma mensagem e tente novamente.".to_string())
+            "Nenhuma mensagem disponível para continuar. Envie uma mensagem e tente novamente."
         }
-        _ => None,
-    }
+        // Orientações de plano dos comandos de decisão, retomada,
+        // cancelamento e substituição (M3 restante da #169): o
+        // usuário precisa ler por que o plano não avançou, sem
+        // detalhe interno.
+        "o plano foi alterado após a apresentação; nova autorização necessária" => {
+            "O plano foi alterado após a apresentação. Revise o plano e autorize novamente."
+        }
+        "plano não autorizado ou alterado após decisão" => {
+            "O plano não está autorizado ou foi alterado após a decisão. Revise o plano e tente novamente."
+        }
+        "somente plano ativo pode ser substituído" => {
+            "Somente um plano ativo pode ser substituído."
+        }
+        "plano excede limite de chamadas" => {
+            "O plano excede o limite de chamadas permitido. Reduza as etapas e tente novamente."
+        }
+        _ => return None,
+    };
+    Some(guidance.to_string())
+}
+
+/// Rótulo pt-BR dos estados conhecidos de plano e de etapa, para
+/// a orientação de estado atravessar legível sem expor o código
+/// interno. Estado fora da lista não tem rótulo e genericiza.
+fn plan_state_label(state: &str) -> Option<&'static str> {
+    Some(match state {
+        "draft" => "rascunho",
+        "awaiting_authorization" => "aguardando autorização",
+        "authorized" => "autorizado",
+        "running" => "em execução",
+        "completed" | "executed" => "concluído",
+        "failed" => "com falha",
+        "cancelled" => "cancelado",
+        "superseded" => "substituído",
+        "planned" => "planejado",
+        "skipped" => "ignorado",
+        _ => return None,
+    })
 }
 
 /// Mensagem de domínio para violação de unicidade nas áreas

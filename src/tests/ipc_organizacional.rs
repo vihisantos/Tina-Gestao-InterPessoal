@@ -326,6 +326,120 @@ fn ipc_message_m3_preserva_orientacao_de_inferencia_e_barra_interno() {
     assert_eq!(link, "veja https://exemplo.com/ajuda para detalhes");
 }
 
+#[test]
+fn ipc_message_m3_restante_planos_e_ferramentas() {
+    // Orientações de plano dos comandos de decisão, retomada,
+    // cancelamento e substituição atravessam legíveis (M3
+    // restante da #169), com o estado traduzido e sem código
+    // interno nem identificador do plano.
+    for (erro, esperado) in [
+        (
+            "plano não está aguardando autorização: cancelled",
+            "Este plano não está aguardando autorização (estado atual: cancelado).",
+        ),
+        (
+            "plano não pode ser cancelado no estado completed",
+            "Este plano não pode ser cancelado (estado atual: concluído).",
+        ),
+        (
+            "plano não pode ser retomado no estado superseded",
+            "Este plano não pode ser retomado (estado atual: substituído).",
+        ),
+        (
+            "o plano foi alterado após a apresentação; nova autorização necessária",
+            "O plano foi alterado após a apresentação. Revise o plano e autorize novamente.",
+        ),
+        (
+            "somente plano ativo pode ser substituído",
+            "Somente um plano ativo pode ser substituído.",
+        ),
+        (
+            "já existe um plano ativo (9f2c-id-interno); aprove, recuse ou cancele antes de continuar",
+            "Já existe um plano ativo. Aprove, recuse ou cancele o plano atual antes de continuar.",
+        ),
+    ] {
+        let msg = TinaError::ToolError(erro.into()).ipc_message("planos");
+        assert_eq!(msg, esperado, "{erro}");
+        assert_sem_detalhe_interno(&msg);
+        assert!(!msg.contains("9f2c"), "{msg}");
+    }
+
+    // Estado fora da lista fechada não atravessa: vira a genérica
+    // da área, mesmo com o prefixo conhecido.
+    let desconhecido =
+        TinaError::ToolError("plano não pode ser cancelado no estado nvapi-segredo".into())
+            .ipc_message("planos");
+    assert_eq!(
+        desconhecido,
+        "Não foi possível concluir a operação de planos. Tente novamente."
+    );
+
+    // Domínio de ferramentas e de sessão atravessa como nos
+    // demais comandos: ferramenta sem permissão e plano
+    // inexistente continuam legíveis para o proprietário.
+    let sem_permissao =
+        TinaError::PermissionDenied("ferramenta ou aplicativo não delegável".into())
+            .ipc_message("ferramentas");
+    assert!(sem_permissao.contains("não delegável"), "{sem_permissao}");
+    let inexistente = TinaError::Unauthorized("plano inexistente".into()).ipc_message("planos");
+    assert!(inexistente.contains("plano inexistente"), "{inexistente}");
+
+    // Interno continua barrado nas áreas novas: SQL, caminho,
+    // credencial e corpo cru viram a genérica nomeando a área.
+    for contaminada in [
+        "SELECT * FROM chat_tool_plans WHERE id = ?",
+        "falha em C:/Users/vitor/tina.db",
+        "chave nvapi-segredo123 recusada",
+    ] {
+        for (area, msg) in [
+            (
+                "ferramentas",
+                TinaError::ToolError(contaminada.into()).ipc_message("ferramentas"),
+            ),
+            (
+                "planos",
+                TinaError::Other(contaminada.into()).ipc_message("planos"),
+            ),
+        ] {
+            assert_eq!(
+                msg,
+                format!("Não foi possível concluir a operação de {area}. Tente novamente."),
+                "{contaminada}"
+            );
+            assert_sem_detalhe_interno(&msg);
+        }
+    }
+
+    // M2 menor da auditoria da #194: URL com credencial sem
+    // esquema também é barrada; link protocol-relative comum e
+    // texto com `//` sem credencial atravessam.
+    let sem_esquema =
+        TinaError::Other("veja //usuario:senha@exemplo.com/ajuda".into()).ipc_message("chat");
+    assert_eq!(
+        sem_esquema,
+        "Não foi possível concluir a operação de chat. Tente novamente."
+    );
+    for legitima in [
+        "veja //exemplo.com/ajuda para detalhes",
+        "opção a // b para confirmar",
+    ] {
+        let msg = TinaError::Other(legitima.into()).ipc_message("chat");
+        assert_eq!(msg, legitima);
+    }
+
+    // M3 menor da auditoria da #194: a rota de streaming sinaliza
+    // só o código (`NVIDIA HTTP <código>`) e a orientação sai
+    // pela faixa; a forma antiga com texto do provedor não
+    // atravessa.
+    let recusada = TinaError::Inference("NVIDIA HTTP 401".into()).ipc_message("chat");
+    assert!(recusada.contains("recusou a chave"), "{recusada}");
+    let antiga = TinaError::Inference("API error: 401 Unauthorized".into()).ipc_message("chat");
+    assert_eq!(
+        antiga,
+        "Não foi possível concluir a operação de chat. Tente novamente."
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Caminho dos comandos organizacionais (TinaApp)
 // ---------------------------------------------------------------------------

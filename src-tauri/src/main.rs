@@ -464,14 +464,17 @@ async fn chat_decide_department(
 fn list_tool_catalog(
     app: State<'_, TinaApp>,
 ) -> Result<Vec<tina::infra::tool_access::ToolEntry>, String> {
-    app.owner_tool_catalog().map_err(|e| e.to_string())
+    app.owner_tool_catalog()
+        .map_err(|e| e.ipc_message("ferramentas"))
 }
 
 #[tauri::command]
 async fn list_tool_grants(
     app: State<'_, TinaApp>,
 ) -> Result<Vec<tina::infra::tool_access::ToolGrant>, String> {
-    app.owner_tool_grants().await.map_err(|e| e.to_string())
+    app.owner_tool_grants()
+        .await
+        .map_err(|e| e.ipc_message("ferramentas"))
 }
 
 #[tauri::command]
@@ -483,7 +486,7 @@ async fn change_tool_access(
 ) -> Result<(), String> {
     app.owner_change_tool_access(&employee_id, &action, &key)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("ferramentas"))
 }
 
 #[tauri::command]
@@ -504,7 +507,7 @@ async fn chat_pending_plan(
 ) -> Result<Option<tina::orchestration::plan::PlanCard>, String> {
     app.owner_pending_plan(&session_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("planos"))
 }
 
 #[tauri::command]
@@ -517,7 +520,7 @@ async fn chat_decide_plan(
 ) -> Result<tina::PlanDecision, String> {
     app.owner_decide_plan(&session_id, &plan_id, &fingerprint, approved)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("planos"))
 }
 
 #[tauri::command]
@@ -528,7 +531,7 @@ async fn chat_resume_plan(
 ) -> Result<tina::PlanDecision, String> {
     app.owner_resume_plan(&session_id, &plan_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("planos"))
 }
 
 #[tauri::command]
@@ -540,7 +543,7 @@ async fn chat_cancel_plan(
 ) -> Result<tina::PlanDecision, String> {
     app.owner_cancel_plan(&session_id, &plan_id, &reason)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("planos"))
 }
 
 #[tauri::command]
@@ -552,7 +555,7 @@ async fn chat_supersede_plan(
 ) -> Result<tina::PlanDecision, String> {
     app.owner_supersede_plan(&session_id, &plan_id, &reason)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("planos"))
 }
 
 #[tauri::command]
@@ -562,7 +565,7 @@ fn chat_cancel(
     run_id: String,
 ) -> Result<(), String> {
     app.require_owner(tina::core::authorization::Operation::Write)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("chat"))?;
     run.cancel(Some(&run_id))
 }
 

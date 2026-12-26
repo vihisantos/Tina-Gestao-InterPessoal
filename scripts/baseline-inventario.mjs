@@ -19,7 +19,14 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const SENSITIVE_NAME = /(^|\/)(\.env|.*(credential|secret|token|password|passwd).*|.*\.db(-wal|-shm)?|.*\.(pem|key))$/i;
+const SENSITIVE_NAME =
+  /(^|\/)(\.env(\..*)?|\.npmrc|\.netrc|\.git-credentials|id_(rsa|dsa|ecdsa|ed25519)(\..*)?|.*(credential|credencial|secret|segredo|token|password|passwd|senha|api[_-]?key|private[_-]?key).*|.*\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?|.*\.(pem|key|pfx|p12))$/i;
+
+// Ordenação por code units: determinística entre máquinas, sem depender do
+// locale/ICU (localeCompare varia com o locale).
+export function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 export function sha256Hex(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -35,7 +42,7 @@ export function inventoryMigrations(entries) {
       bytes: e.bytes.length,
       sha256: sha256Hex(e.bytes)
     }))
-    .sort((a, b) => a.number - b.number || a.file.localeCompare(b.file));
+    .sort((a, b) => a.number - b.number || compareCodeUnits(a.file, b.file));
   const present = new Set(items.map((i) => i.number));
   const max = items.length ? items[items.length - 1].number : 0;
   const gaps = [];
@@ -43,7 +50,13 @@ export function inventoryMigrations(entries) {
   const duplicates = items
     .filter((item, idx) => idx > 0 && item.number === items[idx - 1].number)
     .map((item) => item.number);
-  return { items, gaps, duplicates };
+  // .sql sem prefixo numérico não é migration numerada, mas não some em
+  // silêncio: é nomeado no relatório.
+  const unnumbered = entries
+    .filter((e) => /\.sql$/i.test(e.name) && !/^\d+_.*\.sql$/i.test(e.name))
+    .map((e) => e.name)
+    .sort(compareCodeUnits);
+  return { items, gaps, duplicates, unnumbered };
 }
 
 export function parseCargoPackageVersion(manifestText) {
@@ -54,7 +67,7 @@ export function parseCargoPackageVersion(manifestText) {
 // Nomes da árvore suja: relativos ao repo; nomes sensíveis são omitidos.
 export function sanitizeDirtyNames(names) {
   return [...names]
-    .sort((a, b) => a.localeCompare(b))
+    .sort(compareCodeUnits)
     .map((name) => (SENSITIVE_NAME.test(name) ? '[nome omitido]' : name));
 }
 
@@ -86,37 +99,61 @@ function readText(path) {
   }
 }
 
+// Comando de versão de uma ferramenta. No Windows, npm é um .cmd e o Node
+// recusa spawnar .bat/.cmd sem shell desde a CVE-2024-27980 (EINVAL); por
+// isso o npm roda via cmd.exe com argumentos fixos e literais (sem entrada
+// do usuário, sem shell: true). rustc/cargo/git são .exe e vão direto.
+export function toolVersionCommand(tool, platform = process.platform) {
+  if (tool === 'npm' && platform === 'win32') {
+    return { command: 'cmd.exe', args: ['/d', '/s', '/c', 'npm.cmd', '--version'] };
+  }
+  return { command: tool, args: ['--version'] };
+}
+
+// bundle.targets no Tauri pode ser lista ou string única (ex.: "all").
+export function normalizeBundleTargets(targets) {
+  if (typeof targets === 'string') return targets ? [targets] : [];
+  if (!Array.isArray(targets)) return [];
+  return targets.filter((t) => typeof t === 'string').sort(compareCodeUnits);
+}
+
+// Nomes da saída de `git status --porcelain` (rename e aspas tratados).
+export function parseDirtyNames(status) {
+  return status
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => {
+      const path = line.slice(3);
+      const renamed = path.includes(' -> ') ? path.split(' -> ')[1] : path;
+      return renamed.replace(/^"|"$/g, '');
+    });
+}
+
 export function collectBaseline(root, options = {}) {
   const exec = options.exec ?? defaultExec;
-  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const platform = options.platform ?? process.platform;
+  const toolVersion = (tool) => {
+    const { command, args } = toolVersionCommand(tool, platform);
+    return firstLine(exec(command, args));
+  };
 
   const branch = firstLine(exec('git', ['-C', root, 'rev-parse', '--abbrev-ref', 'HEAD']));
   const sha = firstLine(exec('git', ['-C', root, 'rev-parse', 'HEAD']));
   const status = exec('git', ['-C', root, 'status', '--porcelain']);
-  const dirtyNames =
-    status === null
-      ? null
-      : status
-          .split(/\r?\n/)
-          .filter(Boolean)
-          .map((line) => {
-            const path = line.slice(3);
-            const renamed = path.includes(' -> ') ? path.split(' -> ')[1] : path;
-            return renamed.replace(/^"|"$/g, '');
-          });
+  const dirtyNames = status === null ? null : parseDirtyNames(status);
 
   const tools = [
     { name: 'Node', version: process.version },
-    { name: 'npm', version: firstLine(exec(npmCmd, ['--version'])) },
-    { name: 'rustc', version: firstLine(exec('rustc', ['--version'])) },
-    { name: 'cargo', version: firstLine(exec('cargo', ['--version'])) }
+    { name: 'npm', version: toolVersion('npm') },
+    { name: 'rustc', version: toolVersion('rustc') },
+    { name: 'cargo', version: toolVersion('cargo') }
   ];
 
   const migrationDir = join(root, 'migration');
   const migrationEntries = existsSync(migrationDir)
     ? readdirSync(migrationDir)
         .filter((name) => name.endsWith('.sql'))
-        .sort((a, b) => a.localeCompare(b))
+        .sort(compareCodeUnits)
         .map((name) => ({ name, bytes: readFileSync(join(migrationDir, name)) }))
     : [];
   const migrations = inventoryMigrations(migrationEntries);
@@ -124,7 +161,7 @@ export function collectBaseline(root, options = {}) {
   const tauri = readJson(join(root, 'src-tauri', 'tauri.conf.json'));
   const bundle = {
     active: tauri?.bundle?.active ?? null,
-    targets: [...(tauri?.bundle?.targets ?? [])].sort((a, b) => a.localeCompare(b)),
+    targets: normalizeBundleTargets(tauri?.bundle?.targets),
     identifier: tauri?.identifier ?? null,
     version: tauri?.version ?? null
   };
@@ -189,11 +226,18 @@ export function renderBaseline(data) {
   lines.push('');
   lines.push('## Migrations versionadas');
   lines.push('');
-  lines.push(`Total: ${data.migrations.items.length} arquivo(s) em \`migration/\`.`);
+  lines.push(`Total: ${data.migrations.items.length} migration(s) numerada(s) em \`migration/\`.`);
   if (data.migrations.gaps.length) {
     lines.push(
       `Números ausentes na sequência: ${data.migrations.gaps
         .map((n) => String(n).padStart(3, '0'))
+        .join(', ')}.`
+    );
+  }
+  if (data.migrations.unnumbered?.length) {
+    lines.push(
+      `Arquivos .sql sem número (não inventariados como migration): ${data.migrations.unnumbered
+        .map((n) => `\`migration/${n}\``)
         .join(', ')}.`
     );
   }
@@ -236,20 +280,43 @@ export function renderBaseline(data) {
   return lines.join('\n');
 }
 
-function main(argv) {
+// Argumentos da CLI. Valor ausente de --out/--root é erro (como argumento
+// desconhecido), nunca fallback silencioso para stdout/diretório atual.
+export function parseCliArgs(argv) {
   let out = null;
-  let root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  let root = null;
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--out') out = argv[++i] ?? null;
-    else if (argv[i] === '--root') root = resolve(argv[++i] ?? '.');
-    else {
-      process.stderr.write(`argumento desconhecido: ${argv[i]}\nuso: node scripts/baseline-inventario.mjs [--root <dir>] [--out <arquivo>]\n`);
-      process.exitCode = 2;
-      return;
+    if (argv[i] === '--out' || argv[i] === '--root') {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith('--')) {
+        throw new Error(`argumento ${argv[i]} sem valor`);
+      }
+      if (argv[i] === '--out') out = value;
+      else root = value;
+      i += 1;
+    } else {
+      throw new Error(`argumento desconhecido: ${argv[i]}`);
     }
   }
+  return { out, root };
+}
+
+function main(argv) {
+  let parsed;
+  try {
+    parsed = parseCliArgs(argv);
+  } catch (error) {
+    process.stderr.write(
+      `${error.message}\nuso: node scripts/baseline-inventario.mjs [--root <dir>] [--out <arquivo>]\n`
+    );
+    process.exitCode = 2;
+    return;
+  }
+  const root = parsed.root
+    ? resolve(parsed.root)
+    : resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const report = renderBaseline(collectBaseline(root));
-  if (out) writeFileSync(resolve(out), report, 'utf8');
+  if (parsed.out) writeFileSync(resolve(parsed.out), report, 'utf8');
   else process.stdout.write(report);
 }
 

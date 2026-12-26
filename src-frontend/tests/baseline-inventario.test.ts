@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,5 +70,96 @@ describe('baseline-inventario (scripts/baseline-inventario.mjs)', () => {
       '[nome omitido]',
       'src/app.ts'
     ]);
+  });
+
+  it('detecta npm no Windows via cmd.exe, nunca spawnando npm.cmd direto (CVE-2024-27980)', () => {
+    expect(baseline.toolVersionCommand('npm', 'win32')).toEqual({
+      command: 'cmd.exe',
+      args: ['/d', '/s', '/c', 'npm.cmd', '--version']
+    });
+    expect(baseline.toolVersionCommand('npm', 'linux')).toEqual({
+      command: 'npm',
+      args: ['--version']
+    });
+    const calls: Array<[string, string[]]> = [];
+    const data = baseline.collectBaseline(repoRoot, {
+      platform: 'win32',
+      exec: (command: string, args: string[]) => {
+        calls.push([command, args]);
+        return command === 'cmd.exe' ? '10.9.4\n' : null;
+      }
+    });
+    expect(calls).toContainEqual(['cmd.exe', ['/d', '/s', '/c', 'npm.cmd', '--version']]);
+    expect(calls.some(([command]) => command.endsWith('.cmd'))).toBe(false);
+    expect(data.tools.find((t: { name: string }) => t.name === 'npm').version).toBe('10.9.4');
+  });
+
+  it('omite nomes sensíveis ampliados da árvore suja', () => {
+    const names = [
+      '.env.local',
+      '.env.production',
+      'config/.npmrc',
+      'dados.sqlite',
+      'dados.sqlite3-journal',
+      'id_rsa',
+      'id_rsa.pub',
+      'certificado.pfx',
+      'minha-senha.txt',
+      'src/app.ts'
+    ];
+    const sanitized = baseline.sanitizeDirtyNames(names);
+    expect(sanitized.filter((n: string) => n !== '[nome omitido]')).toEqual(['src/app.ts']);
+    expect(sanitized).toHaveLength(names.length);
+  });
+
+  it('--out/--root sem valor e argumento desconhecido são erro, sem fallback', () => {
+    expect(() => baseline.parseCliArgs(['--out'])).toThrow('--out sem valor');
+    expect(() => baseline.parseCliArgs(['--root'])).toThrow('--root sem valor');
+    expect(() => baseline.parseCliArgs(['--out', '--root', 'x'])).toThrow('--out sem valor');
+    expect(() => baseline.parseCliArgs(['--desconhecido'])).toThrow('desconhecido');
+    expect(baseline.parseCliArgs(['--root', 'repo', '--out', 'r.md'])).toEqual({
+      root: 'repo',
+      out: 'r.md'
+    });
+    expect(baseline.parseCliArgs([])).toEqual({ root: null, out: null });
+  });
+
+  it('targets string, .sql sem número nomeado e duplicidade detectada', () => {
+    expect(baseline.normalizeBundleTargets('all')).toEqual(['all']);
+    expect(baseline.normalizeBundleTargets(['nsis', 'msi'])).toEqual(['msi', 'nsis']);
+    expect(baseline.normalizeBundleTargets(undefined)).toEqual([]);
+    const inv = baseline.inventoryMigrations([
+      { name: '001_a.sql', bytes: Buffer.from('a') },
+      { name: '001_b.sql', bytes: Buffer.from('b') },
+      { name: 'extra.sql', bytes: Buffer.from('c') }
+    ]);
+    expect(inv.duplicates).toEqual([1]);
+    expect(inv.unnumbered).toEqual(['extra.sql']);
+    expect(inv.items).toHaveLength(2);
+  });
+
+  it('versões desalinhadas e parsing da árvore suja (rename e aspas)', () => {
+    expect(
+      baseline.parseDirtyNames(' M src/app.ts\nR  antigo.ts -> novo.ts\n?? "com espaco.txt"\n')
+    ).toEqual(['src/app.ts', 'novo.ts', 'com espaco.txt']);
+    const root = mkdtempSync(join(tmpdir(), 'tina-baseline-'));
+    try {
+      mkdirSync(join(root, 'src-frontend'), { recursive: true });
+      mkdirSync(join(root, 'src-tauri'), { recursive: true });
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version: '0.1.0' }));
+      writeFileSync(join(root, 'src-frontend', 'package.json'), JSON.stringify({ version: '0.2.0' }));
+      writeFileSync(join(root, 'Cargo.toml'), '[package]\nversion = "0.1.0"\n');
+      writeFileSync(join(root, 'src-tauri', 'Cargo.toml'), '[package]\nversion = "0.1.0"\n');
+      writeFileSync(
+        join(root, 'src-tauri', 'tauri.conf.json'),
+        JSON.stringify({ version: '0.1.0', identifier: 'x', bundle: { active: false, targets: 'all' } })
+      );
+      const data = baseline.collectBaseline(root, { exec: () => null });
+      expect(data.aligned).toBe(false);
+      expect(data.bundle.targets).toEqual(['all']);
+      expect(baseline.renderBaseline(data)).toContain('Alinhadas: NÃO');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

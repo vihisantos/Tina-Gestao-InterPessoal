@@ -440,6 +440,60 @@ fn ipc_message_m3_restante_planos_e_ferramentas() {
     );
 }
 
+#[test]
+fn ipc_message_menores_auditoria_196() {
+    // M1: o estado real `rejected` (plano recusado) tem rótulo
+    // pt-BR e a orientação atravessa legível, sem genericizar.
+    for (erro, esperado) in [
+        (
+            "plano não pode ser cancelado no estado rejected",
+            "Este plano não pode ser cancelado (estado atual: recusado).",
+        ),
+        (
+            "plano não está aguardando autorização: rejected",
+            "Este plano não está aguardando autorização (estado atual: recusado).",
+        ),
+    ] {
+        let msg = TinaError::ToolError(erro.into()).ipc_message("planos");
+        assert_eq!(msg, esperado, "{erro}");
+        assert_sem_detalhe_interno(&msg);
+    }
+
+    // M2: a segunda camada barra URL sem esquema com credencial
+    // usando `;` no userinfo e a forma percent-encoded dos
+    // dois-pontos, inclusive combinadas.
+    for contaminada in [
+        "veja //usuario:senha;extra@exemplo.com/ajuda",
+        "veja //usuario%3Asenha@exemplo.com/ajuda",
+        "veja //usuario%3asenha;extra@exemplo.com/ajuda",
+    ] {
+        for msg in [
+            TinaError::Other(contaminada.into()).ipc_message("chat"),
+            TinaError::Validation(contaminada.into()).ipc_message("chat"),
+        ] {
+            assert_eq!(
+                msg, "Não foi possível concluir a operação de chat. Tente novamente.",
+                "{contaminada}"
+            );
+            assert!(!msg.contains("senha"), "{msg}");
+        }
+    }
+
+    // Sem falso positivo novo: link protocol-relative comum
+    // (com porta ou parâmetro após a barra) e texto com `//`
+    // atravessam como estão.
+    for legitima in [
+        "veja //exemplo.com/ajuda para detalhes",
+        "veja //exemplo.com:8080/ajuda para detalhes",
+        "veja //exemplo.com/ajuda; confirmar depois",
+        "opção a // b para confirmar",
+        "reunião às 10:30 // confirmar presença",
+    ] {
+        let msg = TinaError::Other(legitima.into()).ipc_message("chat");
+        assert_eq!(msg, legitima);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Caminho dos comandos organizacionais (TinaApp)
 // ---------------------------------------------------------------------------

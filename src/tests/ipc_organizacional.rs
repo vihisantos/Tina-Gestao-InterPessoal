@@ -213,6 +213,119 @@ fn ipc_message_preserva_erros_de_dominio() {
     }
 }
 
+#[test]
+fn ipc_message_m3_preserva_orientacao_de_inferencia_e_barra_interno() {
+    // Orientação acionável conhecida atravessa em pt-BR (M3 da
+    // #169): configurar a chave, cofre, conexão e catálogo.
+    for (erro, esperado) in [
+        (
+            "configure a chave NVIDIA",
+            "Configure a chave NVIDIA para continuar.",
+        ),
+        (
+            "cofre NVIDIA requer Windows",
+            "O cofre da chave NVIDIA requer Windows.",
+        ),
+        (
+            "falha de conexão NVIDIA",
+            "Não foi possível conectar à NVIDIA. Verifique sua conexão e tente novamente.",
+        ),
+        (
+            "catálogo NVIDIA vazio",
+            "O catálogo de modelos da NVIDIA está vazio no momento. Tente novamente mais tarde.",
+        ),
+        // Recusa do provedor só pelo código vira orientação, sem
+        // corpo cru: chave recusada, limite e indisponibilidade.
+        (
+            "NVIDIA HTTP 401",
+            "A NVIDIA recusou a chave configurada. Verifique ou configure novamente a chave NVIDIA.",
+        ),
+        (
+            "NVIDIA HTTP 429",
+            "A NVIDIA atingiu o limite de uso no momento. Aguarde e tente novamente.",
+        ),
+        (
+            "NVIDIA HTTP 503",
+            "A NVIDIA está indisponível no momento. Tente novamente mais tarde.",
+        ),
+        // Detalhe estático da resposta inválida atravessa curto.
+        (
+            "resposta de extração inválida (JSON malformado); nenhuma candidata foi gravada",
+            "resposta de extração inválida (JSON malformado); nenhuma candidata foi gravada.",
+        ),
+    ] {
+        let msg = TinaError::Inference(erro.into()).ipc_message("modelos NVIDIA");
+        assert_eq!(msg, esperado, "{erro}");
+        assert_sem_detalhe_interno(&msg);
+    }
+
+    // O stream do chat sinaliza a recusa como `Other` só com o
+    // código; a orientação é a mesma, sem corpo cru.
+    let recusada = TinaError::Other("NVIDIA HTTP 403".into()).ipc_message("chat");
+    assert!(recusada.contains("recusou a chave"), "{recusada}");
+
+    // Endpoint fora do autorizado orienta sem expor a URL.
+    let endpoint =
+        TinaError::Config("endpoint NVIDIA não autorizado".into()).ipc_message("modelos NVIDIA");
+    assert_eq!(
+        endpoint,
+        "O endpoint NVIDIA configurado não é autorizado. Verifique a configuração."
+    );
+
+    // Plano ativo do chat_generate orienta a decisão pendente.
+    let plano = TinaError::ToolError(
+        "já existe um plano ativo; aprove, recuse, cancele ou substitua o plano atual antes de continuar"
+            .into(),
+    )
+    .ipc_message("chat");
+    assert!(plano.contains("plano ativo"), "{plano}");
+
+    // Interno nunca atravessa: corpo cru do provedor, chave, URL
+    // com credencial, SQL, caminho e checksum viram a genérica da
+    // área, em qualquer variante do caminho de inferência.
+    for contaminada in [
+        "{\"error\":{\"message\":\"invalid api key nvapi-segredo\"}}",
+        "falha com a chave nvapi-segredo123",
+        "Authorization: Bearer segredo",
+        "POST https://usuario:senha@integrate.api.nvidia.com/v1 falhou",
+        "SELECT * FROM employees WHERE id = ?",
+        "falha em C:/Users/vitor/tina.db",
+        "checksum da migration 020 divergente",
+        "resposta de extração inválida (nvapi-segredo); nenhuma candidata foi gravada",
+        "mensagem futura ainda não classificada do provedor",
+    ] {
+        for msg in [
+            TinaError::Inference(contaminada.into()).ipc_message("modelos NVIDIA"),
+            TinaError::ToolError(contaminada.into()).ipc_message("chat"),
+        ] {
+            assert!(
+                msg.starts_with("Não foi possível concluir a operação de "),
+                "{contaminada} -> {msg}"
+            );
+            assert_sem_detalhe_interno(&msg);
+            assert!(!msg.contains("nvapi-"), "{msg}");
+            assert!(!msg.contains("senha@"), "{msg}");
+        }
+    }
+
+    // Segunda camada de domínio também barra credencial e URL com
+    // credencial, sem barrar link web comum.
+    for contaminada in [
+        "chave nvapi-segredo123 inválida",
+        "veja https://usuario:senha@exemplo.com/ajuda",
+        "retorno com api_key=segredo",
+    ] {
+        let msg = TinaError::Other(contaminada.into()).ipc_message("chat");
+        assert_eq!(
+            msg, "Não foi possível concluir a operação de chat. Tente novamente.",
+            "{contaminada}"
+        );
+    }
+    let link =
+        TinaError::Other("veja https://exemplo.com/ajuda para detalhes".into()).ipc_message("chat");
+    assert_eq!(link, "veja https://exemplo.com/ajuda para detalhes");
+}
+
 // ---------------------------------------------------------------------------
 // Caminho dos comandos organizacionais (TinaApp)
 // ---------------------------------------------------------------------------

@@ -104,6 +104,17 @@ impl TinaError {
     /// Como segunda camada, qualquer mensagem de domínio que contenha
     /// marcadores de detalhe interno também é substituída pela
     /// mensagem genérica.
+    ///
+    /// M3 (#169): inferência e ferramenta não atravessam como texto
+    /// livre, porque o corpo cru do provedor, uma URL com credencial
+    /// ou a chave poderiam vir embutidos numa mensagem futura dessas
+    /// variantes. Só orientações conhecidas e seguras (lista fechada
+    /// em `inference_ipc_message`/`tool_ipc_message`) viram texto
+    /// pt-BR acionável — por exemplo, configurar a chave NVIDIA,
+    /// chave recusada pelo provedor (HTTP 401/403) e limite de uso
+    /// (HTTP 429). Qualquer outra mensagem dessas variantes, e a
+    /// configuração fora da orientação conhecida do endpoint NVIDIA,
+    /// vira a mensagem genérica da área.
     pub fn ipc_message(&self, operation: &str) -> String {
         let generic =
             || format!("Não foi possível concluir a operação de {operation}. Tente novamente.");
@@ -127,6 +138,15 @@ impl TinaError {
             {
                 unique_violation_message(db.as_ref(), operation, &generic)
             }
+            TinaError::Inference(message) => inference_ipc_message(message).unwrap_or_else(generic),
+            TinaError::ToolError(message) => tool_ipc_message(message).unwrap_or_else(generic),
+            // Única orientação de configuração conhecida e segura do
+            // caminho de inferência: o endpoint fora do autorizado
+            // não expõe a URL configurada, só a ação de corrigir.
+            TinaError::Config(message) if message.trim() == "endpoint NVIDIA não autorizado" => {
+                "O endpoint NVIDIA configurado não é autorizado. Verifique a configuração."
+                    .to_string()
+            }
             TinaError::Database(_)
             | TinaError::Migration(_)
             | TinaError::MigrationChecksumConflict(_)
@@ -134,17 +154,26 @@ impl TinaError {
             | TinaError::Config(_)
             | TinaError::TomlParse(_)
             | TinaError::TomlWrite(_)
-            | TinaError::Inference(_)
-            | TinaError::ToolError(_)
             | TinaError::Delegation(_)
             | TinaError::Memory(_)
             | TinaError::Event(_) => generic(),
+            TinaError::Other(message) => {
+                // O stream do chat sinaliza a recusa do provedor só
+                // pelo código (`NVIDIA HTTP 401`); a orientação é a
+                // mesma classificação da inferência, sem corpo cru.
+                if let Some(guidance) = nvidia_http_message(message.trim()) {
+                    guidance
+                } else if contains_internal_detail(message) {
+                    generic()
+                } else {
+                    message.clone()
+                }
+            }
             TinaError::Auth(_)
             | TinaError::Unauthorized(_)
             | TinaError::PermissionDenied(_)
             | TinaError::Validation(_)
-            | TinaError::Hierarchy(_)
-            | TinaError::Other(_) => {
+            | TinaError::Hierarchy(_) => {
                 let message = self.to_string();
                 if contains_internal_detail(&message) {
                     generic()
@@ -153,6 +182,136 @@ impl TinaError {
                 }
             }
         }
+    }
+}
+
+/// URL com credencial embutida (`https://usuario:senha@host`) é
+/// detalhe interno: o `@` antes do primeiro `/`, `?` ou `#` após o
+/// esquema só aparece com userinfo. Link web comum, sem userinfo,
+/// continua atravessando (R1).
+fn has_url_with_credential(lowered: &str) -> bool {
+    let mut rest = lowered;
+    while let Some(pos) = rest.find("://") {
+        let after_scheme = &rest[pos + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if authority.contains('@') {
+            return true;
+        }
+        rest = &after_scheme[authority_end..];
+    }
+    false
+}
+
+/// Orientação acionável para a recusa do provedor sinalizada só
+/// pelo código HTTP, sem corpo cru da resposta: 401/403 é chave
+/// recusada, 429 é limite de uso, 404 é recurso/modelo ausente e
+/// 5xx é indisponibilidade do provedor. Código fora dessas faixas
+/// não vira orientação e cai na mensagem genérica da área.
+fn nvidia_http_message(message: &str) -> Option<String> {
+    let code: u16 = message.strip_prefix("NVIDIA HTTP ")?.trim().parse().ok()?;
+    let guidance = match code {
+        401 | 403 => {
+            "A NVIDIA recusou a chave configurada. Verifique ou configure novamente a chave NVIDIA."
+        }
+        404 => {
+            "A NVIDIA não encontrou o modelo ou recurso solicitado. Verifique o modelo configurado."
+        }
+        429 => "A NVIDIA atingiu o limite de uso no momento. Aguarde e tente novamente.",
+        500..=599 => "A NVIDIA está indisponível no momento. Tente novamente mais tarde.",
+        _ => return None,
+    };
+    Some(guidance.to_string())
+}
+
+/// Classificação fechada das mensagens de inferência conhecidas
+/// (M3 da #169): cada orientação segura e acionável do caminho
+/// NVIDIA vira texto pt-BR equivalente; qualquer outra mensagem
+/// — corpo cru do provedor, URL, chave, SQL, caminho ou texto
+/// futuro não classificado — não atravessa e vira a genérica.
+/// Nova orientação de inferência só atravessa entrando nesta
+/// lista, com teste dos dois lados.
+fn inference_ipc_message(message: &str) -> Option<String> {
+    let message = message.trim();
+    if let Some(guidance) = nvidia_http_message(message) {
+        return Some(guidance);
+    }
+    // Extração de memória e rascunho de desempenho detalham o
+    // motivo estático da resposta inválida entre parênteses. O
+    // detalhe só atravessa curto e sem marcador interno ou de
+    // credencial; o restante da frase é fixo e conhecido.
+    for (prefix, suffix) in [
+        (
+            "resposta de extração inválida (",
+            "); nenhuma candidata foi gravada",
+        ),
+        (
+            "resposta de rascunho inválida (",
+            "); nenhum rascunho foi gravado",
+        ),
+    ] {
+        if let Some(detail) = message
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+        {
+            if !detail.is_empty()
+                && detail.chars().count() <= 80
+                && !detail.contains(['{', '}', '"', '\\'])
+                && !contains_internal_detail(detail)
+            {
+                return Some(format!("{prefix}{detail}{suffix}."));
+            }
+            return None;
+        }
+    }
+    let guidance = match message {
+        "configure a chave NVIDIA" => "Configure a chave NVIDIA para continuar.",
+        "cofre NVIDIA indisponível" => {
+            "O cofre da chave NVIDIA está indisponível. Tente novamente."
+        }
+        "cofre NVIDIA requer Windows" => "O cofre da chave NVIDIA requer Windows.",
+        "cliente NVIDIA indisponível" => "O cliente NVIDIA está indisponível. Tente novamente.",
+        "falha de conexão NVIDIA" => {
+            "Não foi possível conectar à NVIDIA. Verifique sua conexão e tente novamente."
+        }
+        "resposta NVIDIA interrompida" => "A resposta da NVIDIA foi interrompida. Tente novamente.",
+        "resposta NVIDIA excede limite" => {
+            "A resposta da NVIDIA excedeu o limite aceito. Tente novamente."
+        }
+        "JSON NVIDIA inválido" | "catálogo NVIDIA inválido" => {
+            "A NVIDIA retornou uma resposta inválida. Tente novamente."
+        }
+        "NVIDIA retornou erro" => "A NVIDIA retornou um erro. Tente novamente.",
+        "catálogo NVIDIA vazio" => {
+            "O catálogo de modelos da NVIDIA está vazio no momento. Tente novamente mais tarde."
+        }
+        "resposta inválida" => "O modelo retornou uma resposta inválida. Tente novamente.",
+        "resposta do funcionário incompleta" => {
+            "A resposta do funcionário ficou incompleta. Tente novamente."
+        }
+        _ => return None,
+    };
+    Some(guidance.to_string())
+}
+
+/// Classificação fechada das orientações de ferramenta que o
+/// proprietário precisa ler no `chat_generate` (M3 da #169): o
+/// plano ativo orienta a decisão pendente. Falhas internas de
+/// protocolo de ferramenta não atravessam como texto livre.
+fn tool_ipc_message(message: &str) -> Option<String> {
+    match message.trim() {
+        "já existe um plano ativo; aprove, recuse, cancele ou substitua o plano atual antes de continuar" => {
+            Some(
+                "Já existe um plano ativo. Aprove, recuse, cancele ou substitua o plano atual antes de continuar."
+                    .to_string(),
+            )
+        }
+        "mensagem ausente" => {
+            Some("Nenhuma mensagem disponível para continuar. Envie uma mensagem e tente novamente.".to_string())
+        }
+        _ => None,
     }
 }
 
@@ -241,9 +400,29 @@ fn contains_internal_detail(message: &str) -> bool {
         "~/",
         "appdata",
         "\\\\",
+        // Credenciais e segredos nunca atravessam, mesmo embutidos
+        // numa mensagem de domínio ou num corpo cru do provedor.
+        "nvapi-",
+        "bearer ",
+        "authorization:",
+        "authorization =",
+        "api_key",
+        "api-key",
+        "x-api-key",
+        "access_token",
+        "refresh_token",
+        "token=",
+        "?key=",
+        "&key=",
+        "password=",
+        "password:",
+        "senha=",
+        "secret=",
     ];
     let lowered = message.to_lowercase();
-    MARKERS.iter().any(|marker| lowered.contains(marker)) || has_windows_path(&lowered)
+    MARKERS.iter().any(|marker| lowered.contains(marker))
+        || has_windows_path(&lowered)
+        || has_url_with_credential(&lowered)
 }
 
 /// Caminho do Windows em qualquer das formas que vazam estrutura de

@@ -1,5 +1,7 @@
 //! Ferramenta explícita de reparo: corrige somente diferenças LF/CRLF nos
-//! checksums de migrations já aplicadas, com backup verificado.
+//! checksums de migrations já aplicadas e a divergência histórica conhecida
+//! da migration 001 de `d42d7e1` (com o delta de schema correspondente),
+//! sempre com backup verificado antes de qualquer escrita.
 //!
 //! Uso: cargo run --example repair_migration_checksums -- <caminho-do-tina.db>
 
@@ -36,6 +38,12 @@ async fn main() {
                 println!("Nada a reparar: todos os checksums já correspondem ao SQL atual.");
             } else {
                 println!("Versões reparadas: {:?}", report.repaired_versions);
+                if report.historical_001_repaired {
+                    println!(
+                        "Divergência histórica da migration 001 reparada; delta de schema aplicado: {:?}",
+                        report.schema_delta_applied
+                    );
+                }
                 println!(
                     "Backup verificado: {}",
                     report

@@ -8,10 +8,17 @@ Use este procedimento **somente** quando a inicialização falhar com:
 migration N was previously applied but has been modified
 ```
 
-e o diagnóstico mostrar que a diferença é **exclusivamente** de quebra de linha
-(`LF` ↔ `CRLF`) nos arquivos de `migration/*.sql`. O SQLx 0.8.6 calcula o
-checksum com `SHA-384` sobre os bytes exatos do SQL; por isso o mesmo arquivo
-com `CRLF` e com `LF` produz hashes diferentes.
+e o diagnóstico mostrar uma destas duas causas conhecidas:
+
+1. diferença **exclusivamente** de quebra de linha (`LF` ↔ `CRLF`) nos
+   arquivos de `migration/*.sql`; ou
+2. a divergência histórica da `001_initial.sql`: banco criado com a 001 de
+   `d42d7e1`, cujo checksum difere do atual (`e5c070c`/HEAD) porque a 001
+   ganhou depois as colunas `departments.status` e `positions.status` e os
+   índices `idx_departments_status`/`idx_positions_status`.
+
+O SQLx 0.8.6 calcula o checksum com `SHA-384` sobre os bytes exatos do SQL;
+por isso o mesmo arquivo com `CRLF` e com `LF` produz hashes diferentes.
 
 O banco ativo da instalação atual (`%APPDATA%\tina\tina.db`) foi reparado
 anteriormente, com autorização explícita, para as versões `[1, 7, 8, 9, 10, 11]`.
@@ -28,8 +35,8 @@ rigorosa:
 - não repara nada automaticamente;
 - não cria backup automaticamente;
 - não há variável de ambiente para autorizar reparo no startup;
-- ao detectar divergência apenas de `LF/CRLF`, aborta e informa o comando da
-  ferramenta explícita;
+- ao detectar divergência apenas de `LF/CRLF` ou a divergência histórica
+  conhecida da 001, aborta e informa o comando da ferramenta explícita;
 - ao detectar qualquer outra divergência, aborta sem tocar no banco.
 
 ## Como reparar
@@ -50,16 +57,28 @@ A ferramenta:
 
 1. lê `_sqlx_migrations` e os SQLs embutidos em `migration/`;
 2. aceita somente checksums que são o SHA-384 do mesmo SQL nas variantes
-   exatas, `LF`, `CRLF` ou a forma já embutida;
-3. rejeita qualquer SQL realmente alterado, sem criar backup e sem gravar;
+   exatas, `LF`, `CRLF` ou a forma já embutida — e, somente na versão 1, os
+   dois checksums históricos conhecidos da 001 de `d42d7e1` (`131f65b5…` em
+   LF e `f8629ed1…` em CRLF);
+3. rejeita qualquer outro SQL realmente alterado, sem criar backup e sem
+   gravar; no caso histórico, também rejeita schema inesperado antes do
+   backup (tabela ausente, coluna `status` presente com tipo/nulidade/
+   default/CHECK divergentes — CHECK citado em literal ou comentário não
+   conta como constraint —, valores fora de `active/inactive/suspended`,
+   índice homônimo divergente em colunas, unicidade, parcialidade,
+   collation ou ordem, ou nome do índice ocupado por tabela/view);
 4. cria `<pasta-do-banco>\backups\migration-checksum-<nanos>.db` com
    `VACUUM INTO`, validando `PRAGMA integrity_check`, contadores de todas as
    tabelas e o próprio journal de migrations;
 5. abre `BEGIN IMMEDIATE`, confirma que `PRAGMA data_version`, os contadores e
-   o journal não mudaram desde o backup e atualiza somente
-   `_sqlx_migrations.checksum` em uma transação atômica;
+   o journal não mudaram desde o backup e, em uma única transação atômica,
+   aplica o delta histórico ainda ausente (`departments.status`/
+   `positions.status` como `TEXT NOT NULL DEFAULT 'active'` com CHECK
+   `active/inactive/suspended`, mais os dois índices de status, só onde
+   faltarem) e atualiza `_sqlx_migrations.checksum`;
 6. valida novamente todos os checksums aplicados e confirma que o SQLx aceita
-   as migrations.
+   as migrations, que então aplica as versões pendentes sobre o banco
+   reparado.
 
 Saída esperada quando há reparo:
 
@@ -77,15 +96,20 @@ Códigos de saída:
 
 ## O que nunca é reparado
 
-- SQL com conteúdo diferente de uma troca `LF`/`CRLF`;
+- SQL com conteúdo diferente de uma troca `LF`/`CRLF`, exceto o checksum
+  histórico exato da 001 de `d42d7e1` (LF/CRLF) na versão 1;
+- no caso histórico, schema inesperado: tabela `departments`/`positions`
+  ausente, coluna `status` divergente ou índice de status divergente;
 - migration marcada como falha (`success = 0`) no journal;
 - versões presentes no banco que não existem no binário atual;
 - banco modificado por outro processo entre o backup e a transação.
 
-Nesses casos, o backup não é apagado e a decisão continua sendo manual. Um
-exemplo real é o backup legado `001_initial.sql` com checksum `131f65b5…`:
-isso não é variante de quebra de linha do arquivo atual e, portanto, é
-rejeitado pela ferramenta.
+Nesses casos, o backup não é apagado e a decisão continua sendo manual. O
+exemplo real do backup legado `001_initial.sql` com checksum `131f65b5…` é
+exatamente o caso histórico conhecido: ele não é variante de quebra de linha
+do arquivo atual, mas é aceito pela ferramenta explícita porque o delta de
+conteúdo é conhecido e aplicado junto, na mesma transação, após backup
+verificado. Um checksum quase igual (um byte diferente) continua rejeitado.
 
 ## Prevenção
 
@@ -209,6 +233,13 @@ incorporadas, limitando o `Migrator` até a versão desejada. Os testes cobrem:
   explícita cria backup verificado e repara somente o checksum;
 - divergência real de SQL: nem a inicialização nem a ferramenta explícita
   reparam, e os dados permanecem intactos;
+- divergência histórica da 001 (`src/tests/migration_repair.rs`): banco
+  legado construído só com a 001 de `d42d7e1` (checksum LF e CRLF) falha na
+  inicialização normal sem escrever; o reparo explícito cria backup
+  verificado, aplica colunas/índices de `status` preservando os dados,
+  troca o checksum e o migrator sobe as migrations restantes; schema
+  divergente aborta antes do backup, sem delta parcial; banco com schema já
+  completo só troca o checksum;
 - versão futura no journal e migration com `success = 0`: falha fechada, sem
   backup e sem alteração.
 
@@ -223,5 +254,8 @@ python -c "import os,sqlite3; p=os.path.join(os.environ['APPDATA'],'tina','tina.
 Uma instalação atualizada nesta linha deve conter as versões `1..32, 34..43`
 (a 33 permanece reservada). Bancos legados podem ter journals parciais; o SQLx
 aplica somente as versões ausentes por gap-fill, sem apagar dados. Faça backup
-antes de qualquer atualização. A recuperação do checksum histórico da `001_initial.sql` não faz
-parte desta branch e exige autorização explícita e diagnóstico separado.
+antes de qualquer atualização. A recuperação do checksum histórico da
+`001_initial.sql` faz parte do reparo explícito descrito acima (Refs #187):
+ela exige rodar a ferramenta com autorização, nunca acontece no startup e
+não fecha a #187 — instalador, teste em Windows limpo e upgrade de instalação
+real seguem abertos.

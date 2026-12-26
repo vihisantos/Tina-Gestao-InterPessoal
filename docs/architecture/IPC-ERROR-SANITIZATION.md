@@ -12,8 +12,11 @@ Esta etapa fecha os resíduos R1, R2 e A3 restante da issue #169
 - **R1**: link `http(s)://` com segmento em forma de unidade
   (`https://exemplo.com/C:/dados`) não genericiza mais a mensagem de
   domínio. Links web são mascarados antes da varredura de caminho;
-  `file://` não mascara, porque é caminho, e caminho fora do link na
-  mesma mensagem continua barrado.
+  `file://` não mascara, porque é caminho. O mascaramento encerra em
+  separadores (`;`, `,`, `?`, `&`, `#`, `=` e delimitadores), então
+  caminho colado depois de um deles
+  (`https://exemplo.com/ajuda;C:/segredo`) ou fora do link na mesma
+  mensagem continua barrado.
 - **R2**: caminho absoluto colado em alfanumérico (`1C:/dados`,
   `xC:/dados`) é barrado igual ao caminho com fronteira.
 - **A3 restante**: caminho drive-relativo (`C:arquivo`, `C:.\arquivo`)
@@ -24,11 +27,18 @@ Custos e limites conhecidos, aceitos na segunda camada:
 
 - Texto com escape literal tipo `a\b` genericiza, porque barra
   invertida entre segmentos não aparece em mensagem de domínio.
+  Segmento de um caractere após a barra (`dados\x`) também barra.
 - Drive-relativo colado em letra (`xC:arquivo`) não é distinguível
   de texto colado tipo `chave:valor`, que atravessa; o absoluto
   colado (`xC:/dados`) é barrado.
+- Drive-relativo de um caractere (`C:a`) ou com segmento iniciado
+  por dígito (`C:1arquivo`) atravessa como fragmento curto; fechar
+  essas formas genericizaria texto comum tipo `a:b` e proporção
+  com letra.
 - Horário e proporção (`10:30`, `1:2`) e dois-pontos de texto comum
-  (`opção a: confirmar`) atravessam.
+  com espaço depois (`opção a: confirmar`) atravessam. Rótulo de
+  uma letra colado nos dois-pontos (`nota a:revisar`) genericiza,
+  porque casa com a forma drive-relativa.
 
 Seguem abertos na #169: N1 (harness `tauri/test` para executar o
 ramo do command) e M3 restante (adotar `ipc_message` nos comandos

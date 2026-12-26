@@ -265,9 +265,16 @@ fn contains_internal_detail(message: &str) -> bool {
 /// `s:/` do esquema e um segmento em forma de unidade dentro da URL
 /// (`https://exemplo.com/C:/dados` — R1) não são caminho local. Só
 /// `http`/`https` mascaram: `file:///C:/...` é caminho e continua
-/// barrado. Caminho fora do link, na mesma mensagem, segue barrado.
+/// barrado. O mascaramento encerra em separadores (`;`, `,`, `?`,
+/// `&`, `#`, `=` e delimitadores), então caminho colado depois de
+/// um deles (`https://exemplo.com/ajuda;C:/segredo`) ou fora do
+/// link, na mesma mensagem, segue barrado.
 /// Horário e proporção (`10:30`, `1:2`) não casam: a unidade é letra
 /// e o drive-relativo exige segmento iniciado por letra, `.` ou `_`.
+/// Limites nomeados: drive-relativo de um caractere (`C:a`) ou com
+/// segmento iniciado por dígito (`C:1arquivo`) atravessa como
+/// fragmento curto; rótulo de uma letra colado nos dois-pontos
+/// (`nota a:revisar`) genericiza, custo aceito da segunda camada.
 fn has_windows_path(lowered: &str) -> bool {
     let bytes = mask_http_urls(lowered.as_bytes());
     let is_path_char =
@@ -300,12 +307,10 @@ fn has_windows_path(lowered: &str) -> bool {
         if byte == b'\\' {
             let before = index.checked_sub(1).map(|i| bytes[i]);
             let after = bytes.get(index + 1).copied();
-            let segment_after = after.is_some_and(|next| {
-                is_path_char(next)
-                    && bytes
-                        .get(index + 2)
-                        .is_some_and(|&second| is_path_char(second) || second == b'\\')
-            });
+            // Segmento de um caractere também conta (`dados\x`,
+            // escape literal `a\b`): barra invertida colada em
+            // segmento não aparece em mensagem de domínio.
+            let segment_after = after.is_some_and(is_path_char);
             let glued_before = before.is_some_and(is_path_char);
             let rooted = before.is_none_or(|prev| {
                 prev.is_ascii_whitespace() || matches!(prev, b'(' | b'"' | b'\'' | b'=')
@@ -318,10 +323,13 @@ fn has_windows_path(lowered: &str) -> bool {
     false
 }
 
-/// Substitui cada link `http://`/`https://` (até espaço ou delimitador
-/// de fechamento) por espaços, preservando os índices, para a
-/// varredura de caminho não enxergar o esquema nem os segmentos da
-/// URL (R1 da #169). O restante da mensagem fica intacto.
+/// Substitui cada link `http://`/`https://` por espaços, preservando
+/// os índices, para a varredura de caminho não enxergar o esquema
+/// nem os segmentos da URL (R1 da #169). O mascaramento para em
+/// espaço, delimitador ou separador (`;`, `,`, `?`, `&`, `#`, `=`,
+/// `|`, barra invertida): o que vem depois de um separador não é
+/// tratado como parte do link, então caminho local colado ali
+/// (`.../ajuda;C:/segredo`) continua visível para a varredura.
 fn mask_http_urls(bytes: &[u8]) -> Vec<u8> {
     let mut masked = bytes.to_vec();
     let mut index = 0;
@@ -340,7 +348,27 @@ fn mask_http_urls(bytes: &[u8]) -> Vec<u8> {
                 let mut end = index + len;
                 while end < bytes.len()
                     && !bytes[end].is_ascii_whitespace()
-                    && !matches!(bytes[end], b'<' | b'>' | b'"' | b'\'' | b')' | b']' | b'}')
+                    && !matches!(
+                        bytes[end],
+                        b'<' | b'>'
+                            | b'"'
+                            | b'\''
+                            | b'('
+                            | b')'
+                            | b'['
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | b';'
+                            | b','
+                            | b'?'
+                            | b'&'
+                            | b'#'
+                            | b'='
+                            | b'|'
+                            | b'\\'
+                            | b'`'
+                    )
                 {
                     end += 1;
                 }

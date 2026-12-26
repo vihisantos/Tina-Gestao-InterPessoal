@@ -13,9 +13,11 @@ nomeados em "Limites conhecidos".
   trabalho") tem grafia acentuada distinta do conectivo de contraste "mas".
   A normalização preserva essa distinção com um marcador interno, para o
   adjetivo não encerrar o alcance da negação. O "mas" sem acento, sem
-  vírgula anterior, depois de determinante (artigo/contração, demonstrativo,
-  possessivo/quantificador), de numeral ou de "e" em pilha de adjetivos
-  também é lido como adjetivo ("conforme suas/essas/todas/duas mas listas").
+  vírgula anterior e com determinante (artigo/contração, demonstrativo,
+  possessivo/quantificador), numeral da classe fechada ou "e" em pilha de
+  adjetivos como token imediatamente anterior também é lido como adjetivo
+  ("conforme suas/essas/todas/duas mas listas"). A guarda olha só esse token
+  imediato, sem varrer adjetivos intervenientes para trás.
   A vírgula anterior preserva o contraste genuíno ("não as suas, mas as
   minhas fotos", "não todas, mas algumas fotos" e "não é, mas analisa
   imagens" continuam fechando o positivo).
@@ -33,8 +35,17 @@ guardas de predicado retomado (complementos 2/3 e sonda P10), a classe
 inteira do fragmento nu sem determinante e a restauração dos sujeitos com
 artigo que hoje viram falso negativo seguro (-a, -or/-nte/-o, -ão/-el/-is,
 -om/-au/-eu e agora -u). Esses resíduos conhecidos são direção segura, com
-incerteza declarada. Resta um resíduo ambíguo nomeado: o "mas" sem acento
-fora do contexto de determinante, numeral ou "e" de pilha (por exemplo
-"conforme mas listas" nu, sem determinante) segue lido como contraste, como
-antes deste recorte, e pode encerrar o alcance da negação; só a grafia
-acentuada "más" ou o contexto acima desambiguam.
+incerteza declarada. Resta um resíduo ambíguo nomeado: como a guarda olha
+só o token imediatamente anterior ao "mas" sem acento, sem varrer para trás,
+segue lido como contraste, como antes deste recorte, e pode encerrar o
+alcance da negação todo "mas" sem acento e sem vírgula anterior cujo token
+imediato não seja determinante, numeral da classe fechada ou "e" de pilha.
+Isso inclui o "mas" nu sem determinante ("conforme mas listas"); a pilha de
+adjetivos sem "e" depois de determinante ou numeral, em que o adjetivo
+interveniente é o token imediato ("Não, conforme suas novas mas listas de
+relatórios, analisa imagens", e o mesmo com "essas novas", "todas novas",
+"duas novas" ou "as novas" antes de "mas listas"); e o numeral fora da
+classe fechada, como algarismo ("conforme 2 mas listas") ou ordinal além de
+terceiro ("conforme quartas mas listas"). Só a grafia acentuada "más" ou o
+token imediato coberto acima desambiguam. A issue #172 segue aberta também
+para esse resíduo.

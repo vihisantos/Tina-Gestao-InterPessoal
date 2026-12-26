@@ -480,11 +480,13 @@ impl<'a> AgentModelProfileRepository<'a> {
 /// interno "maas" antes da remoção de acentos, para seguir adjetivo
 /// em todo o desenho (transparente na fronteira de determinante,
 /// ver `is_adjectival_transparent_at_boundary`). Sem acento, "mas"
-/// segue ambíguo: só o contexto de determinante, numeral ou
-/// pilha com "e", sem vírgula anterior, o desambigua em
-/// `token_segments`; nos demais casos vale o contraste, e esse
-/// resíduo (ex.: "conforme mas listas" nu, sem determinante)
-/// segue ambíguo na issue #172.
+/// segue ambíguo: só determinante, numeral da classe fechada ou
+/// "e" de pilha como token imediatamente anterior, sem vírgula
+/// anterior, o desambigua em `token_segments`, sem varredura de
+/// adjetivos intervenientes; nos demais casos vale o contraste, e
+/// esse resíduo (ex.: "conforme mas listas" nu; "conforme suas
+/// novas mas listas", pilha sem "e"; "conforme 2 mas listas";
+/// "conforme quartas mas listas") segue ambíguo na issue #172.
 fn normalize_text(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut normalized = String::with_capacity(text.len());
@@ -1195,10 +1197,11 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
         let mut token_comma = false;
         // Fecha o token em construção: contraste encerra o segmento,
         // qualquer outro token entra com a vírgula que o precede.
-        // O "mas" sem acento, sem vírgula anterior, depois de
+        // O "mas" sem acento, sem vírgula anterior e com
         // determinante (artigo/contração, demonstrativo,
-        // possessivo/quantificador), de numeral ou de "e" em pilha
-        // de adjetivos é o adjetivo "más" grafado sem acento (F16
+        // possessivo/quantificador), numeral da classe fechada ou
+        // "e" em pilha de adjetivos como token imediatamente
+        // anterior é o adjetivo "más" grafado sem acento (F16
         // da reauditoria 12 da PR #166, issue #172; B1 da auditoria
         // da PR #192 estendeu o contexto além do artigo): o
         // conectivo de contraste genuíno nunca segue determinante
@@ -1208,9 +1211,13 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
         // as minhas fotos", "não todas, mas algumas fotos") e o
         // contraste depois da cópula ("não é, mas analisa
         // imagens", em que o "é" normalizado casava o "e" de
-        // pilha). Sem esse contexto (ex.: "conforme mas listas"
-        // nu) o "mas" segue ambíguo e vale como contraste, resíduo
-        // nomeado na issue #172. O adjetivo entra no segmento como
+        // pilha). A guarda olha só o token imediato, sem varrer
+        // adjetivos intervenientes: fora dele (ex.: "conforme mas
+        // listas" nu; "conforme suas novas mas listas", pilha sem
+        // "e" depois de determinante ou numeral; "conforme 2 mas
+        // listas"; "conforme quartas mas listas") o "mas" segue
+        // ambíguo e vale como contraste, resíduo nomeado na issue
+        // #172. O adjetivo entra no segmento como
         // o marcador "maas" de `normalize_text`.
         let mut flush = |token: &mut String,
                          token_comma: bool,

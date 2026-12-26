@@ -98,17 +98,28 @@ describe('baseline-inventario (scripts/baseline-inventario.mjs)', () => {
     const names = [
       '.env.local',
       '.env.production',
+      'backup.env',
+      'config/backup.env',
+      '.envrc',
       'config/.npmrc',
       'dados.sqlite',
       'dados.sqlite3-journal',
       'id_rsa',
       'id_rsa.pub',
+      'id_rsa_backup',
       'certificado.pfx',
       'minha-senha.txt',
+      // Legítimos que não podem sumir: sem ponto antes de env e código comum.
+      'environment.ts',
+      'env.example',
       'src/app.ts'
     ];
     const sanitized = baseline.sanitizeDirtyNames(names);
-    expect(sanitized.filter((n: string) => n !== '[nome omitido]')).toEqual(['src/app.ts']);
+    expect(sanitized.filter((n: string) => n !== '[nome omitido]')).toEqual([
+      'env.example',
+      'environment.ts',
+      'src/app.ts'
+    ]);
     expect(sanitized).toHaveLength(names.length);
   });
 
@@ -116,6 +127,9 @@ describe('baseline-inventario (scripts/baseline-inventario.mjs)', () => {
     expect(() => baseline.parseCliArgs(['--out'])).toThrow('--out sem valor');
     expect(() => baseline.parseCliArgs(['--root'])).toThrow('--root sem valor');
     expect(() => baseline.parseCliArgs(['--out', '--root', 'x'])).toThrow('--out sem valor');
+    // Valor vazio explícito também é erro, sem fallback silencioso.
+    expect(() => baseline.parseCliArgs(['--out', ''])).toThrow('--out sem valor');
+    expect(() => baseline.parseCliArgs(['--root', ''])).toThrow('--root sem valor');
     expect(() => baseline.parseCliArgs(['--desconhecido'])).toThrow('desconhecido');
     expect(baseline.parseCliArgs(['--root', 'repo', '--out', 'r.md'])).toEqual({
       root: 'repo',
@@ -136,6 +150,24 @@ describe('baseline-inventario (scripts/baseline-inventario.mjs)', () => {
     expect(inv.duplicates).toEqual([1]);
     expect(inv.unnumbered).toEqual(['extra.sql']);
     expect(inv.items).toHaveLength(2);
+  });
+
+  it('migration .SQL em caixa alta entra no inventário, sem sumir em silêncio', () => {
+    const root = mkdtempSync(join(tmpdir(), 'tina-baseline-sql-'));
+    try {
+      mkdirSync(join(root, 'migration'), { recursive: true });
+      writeFileSync(join(root, 'migration', '001_inicial.SQL'), 'create table x;');
+      writeFileSync(join(root, 'migration', 'EXTRA.SQL'), 'select 1;');
+      writeFileSync(join(root, 'migration', 'notas.txt'), 'ignorar');
+      const data = baseline.collectBaseline(root, { exec: () => null });
+      expect(data.migrations.items.map((i: { file: string }) => i.file)).toEqual([
+        '001_inicial.SQL'
+      ]);
+      expect(data.migrations.unnumbered).toEqual(['EXTRA.SQL']);
+      expect(baseline.renderBaseline(data)).toContain('migration/EXTRA.SQL');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('versões desalinhadas e parsing da árvore suja (rename e aspas)', () => {

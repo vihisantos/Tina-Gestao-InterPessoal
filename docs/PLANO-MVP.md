@@ -106,7 +106,7 @@ Somente após os gates anteriores:
 - [ ] Testar primeira inicialização, criação do proprietário e configuração NVIDIA.
 - [ ] Testar fechar/reabrir e persistência.
 - [ ] Testar upgrade de uma versão anterior com banco de teste.
-- [x] Definir claramente se desinstalação preserva ou remove os dados.
+- [ ] Definir claramente se desinstalação preserva ou remove os dados (política definida abaixo; fechar só após confirmação prática em Windows limpo).
 - [ ] Publicar artefato somente como alpha, com checksum, instruções e limitações.
 
 **Metadados definidos (Refs #187, sem ativar distribuição):** em
@@ -123,9 +123,11 @@ idioma `pt-BR` e `upgradeCode` fixo versionado, para o Windows reconhecer
 atualizações como o mesmo aplicativo. `allowDowngrades: false` evita voltar
 para uma versão anterior sobre um banco já migrado. Uma guarda automatizada
 (`src-frontend/tests/bundle-metadata.test.ts`, roda no `frontend:test` da CI)
-falha se o bundle for ativado fora de hora, se um ícone listado sumir, se a
-versão divergir entre `tauri.conf.json`, `Cargo.toml` e `package.json`, ou se
-o identificador desaparecer.
+falha se o bundle for ativado fora de hora, se a lista completa de ícones
+mudar ou um ícone listado sumir, se o `upgradeCode` literal mudar, se
+categoria, compressão, seletor de idioma ou modo de instalação do WebView2
+divergirem do definido, se a versão divergir entre `tauri.conf.json`,
+`Cargo.toml` e `package.json`, ou se o identificador desaparecer.
 
 **Política de desinstalação:** os dados do usuário são preservados por padrão.
 O schema Tauri 2 não tem campo para forçar ou proibir a remoção de dados no

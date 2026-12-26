@@ -19,8 +19,13 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// Nomes sensíveis omitidos da árvore suja. O componente .env cobre também
+// variantes como backup.env e .envrc (direnv, costuma guardar segredos),
+// mas não nomes legítimos como environment.ts ou env.example (sem o ponto
+// antes de env). Chaves SSH cobrem sufixos com separador (id_rsa_backup,
+// id_rsa.pub), sem atingir nomes que só começam parecido (id_rsax).
 const SENSITIVE_NAME =
-  /(^|\/)(\.env(\..*)?|\.npmrc|\.netrc|\.git-credentials|id_(rsa|dsa|ecdsa|ed25519)(\..*)?|.*(credential|credencial|secret|segredo|token|password|passwd|senha|api[_-]?key|private[_-]?key).*|.*\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?|.*\.(pem|key|pfx|p12))$/i;
+  /(^|\/)([^\/]*\.env(\..*)?|\.envrc(\..*)?|\.npmrc|\.netrc|\.git-credentials|id_(rsa|dsa|ecdsa|ed25519)([._-].*)?|.*(credential|credencial|secret|segredo|token|password|passwd|senha|api[_-]?key|private[_-]?key).*|.*\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?|.*\.(pem|key|pfx|p12))$/i;
 
 // Ordenação por code units: determinística entre máquinas, sem depender do
 // locale/ICU (localeCompare varia com o locale).
@@ -152,7 +157,9 @@ export function collectBaseline(root, options = {}) {
   const migrationDir = join(root, 'migration');
   const migrationEntries = existsSync(migrationDir)
     ? readdirSync(migrationDir)
-        .filter((name) => name.endsWith('.sql'))
+        // Insensível a caixa: no Windows um EXTRA.SQL é .sql como outro
+        // qualquer e não pode sumir do inventário em silêncio.
+        .filter((name) => /\.sql$/i.test(name))
         .sort(compareCodeUnits)
         .map((name) => ({ name, bytes: readFileSync(join(migrationDir, name)) }))
     : [];
@@ -280,15 +287,16 @@ export function renderBaseline(data) {
   return lines.join('\n');
 }
 
-// Argumentos da CLI. Valor ausente de --out/--root é erro (como argumento
-// desconhecido), nunca fallback silencioso para stdout/diretório atual.
+// Argumentos da CLI. Valor ausente ou vazio de --out/--root é erro (como
+// argumento desconhecido), nunca fallback silencioso para stdout/diretório
+// atual.
 export function parseCliArgs(argv) {
   let out = null;
   let root = null;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--out' || argv[i] === '--root') {
       const value = argv[i + 1];
-      if (value === undefined || value.startsWith('--')) {
+      if (value === undefined || value === '' || value.startsWith('--')) {
         throw new Error(`argumento ${argv[i]} sem valor`);
       }
       if (argv[i] === '--out') out = value;

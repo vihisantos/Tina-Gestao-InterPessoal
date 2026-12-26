@@ -99,15 +99,51 @@ Issues relacionadas: [#30](https://github.com/vihisantos/Tina-Gestao-InterPessoa
 
 Somente após os gates anteriores:
 
-- [ ] Definir formato de distribuição (MSI/NSIS) e metadados.
-- [ ] Revisar `bundle.active`, ícones, identificador e configuração Tauri.
+- [x] Definir formato de distribuição (MSI/NSIS) e metadados.
+- [x] Revisar `bundle.active`, ícones, identificador e configuração Tauri.
 - [ ] Gerar bundle de release em ambiente Windows.
 - [ ] Instalar em máquina/VM limpa sem toolchain de desenvolvimento.
 - [ ] Testar primeira inicialização, criação do proprietário e configuração NVIDIA.
 - [ ] Testar fechar/reabrir e persistência.
 - [ ] Testar upgrade de uma versão anterior com banco de teste.
-- [ ] Definir claramente se desinstalação preserva ou remove os dados.
+- [x] Definir claramente se desinstalação preserva ou remove os dados.
 - [ ] Publicar artefato somente como alpha, com checksum, instruções e limitações.
+
+**Metadados definidos (Refs #187, sem ativar distribuição):** em
+`src-tauri/tauri.conf.json`, `bundle.active` continua `false` e nenhum
+instalador foi gerado. O que ficou definido para quando os gates acima
+permitirem ativar: alvos somente `nsis` e `msi` (Windows-only), categoria
+`Business`, descrições curta e longa em pt-BR, `licenseFile` apontando para o
+`LICENSE` proprietário da raiz e a lista completa de ícones existentes em
+`src-tauri/icons/` (tamanhos PNG de 16 a 256, `128x128@2x`, `icon.png` e o
+`icon.ico` obrigatório do Windows). No NSIS: instalação para o usuário atual
+(`currentUser`, sem exigir administrador), idioma `PortugueseBR` sem seletor,
+compressão `lzma` e ícones de instalador/desinstalador da Tina. No MSI (WiX):
+idioma `pt-BR` e `upgradeCode` fixo versionado, para o Windows reconhecer
+atualizações como o mesmo aplicativo. `allowDowngrades: false` evita voltar
+para uma versão anterior sobre um banco já migrado. Uma guarda automatizada
+(`src-frontend/tests/bundle-metadata.test.ts`, roda no `frontend:test` da CI)
+falha se o bundle for ativado fora de hora, se um ícone listado sumir, se a
+versão divergir entre `tauri.conf.json`, `Cargo.toml` e `package.json`, ou se
+o identificador desaparecer.
+
+**Política de desinstalação:** os dados do usuário são preservados por padrão.
+O schema Tauri 2 não tem campo para forçar ou proibir a remoção de dados no
+NSIS (não existe `deleteAppDataOnUninstall` no `NsisConfig`); o desinstalador
+padrão do Tauri só apaga os dados do aplicativo se o usuário marcar
+explicitamente a caixa "Delete the application data" (ou passar
+`/DELETEAPPDATA`). Sem essa marcação, `%APPDATA%\tina\tina.db` e as
+credenciais permanecem após desinstalar. Essa política precisa ser confirmada
+na prática no teste de instalação limpa/upgrade antes do alpha.
+
+**O que segue pendente nesta etapa:** `publisher` e `copyright` não foram
+preenchidos porque o repositório não nomeia um titular (o `LICENSE` reserva
+direitos sem identificar o titular e nenhuma razão social é citada); definir
+esses campos é decisão do proprietário antes do alpha. Também seguem
+pendentes: ativar `bundle.active`, gerar NSIS/MSI em ambiente Windows,
+instalar em máquina/VM limpa, validar primeira execução e persistência,
+testar upgrade com banco de teste e só então publicar o alpha com checksum,
+instruções e limitações. Metadado definido não é instalador validado.
 
 **Gate:** bundle compilado não equivale a instalador validado. Se instalação limpa ou upgrade falhar, não publicar release.
 

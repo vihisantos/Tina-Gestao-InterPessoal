@@ -480,9 +480,11 @@ impl<'a> AgentModelProfileRepository<'a> {
 /// interno "maas" antes da remoção de acentos, para seguir adjetivo
 /// em todo o desenho (transparente na fronteira de determinante,
 /// ver `is_adjectival_transparent_at_boundary`). Sem acento, "mas"
-/// segue ambíguo: só o contexto de artigo ou de pilha com "e" o
-/// desambigua em `token_segments`; nos demais casos vale o
-/// contraste.
+/// segue ambíguo: só o contexto de determinante, numeral ou
+/// pilha com "e", sem vírgula anterior, o desambigua em
+/// `token_segments`; nos demais casos vale o contraste, e esse
+/// resíduo (ex.: "conforme mas listas" nu, sem determinante)
+/// segue ambíguo na issue #172.
 fn normalize_text(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut normalized = String::with_capacity(text.len());
@@ -1063,6 +1065,76 @@ fn is_determiner_token(token: &str) -> bool {
         || POSSESSIVE_OR_QUANTIFIER_TOKENS.contains(&token)
 }
 
+/// Numerais cardinais e ordinais prenominais (classe fechada;
+/// texto já normalizado, sem acentos): introduzem sintagma
+/// nominal como o determinante ("conforme duas listas de
+/// relatórios"). Usados só na desambiguação do "mas" sem
+/// acento em `token_segments`; "um/uma" já estão nos artigos.
+const NUMERAL_TOKENS: &[&str] = &[
+    "dois",
+    "duas",
+    "tres",
+    "quatro",
+    "cinco",
+    "seis",
+    "sete",
+    "oito",
+    "nove",
+    "dez",
+    "onze",
+    "doze",
+    "treze",
+    "catorze",
+    "quatorze",
+    "quinze",
+    "dezesseis",
+    "dezasseis",
+    "dezessete",
+    "dezassete",
+    "dezoito",
+    "dezenove",
+    "dezanove",
+    "vinte",
+    "trinta",
+    "quarenta",
+    "cinquenta",
+    "sessenta",
+    "setenta",
+    "oitenta",
+    "noventa",
+    "cem",
+    "cento",
+    "duzentos",
+    "duzentas",
+    "trezentos",
+    "trezentas",
+    "quatrocentos",
+    "quatrocentas",
+    "quinhentos",
+    "quinhentas",
+    "seiscentos",
+    "seiscentas",
+    "setecentos",
+    "setecentas",
+    "oitocentos",
+    "oitocentas",
+    "novecentos",
+    "novecentas",
+    "mil",
+    "primeiro",
+    "primeira",
+    "primeiros",
+    "primeiras",
+    "segundo",
+    "segunda",
+    "segundos",
+    "segundas",
+    "terceiro",
+    "terceira",
+    "terceiros",
+    "terceiras",
+];
+
 /// Preposições "nuas" que governam complemento verbal ("trabalha
 /// com textos", "cuida de fotos"). Contrações com artigo ("da",
 /// "no") ficam fora de propósito: em "apesar da situação" e "dada a
@@ -1123,16 +1195,23 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
         let mut token_comma = false;
         // Fecha o token em construção: contraste encerra o segmento,
         // qualquer outro token entra com a vírgula que o precede.
-        // O "mas" sem acento depois de artigo/contração ou de "e" em
-        // pilha de adjetivos é o adjetivo "más" grafado sem acento
-        // (F16 da reauditoria 12 da PR #166, issue #172): o conectivo
-        // de contraste genuíno nunca segue artigo, que exige
-        // substantivo, nem "e" de pilha ("as novas e mas listas" sem
-        // acento); as formas elípticas com possessivo ou
-        // quantificador antes do conectivo ("não as suas, mas as
-        // minhas fotos", "não todas, mas algumas fotos") não entram
-        // no contexto e seguem contraste. O adjetivo entra no
-        // segmento como o marcador "maas" de `normalize_text`.
+        // O "mas" sem acento, sem vírgula anterior, depois de
+        // determinante (artigo/contração, demonstrativo,
+        // possessivo/quantificador), de numeral ou de "e" em pilha
+        // de adjetivos é o adjetivo "más" grafado sem acento (F16
+        // da reauditoria 12 da PR #166, issue #172; B1 da auditoria
+        // da PR #192 estendeu o contexto além do artigo): o
+        // conectivo de contraste genuíno nunca segue determinante
+        // ou numeral, que exigem substantivo, nem "e" de pilha
+        // ("as novas e mas listas" sem acento). A vírgula anterior
+        // preserva as formas elípticas genuínas ("não as suas, mas
+        // as minhas fotos", "não todas, mas algumas fotos") e o
+        // contraste depois da cópula ("não é, mas analisa
+        // imagens", em que o "é" normalizado casava o "e" de
+        // pilha). Sem esse contexto (ex.: "conforme mas listas"
+        // nu) o "mas" segue ambíguo e vale como contraste, resíduo
+        // nomeado na issue #172. O adjetivo entra no segmento como
+        // o marcador "maas" de `normalize_text`.
         let mut flush = |token: &mut String,
                          token_comma: bool,
                          tokens: &mut Vec<String>,
@@ -1142,8 +1221,11 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
                 return;
             }
             let mas_adjective = token.as_str() == "mas"
+                && !token_comma
                 && tokens.last().is_some_and(|previous| {
-                    previous == "e" || ARTICLE_OR_CONTRACTION_TOKENS.contains(&previous.as_str())
+                    previous == "e"
+                        || is_determiner_token(previous)
+                        || NUMERAL_TOKENS.contains(&previous.as_str())
                 });
             if mas_adjective {
                 comma_before.push(token_comma && !tokens.is_empty());
@@ -4206,9 +4288,12 @@ mod recommendation_tests {
         // "mas" sem acento depois de artigo ou de "e" em pilha de
         // adjetivos também é adjetivo; "-u" entra na transparência
         // da fronteira. Nenhum sinal visual é declarado contra a
-        // negação explícita. O "mas" sem acento e sem esse contexto
-        // segue ambíguo e vale como contraste, e o resíduo nu sem
-        // determinante segue limite da issue #172.
+        // negação explícita. O B1 da auditoria da PR #192 estendeu
+        // o contexto do sem-acento a qualquer determinante ou
+        // numeral sem vírgula anterior (possessivo, demonstrativo,
+        // quantificador e numeral invertiam). O "mas" sem acento
+        // e sem esse contexto segue ambíguo e vale como contraste,
+        // e o resíduo nu sem determinante segue limite da #172.
         for responsibilities in [
             "Não, conforme as más condições de trabalho, analisa imagens",
             "Não, conforme as más práticas de registro, analisa imagens",
@@ -4220,6 +4305,11 @@ mod recommendation_tests {
             "Não, conforme a má lista de relatórios, analisa imagens",
             "Não, conforme más condições de trabalho, analisa imagens",
             "Não, conforme as mas listas de relatórios, analisa imagens",
+            "Não, conforme suas mas listas de relatórios, analisa imagens",
+            "Não, conforme essas mas listas de relatórios, analisa imagens",
+            "Não, conforme todas mas listas de relatórios, analisa imagens",
+            "Não, conforme duas mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas e mas listas de relatórios, analisa imagens",
             "Não, conforme o cru sistema de fotos, analisa imagens",
             "Não, conforme o cru programa de fotos, analisa imagens",
             "Não, conforme o novo e cru sistema de fotos, analisa imagens",
@@ -4249,11 +4339,14 @@ mod recommendation_tests {
 
     #[test]
     fn contraste_genuino_e_sujeito_em_u_sem_artigo_continuam_casando() {
-        // Guardas do ajuste F16: o conectivo de contraste genuíno
-        // nunca segue artigo nem "e" de pilha adjetival, e as formas
-        // elípticas com possessivo ou quantificador antes do "mas"
-        // ("não as suas, mas as minhas fotos", "não todas, mas
-        // algumas fotos") seguem fechando o positivo. O sujeito em
+        // Guardas do ajuste F16 e do B1/M1 da auditoria da PR #192:
+        // o conectivo de contraste genuíno nunca segue determinante
+        // ou numeral sem vírgula, e as formas elípticas com
+        // possessivo, quantificador ou numeral antes do "mas" com
+        // vírgula ("não as suas, mas as minhas fotos", "não todas,
+        // mas algumas fotos", "não duas, mas três imagens") e o
+        // contraste depois da cópula ("não é, mas analisa imagens",
+        // M1) seguem fechando o positivo. O sujeito em
         // -u sem artigo também segue fechando ("peru revisa
         // relatórios" não encontra determinante na varredura).
         for responsibilities in [
@@ -4262,6 +4355,8 @@ mod recommendation_tests {
             "Não analisa as suas fotos, mas analisa imagens",
             "Não as suas, mas as minhas fotos",
             "Não todas, mas algumas fotos",
+            "Não duas, mas três imagens",
+            "Não é, mas analisa imagens",
             "Não, peru revisa relatórios, analisa imagens",
         ] {
             let recommendation =

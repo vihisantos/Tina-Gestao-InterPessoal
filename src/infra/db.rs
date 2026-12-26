@@ -63,8 +63,16 @@ impl Database {
         .await?;
         if !report.repaired_versions.is_empty() {
             eprintln!(
-                "Tina: checksum das migrations {:?} reconciliado (apenas LF/CRLF). Backup verificado em {}",
+                "Tina: checksum das migrations {:?} reconciliado{}. Backup verificado em {}",
                 report.repaired_versions,
+                if report.historical_001_repaired {
+                    format!(
+                        " (inclui o reparo histórico da 001; delta de schema: {:?})",
+                        report.schema_delta_applied
+                    )
+                } else {
+                    " (apenas LF/CRLF)".to_string()
+                },
                 report
                     .backup_path
                     .as_ref()

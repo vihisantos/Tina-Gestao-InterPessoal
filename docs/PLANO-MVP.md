@@ -87,13 +87,13 @@ Issues relacionadas: [#30](https://github.com/vihisantos/Tina-Gestao-InterPessoa
 
 ### Etapa 5 — Resolver a segurança de atualização do banco
 
-- [ ] Reproduzir a divergência histórica de checksum da migration inicial em cópia descartável de banco representativo.
-- [ ] Inventariar quais versões/bancos podem ser afetados.
-- [ ] Desenhar estratégia forward-only com backup verificável e confirmação explícita.
-- [ ] Criar testes de upgrade, rollback operacional/recuperação e falha segura.
-- [ ] Não editar migration publicada, alterar checksum silenciosamente ou apagar banco para fazer o teste passar.
+- [x] Reproduzir a divergência histórica de checksum da migration inicial em cópia descartável de banco representativo (testes de `src/tests/migration_repair.rs` constroem o banco legado só com a 001 de `d42d7e1`).
+- [ ] Inventariar quais versões/bancos podem ser afetados (conhecido até aqui: somente o checksum histórico de `d42d7e1`, LF/CRLF; instalações reais ainda não inventariadas).
+- [x] Desenhar estratégia forward-only com backup verificável e confirmação explícita (reparo histórico da 001 em `docs/integrity/MIGRATION-CHECKSUM-REPAIR.md`).
+- [x] Criar testes de upgrade e falha segura do reparo histórico (LF/CRLF, schema divergente abortando sem escrever, schema já completo); rollback operacional/recuperação de instalação real segue pendente.
+- [x] Não editar migration publicada, alterar checksum silenciosamente ou apagar banco para fazer o teste passar.
 
-**Gate:** não distribuir atualização para instalações existentes enquanto a estratégia não preservar dados comprovadamente.
+**Gate:** não distribuir atualização para instalações existentes enquanto a estratégia não preservar dados comprovadamente. O reparo histórico da 001 avança esta etapa (Refs #187), mas não a fecha: faltam inventário de instalações reais, teste de upgrade em Windows limpo e o instalador da Etapa 6.
 
 ### Etapa 6 — Preparar o instalador Windows
 

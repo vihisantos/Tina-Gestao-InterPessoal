@@ -20,12 +20,18 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Nomes sensíveis omitidos da árvore suja. O componente .env cobre também
-// variantes como backup.env e .envrc (direnv, costuma guardar segredos),
-// mas não nomes legítimos como environment.ts ou env.example (sem o ponto
-// antes de env). Chaves SSH cobrem sufixos com separador (id_rsa_backup,
-// id_rsa.pub), sem atingir nomes que só começam parecido (id_rsax).
+// variantes como backup.env e .env-backup, mas não nomes legítimos como
+// environment.ts ou env.example (sem o ponto antes de env). O .envrc
+// (direnv, costuma guardar segredos) aceita prefixo e sufixo com separador
+// (backup.envrc, backup_envrc, .envrc-backup), exigindo separador antes de
+// envrc para não esconder código como envrc-helper.ts. O mesmo vale para
+// .npmrc/.netrc/.git-credentials. Chaves SSH aceitam prefixo e sufixo com
+// separador (backup_id_rsa, id_rsa_backup, id_rsa.pub), sem atingir nomes
+// que só começam parecido (id_rsax, valid_rsa). Omitir é só o nome, nunca
+// o conteúdo; na dúvida entre cópia renomeada e código, o lado conservador
+// omite (é o caso pré-existente de .env.example, mantido de propósito).
 const SENSITIVE_NAME =
-  /(^|\/)([^\/]*\.env(\..*)?|\.envrc(\..*)?|\.npmrc|\.netrc|\.git-credentials|id_(rsa|dsa|ecdsa|ed25519)([._-].*)?|.*(credential|credencial|secret|segredo|token|password|passwd|senha|api[_-]?key|private[_-]?key).*|.*\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?|.*\.(pem|key|pfx|p12))$/i;
+  /(^|\/)([^\/]*\.env([._~-].*)?|[^\/]*[._-]envrc([._~-].*)?|[^\/]*[._-](npmrc|netrc|git-credentials)([._~-].*)?|([^\/]*[._-])?id_(rsa|dsa|ecdsa|ed25519)([._~-].*)?|.*(credential|credencial|secret|segredo|token|password|passwd|senha|api[_-]?key|private[_-]?key).*|.*\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?|.*\.(pem|key|pfx|p12))$/i;
 
 // Ordenação por code units: determinística entre máquinas, sem depender do
 // locale/ICU (localeCompare varia com o locale).

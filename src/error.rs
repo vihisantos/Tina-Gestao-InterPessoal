@@ -243,23 +243,112 @@ fn contains_internal_detail(message: &str) -> bool {
         "\\\\",
     ];
     let lowered = message.to_lowercase();
-    MARKERS.iter().any(|marker| lowered.contains(marker)) || has_windows_drive_path(&lowered)
+    MARKERS.iter().any(|marker| lowered.contains(marker)) || has_windows_path(&lowered)
 }
 
-/// Caminho absoluto do Windows (`C:/...` ou `C:\\...`) de qualquer
-/// unidade, mesmo sem extensão conhecida (M1 da #169: `C:/dados/arquivo`
-/// sem `.db` atravessava a segunda camada). Exige a barra logo após os
-/// dois-pontos para não confundir horário ou proporção com caminho, e
-/// que o caractere anterior à letra da unidade não seja alfanumérico:
-/// sem essa fronteira, a janela `s:/` de `https://...` (ou `e:/` de
-/// `chave:/valor`) genericizava mensagem de domínio legítima com link.
-fn has_windows_drive_path(lowered: &str) -> bool {
-    let bytes = lowered.as_bytes();
-    bytes.windows(3).enumerate().any(|(index, window)| {
-        let at_boundary = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
-        at_boundary
-            && window[0].is_ascii_alphabetic()
-            && window[1] == b':'
-            && (window[2] == b'/' || window[2] == b'\\')
-    })
+/// Caminho do Windows em qualquer das formas que vazam estrutura de
+/// disco local, mesmo sem extensão conhecida (M1/A3/R1/R2 da #169):
+///
+/// - absoluto de unidade (`C:/...`, `C:\...`), inclusive colado em
+///   alfanumérico (`1C:/dados`, `xC:/dados` — R2);
+/// - drive-relativo (`C:arquivo`, `C:.\arquivo` — A3), exigindo que o
+///   caractere anterior à unidade não seja letra: sem isso, texto
+///   colado tipo `chave:valor` (janela `e:v`) genericizaria mensagem
+///   legítima. Drive-relativo colado em letra segue como limite;
+/// - relativo ou enraizado com barra invertida simples
+///   (`dados\arquivo`, `\dados\arquivo` — A3). Barra invertida entre
+///   segmentos não aparece em mensagem de domínio em pt-BR; texto
+///   com escape literal tipo `a\b` genericiza, custo aceito da
+///   segunda camada.
+///
+/// Links `http(s)://` são mascarados antes da varredura: a janela
+/// `s:/` do esquema e um segmento em forma de unidade dentro da URL
+/// (`https://exemplo.com/C:/dados` — R1) não são caminho local. Só
+/// `http`/`https` mascaram: `file:///C:/...` é caminho e continua
+/// barrado. Caminho fora do link, na mesma mensagem, segue barrado.
+/// Horário e proporção (`10:30`, `1:2`) não casam: a unidade é letra
+/// e o drive-relativo exige segmento iniciado por letra, `.` ou `_`.
+fn has_windows_path(lowered: &str) -> bool {
+    let bytes = mask_http_urls(lowered.as_bytes());
+    let is_path_char =
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
+
+    for index in 0..bytes.len() {
+        let byte = bytes[index];
+        // Unidade: letra seguida de dois-pontos.
+        if byte.is_ascii_alphabetic() && bytes.get(index + 1) == Some(&b':') {
+            match bytes.get(index + 2) {
+                // Absoluto, colado ou não (R2).
+                Some(b'/') | Some(b'\\') => return true,
+                // Drive-relativo (A3): segmento após os dois-pontos,
+                // sem letra antes da unidade.
+                Some(&next)
+                    if (next.is_ascii_alphabetic() || matches!(next, b'.' | b'_'))
+                        && (index == 0 || !bytes[index - 1].is_ascii_alphabetic())
+                        && bytes
+                            .get(index + 3)
+                            .is_some_and(|&after| is_path_char(after)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        // Barra invertida simples entre segmentos, ou enraizada no
+        // início de um token (A3). A forma UNC (`\\servidor`) já é
+        // marcador na lista acima.
+        if byte == b'\\' {
+            let before = index.checked_sub(1).map(|i| bytes[i]);
+            let after = bytes.get(index + 1).copied();
+            let segment_after = after.is_some_and(|next| {
+                is_path_char(next)
+                    && bytes
+                        .get(index + 2)
+                        .is_some_and(|&second| is_path_char(second) || second == b'\\')
+            });
+            let glued_before = before.is_some_and(is_path_char);
+            let rooted = before.is_none_or(|prev| {
+                prev.is_ascii_whitespace() || matches!(prev, b'(' | b'"' | b'\'' | b'=')
+            });
+            if segment_after && (glued_before || rooted) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Substitui cada link `http://`/`https://` (até espaço ou delimitador
+/// de fechamento) por espaços, preservando os índices, para a
+/// varredura de caminho não enxergar o esquema nem os segmentos da
+/// URL (R1 da #169). O restante da mensagem fica intacto.
+fn mask_http_urls(bytes: &[u8]) -> Vec<u8> {
+    let mut masked = bytes.to_vec();
+    let mut index = 0;
+    while index < bytes.len() {
+        let scheme_len = if bytes[index..].starts_with(b"https://") {
+            Some(8)
+        } else if bytes[index..].starts_with(b"http://") {
+            Some(7)
+        } else {
+            None
+        };
+        // O esquema precisa começar num token: `xhttps://` não é link.
+        let at_token_start = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        match scheme_len {
+            Some(len) if at_token_start => {
+                let mut end = index + len;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(bytes[end], b'<' | b'>' | b'"' | b'\'' | b')' | b']' | b'}')
+                {
+                    end += 1;
+                }
+                masked[index..end].fill(b' ');
+                index = end;
+            }
+            _ => index += 1,
+        }
+    }
+    masked
 }

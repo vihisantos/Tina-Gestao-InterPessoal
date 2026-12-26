@@ -109,3 +109,24 @@ por faixa da classificação, sem texto do provedor.
 Segue aberto na #169: N1 (harness `tauri/test` para executar o
 ramo do command). Com o M3 restante, a adoção de `ipc_message`
 nos comandos IPC fecha, sem fechar a issue.
+
+## Menores da auditoria da PR #196
+
+- **M1**: o estado real `rejected` (plano recusado) ganhou o
+  rótulo pt-BR `recusado` na lista fechada de estados, então
+  decidir ou cancelar um plano já recusado devolve a orientação
+  com o estado traduzido em vez da genérica da área.
+- **M2**: a segunda camada barra URL sem esquema com credencial
+  usando `;` no userinfo (`//usuario:senha;extra@host`, pois
+  `;` é subdelimitador válido ali e não encerra mais a
+  autoridade) e a forma percent-encoded dos dois-pontos
+  (`//usuario%3Asenha@host`). Link protocol-relative comum e
+  texto com `//` sem credencial continuam atravessando.
+- **M3 (ressalva)**: `src-tauri/src/validate_bootstrap.rs` é
+  arquivo morto — sem declaração `mod` em `main.rs` e sem
+  registro no `invoke_handler`, não compila nem é comando IPC
+  alcançável. Ele ainda tem `to_string()` cru e expõe caminhos
+  no retorno, então a afirmação de adoção fechada vale para os
+  comandos IPC registrados, não para esse arquivo. Não ligá-lo
+  sem antes sanitizar os erros e retirar os caminhos do
+  retorno (ou removê-lo numa limpeza separada).

@@ -207,7 +207,11 @@ fn has_url_with_credential(lowered: &str) -> bool {
     // `//usuario:senha@host` também embute credencial. Exige
     // dois-pontos no userinfo para não barrar texto comum com
     // `//` ou arroba solta, e a autoridade encerra em espaço ou
-    // delimitador, como no mascaramento de links.
+    // delimitador, como no mascaramento de links. O `;` não
+    // encerra a autoridade: é subdelimitador válido no userinfo
+    // (`//usuario:senha;extra@host` — M2 menor da auditoria da
+    // #196), e os dois-pontos percent-encoded (`%3A`, já em
+    // minúsculas aqui) contam como separador de credencial.
     let mut rest = lowered;
     while let Some(pos) = rest.find("//") {
         let after = &rest[pos + 2..];
@@ -218,7 +222,6 @@ fn has_url_with_credential(lowered: &str) -> bool {
                         c,
                         '/' | '?'
                             | '#'
-                            | ';'
                             | ','
                             | '<'
                             | '>'
@@ -238,7 +241,7 @@ fn has_url_with_credential(lowered: &str) -> bool {
             .unwrap_or(after.len());
         let authority = &after[..authority_end];
         if let Some((userinfo, host)) = authority.rsplit_once('@') {
-            if userinfo.contains(':') && !host.is_empty() {
+            if (userinfo.contains(':') || userinfo.contains("%3a")) && !host.is_empty() {
                 return true;
             }
         }
@@ -422,6 +425,7 @@ fn plan_state_label(state: &str) -> Option<&'static str> {
         "completed" | "executed" => "concluído",
         "failed" => "com falha",
         "cancelled" => "cancelado",
+        "rejected" => "recusado",
         "superseded" => "substituído",
         "planned" => "planejado",
         "skipped" => "ignorado",

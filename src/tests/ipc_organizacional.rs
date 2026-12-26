@@ -146,6 +146,35 @@ fn ipc_message_preserva_erros_de_dominio() {
         "CREATE VIEW vw_resumo executado",
         "falha ao gravar em /var/lib/tina/arquivo",
         "falha ao gravar em ~/dados/arquivo",
+        // R2 (reauditoria da PR #185): caminho absoluto colado em
+        // alfanumérico não atravessa a segunda camada.
+        "falha em 1C:/dados/arquivo",
+        "falha em xC:/dados/arquivo",
+        "falha em arquivoC:\\dados\\arquivo",
+        // A3 restante: drive-relativo e barra invertida simples.
+        "falha em C:arquivo",
+        "falha em c:dados/arquivo",
+        "falha em C:.\\arquivo",
+        "falha em dados\\arquivo",
+        "falha em \\dados\\arquivo",
+        "falha em pasta\\sub\\arquivo.txt",
+        // `file://` é caminho, não link web: não mascara.
+        "falha em file:///C:/dados/arquivo",
+        // Caminho fora do link, na mesma mensagem, segue barrado.
+        "veja https://exemplo.com/pagina e C:/dados/arquivo",
+        // Caminho colado depois de separador do link não fica
+        // escondido pelo mascaramento da URL.
+        "veja https://exemplo.com/ajuda;C:/segredo",
+        "veja https://exemplo.com/ajuda,C:/segredo",
+        "veja https://exemplo.com/ajuda?C:/segredo",
+        "veja https://exemplo.com/ajuda?x=1&C:/segredo",
+        "veja https://exemplo.com/ajuda#C:/segredo",
+        "veja https://exemplo.com/ajuda?x=C:/segredo",
+        "veja https://exemplo.com/ajuda|C:/segredo",
+        // Segmento de um caractere após barra invertida, e escape
+        // literal, genericizam (custo aceito da segunda camada).
+        "falha em dados\\x",
+        "texto a\\b literal",
     ] {
         let msg = TinaError::Validation(contaminada.into()).ipc_message("funcionários");
         assert_eq!(
@@ -166,6 +195,18 @@ fn ipc_message_preserva_erros_de_dominio() {
         "link inválido: https://exemplo.com/pagina",
         "link inválido: http://exemplo.com",
         "veja (https://exemplo.com) para detalhes",
+        // R1 (reauditoria da PR #185): segmento em forma de unidade
+        // dentro da URL não é caminho local.
+        "link inválido: https://exemplo.com/C:/dados",
+        "veja (https://exemplo.com/a:/b) para detalhes",
+        // Query e fragmento legítimos atravessam: o mascaramento
+        // para no separador, mas nada ali forma caminho.
+        "veja https://exemplo.com/busca?q=tina&pagina=2 para detalhes",
+        "veja https://exemplo.com/ajuda#secao-2 para detalhes",
+        // Dois-pontos de texto comum não é drive-relativo.
+        "opção a: confirmar antes de salvar",
+        "chave:valor fora do formato esperado",
+        "proporção 1:2 inválida para o cargo",
     ] {
         let msg = TinaError::Validation(legitima.into()).ipc_message("chat");
         assert_eq!(msg, format!("validação falhou: {legitima}"));

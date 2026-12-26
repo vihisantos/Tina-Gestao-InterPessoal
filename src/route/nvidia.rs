@@ -138,9 +138,13 @@ impl NvidiaNimClient {
             .await?;
         
         if !response.status().is_success() {
+            // Só o código atravessa: a classificação fechada de
+            // `ipc_message` vira a orientação por faixa (chave
+            // recusada, limite, indisponibilidade), sem corpo cru
+            // nem texto do provedor (M3 menor da #169).
             return Err(crate::error::TinaError::Inference(format!(
-                "API error: {}",
-                response.status()
+                "NVIDIA HTTP {}",
+                response.status().as_u16()
             )));
         }
         

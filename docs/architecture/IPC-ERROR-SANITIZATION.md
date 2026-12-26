@@ -74,13 +74,38 @@ A segunda camada das mensagens de domínio ganhou os mesmos
 marcadores de credencial e a detecção de URL com userinfo; link
 web comum continua atravessando.
 
-Fora do M3, seguem com `to_string()` cru em `main.rs` os
-comandos de ferramentas (`list_tool_catalog`, `list_tool_grants`,
-`change_tool_access`), de planos (`chat_pending_plan`,
+## M3 restante — ferramentas, planos e `chat_cancel`
+
+Os comandos que restavam com `to_string()` cru em `main.rs`
+adotam `ipc_message` com a área nomeada: ferramentas
+(`list_tool_catalog`, `list_tool_grants`, `change_tool_access`,
+área `ferramentas`), planos (`chat_pending_plan`,
 `chat_decide_plan`, `chat_resume_plan`, `chat_cancel_plan`,
-`chat_supersede_plan`) e `chat_cancel`; a adoção neles é
-trabalho separado, não declarado fechado aqui.
+`chat_supersede_plan`, área `planos`) e `chat_cancel` (área
+`chat`). Nenhum comando IPC em `main.rs` devolve mais
+`to_string()` cru; o erro de inicialização do setup do Tauri
+não atravessa o IPC e segue fora deste recorte.
+
+As orientações de domínio que o proprietário precisa ler
+atravessam legíveis: ferramenta ou aplicativo não delegável,
+funcionário fora da instalação, plano inexistente e sessão
+bloqueada pelas variantes de domínio, e as orientações de
+plano pela classificação fechada de `ToolError` — plano já
+decidido ou em estado que não permite cancelar, retomar ou
+substituir (estado traduzido de lista fechada; estado
+desconhecido genericiza), plano alterado após a apresentação
+e plano ativo sem o identificador interno. SQL, caminho,
+token, credencial e corpo de provedor continuam barrados
+pelas mesmas camadas.
+
+Menores da auditoria da PR #194 fechados junto: URL com
+credencial sem esquema (`//usuario:senha@host`) também é
+barrada pela segunda camada, sem barrar link
+protocol-relative comum; e a rota de streaming
+(`src/route/nvidia.rs`) sinaliza a recusa do provedor só pelo
+código (`NVIDIA HTTP <código>`), virando a mesma orientação
+por faixa da classificação, sem texto do provedor.
 
 Segue aberto na #169: N1 (harness `tauri/test` para executar o
-ramo do command). O M3 fecha com esta adoção e a classificação
-acima, sem fechar a issue.
+ramo do command). Com o M3 restante, a adoção de `ipc_message`
+nos comandos IPC fecha, sem fechar a issue.

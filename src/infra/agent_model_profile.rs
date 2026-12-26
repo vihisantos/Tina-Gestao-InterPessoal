@@ -470,22 +470,49 @@ impl<'a> AgentModelProfileRepository<'a> {
 
 /// Remove acentos e baixa a caixa para casar termos em pt-BR de forma
 /// determinística, sem depender de biblioteca de normalização.
+///
+/// Exceção de homógrafo (F16 da reauditoria 12 da PR #166, issue
+/// #172): "más", plural feminino de mau, tem grafia acentuada
+/// distinta do conectivo de contraste "mas", que nunca leva acento.
+/// Remover o acento fazia o adjetivo virar conectivo e encerrar o
+/// alcance da negação ("conforme as más condições de trabalho"
+/// invertia para VL). O token acentuado isolado vira o marcador
+/// interno "maas" antes da remoção de acentos, para seguir adjetivo
+/// em todo o desenho (transparente na fronteira de determinante,
+/// ver `is_adjectival_transparent_at_boundary`). Sem acento, "mas"
+/// segue ambíguo: só o contexto de artigo ou de pilha com "e" o
+/// desambigua em `token_segments`; nos demais casos vale o
+/// contraste.
 fn normalize_text(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let lower = c.to_lowercase().next().unwrap_or(c);
-            match lower {
-                'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
-                'é' | 'è' | 'ê' | 'ë' => 'e',
-                'í' | 'ì' | 'î' | 'ï' => 'i',
-                'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-                'ú' | 'ù' | 'û' | 'ü' => 'u',
-                'ç' => 'c',
-                'ñ' => 'n',
-                other => other,
-            }
-        })
-        .collect()
+    let chars: Vec<char> = text.chars().collect();
+    let mut normalized = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let is_mas_adjective = index + 2 < chars.len()
+            && chars[index].to_lowercase().next() == Some('m')
+            && chars[index + 1].to_lowercase().next() == Some('á')
+            && chars[index + 2].to_lowercase().next() == Some('s')
+            && (index == 0 || !chars[index - 1].is_alphanumeric())
+            && (index + 3 == chars.len() || !chars[index + 3].is_alphanumeric());
+        if is_mas_adjective {
+            normalized.push_str("maas");
+            index += 3;
+            continue;
+        }
+        let lower = chars[index].to_lowercase().next().unwrap_or(chars[index]);
+        normalized.push(match lower {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            other => other,
+        });
+        index += 1;
+    }
+    normalized
 }
 
 /// Sufixos de flexão/derivação aceitos depois de um radical.
@@ -1096,6 +1123,16 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
         let mut token_comma = false;
         // Fecha o token em construção: contraste encerra o segmento,
         // qualquer outro token entra com a vírgula que o precede.
+        // O "mas" sem acento depois de artigo/contração ou de "e" em
+        // pilha de adjetivos é o adjetivo "más" grafado sem acento
+        // (F16 da reauditoria 12 da PR #166, issue #172): o conectivo
+        // de contraste genuíno nunca segue artigo, que exige
+        // substantivo, nem "e" de pilha ("as novas e mas listas" sem
+        // acento); as formas elípticas com possessivo ou
+        // quantificador antes do conectivo ("não as suas, mas as
+        // minhas fotos", "não todas, mas algumas fotos") não entram
+        // no contexto e seguem contraste. O adjetivo entra no
+        // segmento como o marcador "maas" de `normalize_text`.
         let mut flush = |token: &mut String,
                          token_comma: bool,
                          tokens: &mut Vec<String>,
@@ -1104,7 +1141,14 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
             if token.is_empty() {
                 return;
             }
-            if CONTRAST_TOKENS.contains(&token.as_str()) {
+            let mas_adjective = token.as_str() == "mas"
+                && tokens.last().is_some_and(|previous| {
+                    previous == "e" || ARTICLE_OR_CONTRACTION_TOKENS.contains(&previous.as_str())
+                });
+            if mas_adjective {
+                comma_before.push(token_comma && !tokens.is_empty());
+                tokens.push("maas".to_string());
+            } else if CONTRAST_TOKENS.contains(&token.as_str()) {
                 if !tokens.is_empty() {
                     segments.push(TokenSegment {
                         tokens: std::mem::take(tokens),
@@ -1377,8 +1421,25 @@ fn head_has_unambiguous_verbal_morphology(token: &str) -> bool {
 /// estão cobertas; o que resta é a classe nu da #172,
 /// custos seguros e frases contrived/marcadas nomeadas
 /// ("são" por cópula, "cristão" em -stao, "aqui", "menos").
+///
+/// Limite F16 da reauditoria 12 da PR #166 (issue #172): o
+/// adjetivo pré-posto em -u ("cru", único adjetivo comum em
+/// -u com pelo menos 3 letras nessa posição) encerrava a
+/// varredura antes do determinante ("conforme o cru sistema
+/// de fotos" invertia; a forma natural posposta, "o sistema
+/// cru", já fechava). -u entra na transparência, cobrindo
+/// -au/-eu já presentes. O custo medido novo é o sujeito com
+/// artigo em -u ("o peru revisa relatórios", "o bambu revisa
+/// relatórios") virar falso negativo seguro com incerteza
+/// declarada — mesma família dos custos anteriores,
+/// restauração no desenho de cabeça da issue #172. O
+/// marcador "maas" do adjetivo "más" (ver `normalize_text`)
+/// também é transparente aqui, para "a más lista de
+/// relatórios" não encerrar a varredura antes do artigo.
 fn is_adjectival_transparent_at_boundary(token: &str) -> bool {
-    (token.ends_with('e') && token != "equipe" && token != "time")
+    token == "maas"
+        || token.ends_with('u')
+        || (token.ends_with('e') && token != "equipe" && token != "time")
         || (token.ends_with('o')
             && !token.ends_with("cao")
             && !token.ends_with("sao")
@@ -1409,10 +1470,11 @@ fn determiner_bars_homograph_head(segment: &TokenSegment, start: usize, head: us
         // token (adjetivo, particípio, advérbio curto, cabeça
         // homógrafa, token funcional) é transparente. O
         // adjetivo pré-posto em -e/-o/-or/-il/-el/-es/-is/
-        // -um/-im/-om/-au/-eu, o advérbio em -mente e o
+        // -um/-im/-om/-au/-eu/-u, o marcador "maas" de "más",
+        // o advérbio em -mente e o
         // advérbio "então" antes de adjetivo pré-posto
         // também são transparentes aqui (F1-residual12,
-        // F1-residual13/G6b e F1-residual14/G6c), com
+        // F1-residual13/G6b, F1-residual14/G6c e F16), com
         // "equipe"/"time" e os sujeitos em
         // nominalização -cao/-sao/-xao/-stao preservados como
         // fronteira.
@@ -4107,6 +4169,129 @@ mod recommendation_tests {
             "Não, o judeu revisa relatórios, analisa imagens",
             "Não, o cupom revisa relatórios, analisa imagens",
             "Não, o grau revisa relatórios, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn inciso_com_mas_adjetivo_e_cru_preposto_nao_vira_predicado() {
+        // Limites F16 da reauditoria 12 da PR #166, registrados na
+        // issue #172: "más" (plural feminino de mau) perdia o acento
+        // na normalização, virava o conectivo de contraste "mas" e
+        // encerrava o alcance da negação, invertendo qualquer inciso
+        // com a forma ("conforme as más condições de trabalho" →
+        // VL); e "cru" pré-posto em -u era substantivo de conteúdo
+        // fora da transparência adjetival, encerrava a varredura de
+        // determinante antes do artigo e invertia pelo mecanismo do
+        // F1-residual14 ("conforme o cru sistema de fotos" → VL).
+        // A grafia acentuada de "más" é distinta do conectivo e o
+        // "mas" sem acento depois de artigo ou de "e" em pilha de
+        // adjetivos também é adjetivo; "-u" entra na transparência
+        // da fronteira. Nenhum sinal visual é declarado contra a
+        // negação explícita. O "mas" sem acento e sem esse contexto
+        // segue ambíguo e vale como contraste, e o resíduo nu sem
+        // determinante segue limite da issue #172.
+        for responsibilities in [
+            "Não, conforme as más condições de trabalho, analisa imagens",
+            "Não, conforme as más práticas de registro, analisa imagens",
+            "Não, conforme as más listas de relatórios, analisa imagens",
+            "Não, conforme suas más listas de relatórios, analisa imagens",
+            "Não, conforme as más e novas listas de relatórios, analisa imagens",
+            "Não, conforme as novas e más listas de relatórios, analisa imagens",
+            "Não, conforme a más lista de relatórios, analisa imagens",
+            "Não, conforme a má lista de relatórios, analisa imagens",
+            "Não, conforme más condições de trabalho, analisa imagens",
+            "Não, conforme as mas listas de relatórios, analisa imagens",
+            "Não, conforme o cru sistema de fotos, analisa imagens",
+            "Não, conforme o cru programa de fotos, analisa imagens",
+            "Não, conforme o novo e cru sistema de fotos, analisa imagens",
+            "Não, conforme o cru e novo sistema de fotos, analisa imagens",
+            "Não, conforme o sistema cru de fotos, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_ne!(recommendation.tier, "visao");
+            assert!(
+                recommendation.uncertain,
+                "incerteza deve ser declarada: {responsibilities}"
+            );
+            assert!(
+                !recommendation
+                    .signals_used
+                    .iter()
+                    .any(|signal| signal.contains("necessidade visual detectados")),
+                "sinal visual não pode ser declarado: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn contraste_genuino_e_sujeito_em_u_sem_artigo_continuam_casando() {
+        // Guardas do ajuste F16: o conectivo de contraste genuíno
+        // nunca segue artigo nem "e" de pilha adjetival, e as formas
+        // elípticas com possessivo ou quantificador antes do "mas"
+        // ("não as suas, mas as minhas fotos", "não todas, mas
+        // algumas fotos") seguem fechando o positivo. O sujeito em
+        // -u sem artigo também segue fechando ("peru revisa
+        // relatórios" não encontra determinante na varredura).
+        for responsibilities in [
+            "Não cuida de fotos, mas analisa imagens",
+            "Não é texto, mas imagem",
+            "Não analisa as suas fotos, mas analisa imagens",
+            "Não as suas, mas as minhas fotos",
+            "Não todas, mas algumas fotos",
+            "Não, peru revisa relatórios, analisa imagens",
+        ] {
+            let recommendation =
+                recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));
+            assert_eq!(
+                recommendation.recommended_model_id, "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "responsabilidades: {responsibilities}"
+            );
+            assert_eq!(recommendation.tier, "visao");
+            assert!(
+                !recommendation.uncertain,
+                "positivo de contraste não declara incerteza: {responsibilities}"
+            );
+        }
+    }
+
+    #[test]
+    fn sujeito_com_artigo_em_u_vira_falso_negativo_seguro() {
+        // Custo seguro novo da transparência em -u (F16 da
+        // reauditoria 12 da PR #166): o sujeito com artigo em -u
+        // ("o peru revisa relatórios", "o bambu revisa relatórios")
+        // é transparente na fronteira, o artigo barra a cabeça e a
+        // cláusula vira falso negativo seguro — tier padrão,
+        // incerteza declarada e nenhum sinal visual afirmado contra
+        // o texto. É direção segura, nunca inversão, mesma família
+        // dos custos do G5/G6b/G6c; a restauração desses sujeitos é
+        // o desenho de cabeça da issue #172.
+        for responsibilities in [
+            "Não, o peru revisa relatórios, analisa imagens",
+            "Não, o bambu revisa relatórios, analisa imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));

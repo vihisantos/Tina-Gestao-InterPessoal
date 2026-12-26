@@ -26,9 +26,15 @@ type TauriConfig = {
     icon?: string[];
     windows?: {
       allowDowngrades?: boolean;
+      webviewInstallMode?: {
+        type?: string;
+        silent?: boolean;
+      };
       nsis?: {
         installMode?: string;
         languages?: string[];
+        displayLanguageSelector?: boolean;
+        compression?: string;
         installerIcon?: string;
         uninstallerIcon?: string;
       };
@@ -83,13 +89,21 @@ describe('metadados do bundle Windows (tauri.conf.json)', () => {
     );
   });
 
-  it('lista apenas ícones que existem em src-tauri/icons', () => {
+  it('exige a lista completa de ícones existentes em src-tauri/icons', () => {
     const icons = config.bundle?.icon ?? [];
-    expect(icons.length).toBeGreaterThan(0);
-    expect(icons).toContain('icons/icon.ico');
-    expect(icons).toContain('icons/32x32.png');
-    expect(icons).toContain('icons/128x128.png');
-    expect(icons).toContain('icons/128x128@2x.png');
+    expect(icons).toEqual([
+      'icons/16x16.png',
+      'icons/24x24.png',
+      'icons/32x32.png',
+      'icons/48x48.png',
+      'icons/64x64.png',
+      'icons/128x128.png',
+      'icons/128x128@2x.png',
+      'icons/192x192.png',
+      'icons/256x256.png',
+      'icons/icon.png',
+      'icons/icon.ico'
+    ]);
     for (const icon of icons) {
       expect(existsSync(join(srcTauri, icon)), `ícone ausente: ${icon}`).toBe(true);
     }
@@ -103,7 +117,9 @@ describe('metadados do bundle Windows (tauri.conf.json)', () => {
   it('configura o NSIS para o usuário atual em português do Brasil', () => {
     const nsis = config.bundle?.windows?.nsis;
     expect(nsis?.installMode).toBe('currentUser');
-    expect(nsis?.languages).toContain('PortugueseBR');
+    expect(nsis?.languages).toEqual(['PortugueseBR']);
+    expect(nsis?.displayLanguageSelector).toBe(false);
+    expect(nsis?.compression).toBe('lzma');
     for (const icon of [nsis?.installerIcon, nsis?.uninstallerIcon]) {
       expect(icon).toBeTruthy();
       expect(existsSync(join(srcTauri, icon ?? '')), `ícone NSIS ausente: ${icon}`).toBe(true);
@@ -113,14 +129,18 @@ describe('metadados do bundle Windows (tauri.conf.json)', () => {
   it('configura o MSI em pt-BR com upgradeCode fixo e sem downgrade', () => {
     const windows = config.bundle?.windows;
     expect(windows?.allowDowngrades).toBe(false);
+    expect(windows?.webviewInstallMode).toEqual({
+      type: 'downloadBootstrapper',
+      silent: true
+    });
     expect(windows?.wix?.language).toBe('pt-BR');
-    expect(windows?.wix?.upgradeCode).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-    );
+    // Valor literal fixo: trocar o código quebraria o reconhecimento de
+    // upgrade do MSI como o mesmo aplicativo, mesmo com outro GUID válido.
+    expect(windows?.wix?.upgradeCode).toBe('015060bd-cf60-4d5e-9028-1d6bf5105abd');
   });
 
   it('tem categoria e descrições preenchidas', () => {
-    expect(config.bundle?.category).toBeTruthy();
+    expect(config.bundle?.category).toBe('Business');
     expect(config.bundle?.shortDescription?.trim()).toBeTruthy();
     expect(config.bundle?.longDescription?.trim()).toBeTruthy();
   });

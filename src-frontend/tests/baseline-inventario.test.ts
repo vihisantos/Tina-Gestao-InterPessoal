@@ -123,6 +123,58 @@ describe('baseline-inventario (scripts/baseline-inventario.mjs)', () => {
     expect(sanitized).toHaveLength(names.length);
   });
 
+  it('omite bordas C1 de envrc e chave SSH com prefixo/sufixo, sem esconder legítimos', () => {
+    const names = [
+      // C1: os três nomes que ainda vazavam, mais bordas da mesma classe
+      // (prefixo/sufixo com separador, caixa alta e subdiretório).
+      'backup.envrc',
+      '.envrc-backup',
+      'backup_id_rsa',
+      'backup_envrc',
+      'backup-envrc',
+      '.envrc_old',
+      '.envrc~',
+      'BACKUP.ENVRC',
+      '.ENVRC-BACKUP',
+      'BACKUP_ID_RSA',
+      'backup-id_ed25519',
+      'backup.id_rsa.pub',
+      'config/backup.envrc',
+      'config/.envrc-backup',
+      'config/backup_id_rsa',
+      '.env-backup',
+      'backup.npmrc',
+      '.npmrc-backup',
+      '.git-credentials-backup',
+      // C2 pré-existente e conservador, mantido de propósito.
+      '.env.example',
+      // Legítimos que não podem sumir: sem separador antes do nome sensível
+      // ou sem separador depois dele, é código comum.
+      'environment.ts',
+      'env.example',
+      'src/app.ts',
+      'id_rsax',
+      'env/app.ts',
+      'envrc-helper.ts',
+      'valid_rsa',
+      'meuenvrc',
+      'backup.envrcx'
+    ];
+    const sanitized = baseline.sanitizeDirtyNames(names);
+    expect(sanitized.filter((n: string) => n !== '[nome omitido]')).toEqual([
+      'backup.envrcx',
+      'env.example',
+      'env/app.ts',
+      'environment.ts',
+      'envrc-helper.ts',
+      'id_rsax',
+      'meuenvrc',
+      'src/app.ts',
+      'valid_rsa'
+    ]);
+    expect(sanitized).toHaveLength(names.length);
+  });
+
   it('--out/--root sem valor e argumento desconhecido são erro, sem fallback', () => {
     expect(() => baseline.parseCliArgs(['--out'])).toThrow('--out sem valor');
     expect(() => baseline.parseCliArgs(['--root'])).toThrow('--root sem valor');

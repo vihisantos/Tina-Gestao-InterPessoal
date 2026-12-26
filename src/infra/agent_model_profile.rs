@@ -4579,8 +4579,9 @@ mod recommendation_tests {
         // rejeitado pela heurística de conteúdo ("suas novas
         // mas analisadas listas") e adjetivo interveniente fora
         // de "-as"/"-es"/"-is" ("suas comuns mas listas", em
-        // "-ns"); todos seguem contraste aqui, sem inversão
-        // nova além do resíduo nomeado.
+        // "-ns"; "seus novos mas listas", masculino plural em
+        // "-os", M2 da reauditoria); todos seguem contraste
+        // aqui, sem inversão nova além do resíduo nomeado.
         for responsibilities in [
             "Não cuida de fotos, mas analisa imagens",
             "Não é texto, mas imagem",
@@ -4602,6 +4603,7 @@ mod recommendation_tests {
             "Não, conforme suas novas mas pés de relatórios, analisa imagens",
             "Não, conforme suas novas mas analisadas listas de relatórios, analisa imagens",
             "Não, conforme suas comuns mas listas de relatórios, analisa imagens",
+            "Não, conforme seus novos mas listas de relatórios, analisa imagens",
             "Não, peru revisa relatórios, analisa imagens",
         ] {
             let recommendation =

@@ -1,4 +1,4 @@
-# Sanitização de erros IPC — segunda camada de caminhos (issue #169)
+# Sanitização de erros IPC — caminhos e inferência (issue #169)
 
 Erros que atravessam a fronteira IPC (Tauri → frontend) passam por
 `TinaError::ipc_message`: erros internos viram mensagem genérica em
@@ -40,9 +40,47 @@ Custos e limites conhecidos, aceitos na segunda camada:
   uma letra colado nos dois-pontos (`nota a:revisar`) genericiza,
   porque casa com a forma drive-relativa.
 
-Seguem abertos na #169: N1 (harness `tauri/test` para executar o
-ramo do command) e M3 restante (adotar `ipc_message` nos comandos
-de inferência, chave e modelo e no `chat_generate`, que ainda usam
-`to_string()` cru). A adoção do M3 precisa decidir o destino das
-orientações de inferência hoje legíveis (por exemplo, configurar a
-chave NVIDIA), que a mensagem genérica atual apagaria.
+## M3 — inferência, chave, modelo e `chat_generate`
+
+Os comandos de inferência (`run_employee`), chave NVIDIA
+(`chat_set_key`, `chat_has_key`, `chat_delete_key`), modelo
+(`nvidia_models`, `nvidia_evaluate_model`,
+`chat_approve_agent_model`, `chat_employee_approved_model`,
+`chat_recommend_agent_model`) e `chat_generate` adotam
+`ipc_message` com a área nomeada; nenhum deles devolve mais
+`to_string()` cru.
+
+Destino das orientações de inferência: classificação fechada em
+`TinaError::ipc_message`. Mensagens de `Inference` e `ToolError`
+não atravessam como texto livre; só orientações conhecidas e
+seguras viram texto pt-BR acionável — configurar a chave NVIDIA,
+cofre indisponível ou que requer Windows, falha de conexão,
+catálogo vazio ou inválido, resposta inválida ou incompleta,
+endpoint NVIDIA não autorizado (sem expor a URL) e plano ativo
+no `chat_generate`. A recusa do provedor sinalizada só pelo
+código HTTP vira orientação pela faixa: 401/403 chave recusada,
+404 modelo ou recurso ausente, 429 limite de uso, 5xx
+indisponibilidade. O detalhe estático e curto da resposta de
+extração ou de rascunho inválida atravessa; detalhe com marcador
+interno ou de credencial, não.
+
+Nunca atravessa: corpo cru de erro do provedor, chave ou qualquer
+credencial (`nvapi-`, `Bearer`, `Authorization`, `api_key`,
+tokens, senha), URL com credencial embutida
+(`https://usuario:senha@host`), SQL, caminho, checksum e
+qualquer mensagem de inferência ou ferramenta fora da
+classificação conhecida, que vira a mensagem genérica da área.
+A segunda camada das mensagens de domínio ganhou os mesmos
+marcadores de credencial e a detecção de URL com userinfo; link
+web comum continua atravessando.
+
+Fora do M3, seguem com `to_string()` cru em `main.rs` os
+comandos de ferramentas (`list_tool_catalog`, `list_tool_grants`,
+`change_tool_access`), de planos (`chat_pending_plan`,
+`chat_decide_plan`, `chat_resume_plan`, `chat_cancel_plan`,
+`chat_supersede_plan`) e `chat_cancel`; a adoção neles é
+trabalho separado, não declarado fechado aqui.
+
+Segue aberto na #169: N1 (harness `tauri/test` para executar o
+ramo do command). O M3 fecha com esta adoção e a classificação
+acima, sem fechar a issue.

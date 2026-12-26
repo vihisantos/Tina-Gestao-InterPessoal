@@ -113,7 +113,8 @@ async fn chat_append(
 
 #[tauri::command]
 fn chat_set_key(app: State<'_, TinaApp>, key: String) -> Result<(), String> {
-    app.owner_set_nvidia_key(&key).map_err(|e| e.to_string())
+    app.owner_set_nvidia_key(&key)
+        .map_err(|e| e.ipc_message("chave NVIDIA"))
 }
 
 #[tauri::command]
@@ -137,7 +138,7 @@ async fn run_employee(
             require_review.unwrap_or(false),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("execução do funcionário"))?;
     Ok(match outcome {
         EmployeeRunOutcome::Delivered(run) => serde_json::json!({
             "status": "delivered",
@@ -152,7 +153,9 @@ async fn run_employee(
 
 #[tauri::command]
 async fn nvidia_models(app: State<'_, TinaApp>) -> Result<Vec<String>, String> {
-    app.owner_nvidia_models().await.map_err(|e| e.to_string())
+    app.owner_nvidia_models()
+        .await
+        .map_err(|e| e.ipc_message("modelos NVIDIA"))
 }
 
 #[tauri::command]
@@ -162,17 +165,19 @@ async fn nvidia_evaluate_model(
 ) -> Result<tina::infra::nvidia_evaluation::ModelEvaluation, String> {
     app.owner_evaluate_nvidia_model(&model)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("avaliação de modelo NVIDIA"))
 }
 
 #[tauri::command]
 fn chat_has_key(app: State<'_, TinaApp>) -> Result<bool, String> {
-    app.owner_has_nvidia_key().map_err(|e| e.to_string())
+    app.owner_has_nvidia_key()
+        .map_err(|e| e.ipc_message("chave NVIDIA"))
 }
 
 #[tauri::command]
 fn chat_delete_key(app: State<'_, TinaApp>) -> Result<(), String> {
-    app.owner_delete_nvidia_key().map_err(|e| e.to_string())
+    app.owner_delete_nvidia_key()
+        .map_err(|e| e.ipc_message("chave NVIDIA"))
 }
 
 /// Resumo de pendências reais da abertura do chat (issue #21):
@@ -218,7 +223,7 @@ async fn chat_approve_agent_model(
         &justification,
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.ipc_message("modelo do funcionário"))
 }
 
 /// Modelo executável já aprovado, fail-closed, para o funcionário informado.
@@ -229,7 +234,7 @@ async fn chat_employee_approved_model(
 ) -> Result<Option<tina::infra::ApprovedAgentModelProfile>, String> {
     app.approved_agent_model_for_employee(&employee_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("modelo do funcionário"))
 }
 
 /// Recomendação de modelo NVIDIA para o funcionário (#22). Somente
@@ -242,7 +247,7 @@ async fn chat_recommend_agent_model(
 ) -> Result<tina::infra::AgentModelRecommendation, String> {
     app.owner_recommend_agent_model(&employee_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.ipc_message("modelo do funcionário"))
 }
 
 /// Apenas URLs web explícitas, sem credenciais ou caracteres de controle.
@@ -423,14 +428,14 @@ async fn chat_generate(
     let rx = run.claim(&run_id)?;
     let _guard = ChatRunGuard(run.inner(), &run_id);
     app.require_owner(tina::core::authorization::Operation::Write)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.ipc_message("chat"))?;
     app.owner_generate_chat(&session_id, rx, |delta| {
         on_delta
             .send(delta.to_owned())
             .map_err(|_| tina::TinaError::Other("canal de chat encerrado".into()))
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.ipc_message("chat"))
 }
 
 #[tauri::command]

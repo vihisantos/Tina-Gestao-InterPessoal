@@ -480,13 +480,18 @@ impl<'a> AgentModelProfileRepository<'a> {
 /// interno "maas" antes da remoção de acentos, para seguir adjetivo
 /// em todo o desenho (transparente na fronteira de determinante,
 /// ver `is_adjectival_transparent_at_boundary`). Sem acento, "mas"
-/// segue ambíguo: só determinante, numeral da classe fechada ou
-/// "e" de pilha como token imediatamente anterior, sem vírgula
-/// anterior, o desambigua em `token_segments`, sem varredura de
-/// adjetivos intervenientes; nos demais casos vale o contraste, e
-/// esse resíduo (ex.: "conforme mas listas" nu; "conforme suas
-/// novas mas listas", pilha sem "e"; "conforme 2 mas listas";
-/// "conforme quartas mas listas") segue ambíguo na issue #172.
+/// segue ambíguo e só o contexto o desambigua em
+/// `token_segments`, sempre sem vírgula anterior: determinante,
+/// numeral ou "e" de pilha como token imediatamente anterior, ou
+/// pilha curta de até dois adjetivos plurais intervenientes (com
+/// um "e" opcional entre eles) ancorada em determinante ou
+/// numeral e seguida de substantivo plural de conteúdo. Numeral
+/// inclui a classe fechada, algarismo puro (com indicador
+/// ordinal opcional) e ordinais além de terceiro. Fora desse
+/// contexto vale o contraste, e o resíduo (ex.: "conforme mas
+/// listas" nu, sem âncora; pilha com mais de dois adjetivos
+/// intervenientes ou sem âncora; numeral em forma mista como
+/// "2a") segue ambíguo na issue #172.
 fn normalize_text(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut normalized = String::with_capacity(text.len());
@@ -1071,7 +1076,9 @@ fn is_determiner_token(token: &str) -> bool {
 /// texto já normalizado, sem acentos): introduzem sintagma
 /// nominal como o determinante ("conforme duas listas de
 /// relatórios"). Usados só na desambiguação do "mas" sem
-/// acento em `token_segments`; "um/uma" já estão nos artigos.
+/// acento em `token_segments`, via `is_numeral_token`;
+/// "um/uma" já estão nos artigos. Ordinais além de terceiro
+/// entram por radical em `is_numeral_token`, não nesta lista.
 const NUMERAL_TOKENS: &[&str] = &[
     "dois",
     "duas",
@@ -1137,6 +1144,154 @@ const NUMERAL_TOKENS: &[&str] = &[
     "terceiras",
 ];
 
+/// Radicais dos ordinais de quarto em diante (texto já
+/// normalizado): a forma prenominal é radical + "o"/"a"/"os"/
+/// "as" ("quartas listas", "décima lista" sem acento). Fecha o
+/// resíduo nomeado na reauditoria 2 da PR #192, em que ordinal
+/// além de terceiro ("conforme quartas mas listas") seguia
+/// contraste. O custo é o mesmo dos ordinais já listados
+/// ("segunda"/"terceira" também são substantivos): sem vírgula
+/// anterior, a leitura adjetival de "mas" prevalece e o erro
+/// possível é falso negativo seguro, com incerteza declarada.
+const ORDINAL_STEMS: &[&str] = &[
+    "quart",
+    "quint",
+    "sext",
+    "setim",
+    "oitav",
+    "non",
+    "decim",
+    "undecim",
+    "duodecim",
+    "vigesim",
+    "trigesim",
+    "quadragesim",
+    "quinquagesim",
+    "sexagesim",
+    "septuagesim",
+    "octogesim",
+    "nonagesim",
+    "centesim",
+];
+
+/// Numeral prenominal para a desambiguação do "mas" sem acento:
+/// classe fechada de `NUMERAL_TOKENS`, ordinal de quarto em
+/// diante por radical ou algarismo puro, com indicador ordinal
+/// opcional ("conforme 2 mas listas", "conforme 2ª mas
+/// listas"). Forma mista alfanumérica ("2a") fica fora e segue
+/// o resíduo nomeado da issue #172. A vírgula anterior continua
+/// preservando o contraste elíptico ("não 2, mas 3 imagens"),
+/// porque quem chama exige ausência de vírgula.
+fn is_numeral_token(token: &str) -> bool {
+    if NUMERAL_TOKENS.contains(&token) {
+        return true;
+    }
+    if ORDINAL_STEMS.iter().any(|stem| {
+        token
+            .strip_prefix(stem)
+            .is_some_and(|ending| matches!(ending, "o" | "a" | "os" | "as"))
+    }) {
+        return true;
+    }
+    let digits = token
+        .strip_suffix('ª')
+        .or_else(|| token.strip_suffix('º'))
+        .unwrap_or(token);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Adjetivo plural interveniente na pilha antes do "mas" sem
+/// acento ("suas novas mas listas"): forma feminina plural em
+/// "-as" ou invariante plural em "-es"/"-is" ("recentes",
+/// "difíceis" sem acento), concordando com o adjetivo "más".
+/// Token funcional, determinante, numeral, pronome, negação ou
+/// conectivo nunca é interveniente, e advérbios plurais em
+/// "-is" de classe fechada ("mais", "demais") ficam fora. A
+/// morfologia sozinha não separa adjetivo de substantivo
+/// feminino plural ("novas" × "listas"): quem delimita é a
+/// janela curta ancorada em determinante ou numeral, sem
+/// vírgula, seguida de substantivo plural de conteúdo, em
+/// `mas_is_adjective_in_pile`. O custo nomeado é o contraste
+/// elíptico sem vírgula com substantivo plural depois do "mas"
+/// ("não analisa as novas mas imagens", lido como "as novas
+/// más imagens") virar falso negativo seguro, com incerteza
+/// declarada; com vírgula ou com verbo depois do "mas" o
+/// contraste segue fechando o positivo.
+fn is_plural_adjective_token(token: &str) -> bool {
+    token.chars().count() >= 4
+        && token.chars().all(|c| c.is_alphabetic())
+        && (token.ends_with("as") || token.ends_with("es") || token.ends_with("is"))
+        && !matches!(token, "mais" | "menos" | "depois" | "demais" | "alias")
+        && !FUNCTION_TOKENS.contains(&token)
+        && !NEGATION_TOKENS.contains(&token)
+        && !CONTRAST_TOKENS.contains(&token)
+        && !PRONOUN_TOKENS.contains(&token)
+        && !SUBORDINATE_MARKER_TOKENS.contains(&token)
+        && !is_determiner_token(token)
+        && !is_numeral_token(token)
+}
+
+/// O "mas" sem acento fecha uma pilha curta de adjetivos sem
+/// "e" final ("conforme suas novas mas listas", resíduo
+/// nomeado na reauditoria 2 da PR #192)? Varre para trás no
+/// máximo dois adjetivos plurais intervenientes, com um "e"
+/// opcional entre eles ("suas novas e antigas mas listas"),
+/// até uma âncora determinante ou numeral, sem vírgula antes
+/// de nenhum interveniente nem do "mas", e exige substantivo
+/// plural de conteúdo logo depois do "mas", sem vírgula, para
+/// o contraste com verbo depois ("não analisa as listas mas
+/// analisa imagens") seguir contraste. Sem âncora ("conforme
+/// mas listas" nu, "conforme novas antigas mas listas"), com
+/// mais de dois intervenientes ou com substantivo singular
+/// depois, segue contraste: resíduo nomeado da issue #172.
+fn mas_is_adjective_in_pile(
+    tokens: &[String],
+    comma_before: &[bool],
+    following: Option<(&str, bool)>,
+) -> bool {
+    let Some((next, next_comma)) = following else {
+        return false;
+    };
+    // Substantivo plural de conteúdo depois do "mas": plural em
+    // "-s" que não seja masculino em "-os" ("listas", "imagens",
+    // "condições" sem acento), para concordar com "más".
+    if next_comma
+        || next.chars().count() < 4
+        || !next.ends_with('s')
+        || next.ends_with("os")
+        || !is_content_noun(next)
+    {
+        return false;
+    }
+    let mut index = tokens.len();
+    let mut intervening = 0;
+    let mut skipped_conjunction = false;
+    while index > 0 && intervening < 2 {
+        let previous = tokens[index - 1].as_str();
+        if previous == "e" && intervening == 1 && !skipped_conjunction {
+            // "e" só entre dois adjetivos da pilha, nunca como
+            // âncora da varredura nem colado no "mas" (esse caso
+            // já é a regra do token imediato).
+            if comma_before[index - 1] {
+                return false;
+            }
+            skipped_conjunction = true;
+            index -= 1;
+            continue;
+        }
+        if !is_plural_adjective_token(previous) || comma_before[index - 1] {
+            break;
+        }
+        intervening += 1;
+        index -= 1;
+    }
+    if intervening == 0 || index == 0 {
+        return false;
+    }
+    let anchor = tokens[index - 1].as_str();
+    is_determiner_token(anchor) || is_numeral_token(anchor)
+}
+
 /// Preposições "nuas" que governam complemento verbal ("trabalha
 /// com textos", "cuida de fotos"). Contrações com artigo ("da",
 /// "no") ficam fora de propósito: em "apesar da situação" e "dada a
@@ -1190,66 +1345,13 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
     let mut segments: Vec<TokenSegment> = Vec::new();
     for clause in normalized.split(|c: char| matches!(c, '.' | ';' | ':' | '!' | '?' | '\n' | '\r'))
     {
-        let mut tokens: Vec<String> = Vec::new();
-        let mut comma_before: Vec<bool> = Vec::new();
+        // Coleta os tokens da cláusula com a vírgula que precede
+        // cada um, para a decisão do "mas" poder olhar também o
+        // token seguinte (pilha de adjetivos, ver abaixo).
+        let mut raw_tokens: Vec<(String, bool)> = Vec::new();
         let mut token = String::new();
         let mut pending_comma = false;
         let mut token_comma = false;
-        // Fecha o token em construção: contraste encerra o segmento,
-        // qualquer outro token entra com a vírgula que o precede.
-        // O "mas" sem acento, sem vírgula anterior e com
-        // determinante (artigo/contração, demonstrativo,
-        // possessivo/quantificador), numeral da classe fechada ou
-        // "e" em pilha de adjetivos como token imediatamente
-        // anterior é o adjetivo "más" grafado sem acento (F16
-        // da reauditoria 12 da PR #166, issue #172; B1 da auditoria
-        // da PR #192 estendeu o contexto além do artigo): o
-        // conectivo de contraste genuíno nunca segue determinante
-        // ou numeral, que exigem substantivo, nem "e" de pilha
-        // ("as novas e mas listas" sem acento). A vírgula anterior
-        // preserva as formas elípticas genuínas ("não as suas, mas
-        // as minhas fotos", "não todas, mas algumas fotos") e o
-        // contraste depois da cópula ("não é, mas analisa
-        // imagens", em que o "é" normalizado casava o "e" de
-        // pilha). A guarda olha só o token imediato, sem varrer
-        // adjetivos intervenientes: fora dele (ex.: "conforme mas
-        // listas" nu; "conforme suas novas mas listas", pilha sem
-        // "e" depois de determinante ou numeral; "conforme 2 mas
-        // listas"; "conforme quartas mas listas") o "mas" segue
-        // ambíguo e vale como contraste, resíduo nomeado na issue
-        // #172. O adjetivo entra no segmento como
-        // o marcador "maas" de `normalize_text`.
-        let mut flush = |token: &mut String,
-                         token_comma: bool,
-                         tokens: &mut Vec<String>,
-                         comma_before: &mut Vec<bool>,
-                         segments: &mut Vec<TokenSegment>| {
-            if token.is_empty() {
-                return;
-            }
-            let mas_adjective = token.as_str() == "mas"
-                && !token_comma
-                && tokens.last().is_some_and(|previous| {
-                    previous == "e"
-                        || is_determiner_token(previous)
-                        || NUMERAL_TOKENS.contains(&previous.as_str())
-                });
-            if mas_adjective {
-                comma_before.push(token_comma && !tokens.is_empty());
-                tokens.push("maas".to_string());
-            } else if CONTRAST_TOKENS.contains(&token.as_str()) {
-                if !tokens.is_empty() {
-                    segments.push(TokenSegment {
-                        tokens: std::mem::take(tokens),
-                        comma_before: std::mem::take(comma_before),
-                    });
-                }
-            } else {
-                comma_before.push(token_comma && !tokens.is_empty());
-                tokens.push(std::mem::take(token));
-            }
-            token.clear();
-        };
         for c in clause.chars() {
             if c.is_alphanumeric() {
                 if token.is_empty() {
@@ -1258,26 +1360,72 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
                 }
                 token.push(c);
             } else {
-                flush(
-                    &mut token,
-                    token_comma,
-                    &mut tokens,
-                    &mut comma_before,
-                    &mut segments,
-                );
+                if !token.is_empty() {
+                    raw_tokens.push((std::mem::take(&mut token), token_comma));
+                }
                 token_comma = false;
                 if c == ',' {
                     pending_comma = true;
                 }
             }
         }
-        flush(
-            &mut token,
-            token_comma,
-            &mut tokens,
-            &mut comma_before,
-            &mut segments,
-        );
+        if !token.is_empty() {
+            raw_tokens.push((token, token_comma));
+        }
+
+        let mut tokens: Vec<String> = Vec::new();
+        let mut comma_before: Vec<bool> = Vec::new();
+        for (index, (token, token_comma)) in raw_tokens.iter().enumerate() {
+            // O "mas" sem acento, sem vírgula anterior e com
+            // determinante (artigo/contração, demonstrativo,
+            // possessivo/quantificador), numeral ou "e" em pilha
+            // de adjetivos como token imediatamente anterior é o
+            // adjetivo "más" grafado sem acento (F16 da
+            // reauditoria 12 da PR #166, issue #172; B1 da
+            // auditoria da PR #192 estendeu o contexto além do
+            // artigo): o conectivo de contraste genuíno nunca
+            // segue determinante ou numeral, que exigem
+            // substantivo, nem "e" de pilha ("as novas e mas
+            // listas" sem acento). Numeral inclui algarismo puro
+            // e ordinal além de terceiro ("conforme 2 mas
+            // listas", "conforme quartas mas listas"), resíduo
+            // nomeado na reauditoria 2 da PR #192. A vírgula
+            // anterior preserva as formas elípticas genuínas
+            // ("não as suas, mas as minhas fotos", "não todas,
+            // mas algumas fotos", "não 2, mas 3 imagens") e o
+            // contraste depois da cópula ("não é, mas analisa
+            // imagens", em que o "é" normalizado casava o "e" de
+            // pilha). A pilha sem "e" final ("conforme suas
+            // novas mas listas") fecha pela varredura curta de
+            // `mas_is_adjective_in_pile`. Fora desses contextos
+            // (ex.: "conforme mas listas" nu, sem âncora; pilha
+            // com mais de dois adjetivos intervenientes) o "mas"
+            // segue ambíguo e vale como contraste, resíduo
+            // nomeado na issue #172. O adjetivo entra no segmento
+            // como o marcador "maas" de `normalize_text`.
+            let following = raw_tokens
+                .get(index + 1)
+                .map(|(next, next_comma)| (next.as_str(), *next_comma));
+            let mas_adjective = token.as_str() == "mas"
+                && !token_comma
+                && (tokens.last().is_some_and(|previous| {
+                    previous == "e" || is_determiner_token(previous) || is_numeral_token(previous)
+                }) || mas_is_adjective_in_pile(&tokens, &comma_before, following));
+            if mas_adjective {
+                comma_before.push(*token_comma && !tokens.is_empty());
+                tokens.push("maas".to_string());
+            } else if CONTRAST_TOKENS.contains(&token.as_str()) {
+                if !tokens.is_empty() {
+                    segments.push(TokenSegment {
+                        tokens: std::mem::take(&mut tokens),
+                        comma_before: std::mem::take(&mut comma_before),
+                    });
+                }
+            } else {
+                comma_before.push(*token_comma && !tokens.is_empty());
+                tokens.push(token.clone());
+            }
+        }
         if !tokens.is_empty() {
             segments.push(TokenSegment {
                 tokens,
@@ -4298,9 +4446,16 @@ mod recommendation_tests {
         // negação explícita. O B1 da auditoria da PR #192 estendeu
         // o contexto do sem-acento a qualquer determinante ou
         // numeral sem vírgula anterior (possessivo, demonstrativo,
-        // quantificador e numeral invertiam). O "mas" sem acento
-        // e sem esse contexto segue ambíguo e vale como contraste,
-        // e o resíduo nu sem determinante segue limite da #172.
+        // quantificador e numeral invertiam). O resíduo nomeado
+        // na reauditoria 2 da PR #192 fecha aqui: pilha de
+        // adjetivos sem "e" depois de determinante ou numeral
+        // ("suas novas mas listas" e variantes), algarismo como
+        // numeral ("2 mas listas") e ordinal além de terceiro
+        // ("quartas mas listas"), pela varredura curta ancorada
+        // de `mas_is_adjective_in_pile` e por `is_numeral_token`.
+        // O "mas" sem acento e sem esse contexto segue ambíguo e
+        // vale como contraste, e o resíduo nu sem âncora segue
+        // limite da #172.
         for responsibilities in [
             "Não, conforme as más condições de trabalho, analisa imagens",
             "Não, conforme as más práticas de registro, analisa imagens",
@@ -4317,6 +4472,20 @@ mod recommendation_tests {
             "Não, conforme todas mas listas de relatórios, analisa imagens",
             "Não, conforme duas mas listas de relatórios, analisa imagens",
             "Não, conforme suas novas e mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas mas listas de relatórios, analisa imagens",
+            "Não, conforme essas novas mas listas de relatórios, analisa imagens",
+            "Não, conforme todas novas mas listas de relatórios, analisa imagens",
+            "Não, conforme duas novas mas listas de relatórios, analisa imagens",
+            "Não, conforme as novas mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas antigas mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas e antigas mas listas de relatórios, analisa imagens",
+            "Não, conforme suas recentes mas listas de relatórios, analisa imagens",
+            "Não, conforme 2 mas listas de relatórios, analisa imagens",
+            "Não, conforme 2ª mas listas de relatórios, analisa imagens",
+            "Não, conforme 2 novas mas listas de relatórios, analisa imagens",
+            "Não, conforme quartas mas listas de relatórios, analisa imagens",
+            "Não, conforme décimas mas listas de relatórios, analisa imagens",
+            "Não, conforme quartas novas mas listas de relatórios, analisa imagens",
             "Não, conforme o cru sistema de fotos, analisa imagens",
             "Não, conforme o cru programa de fotos, analisa imagens",
             "Não, conforme o novo e cru sistema de fotos, analisa imagens",
@@ -4356,6 +4525,15 @@ mod recommendation_tests {
         // M1) seguem fechando o positivo. O sujeito em
         // -u sem artigo também segue fechando ("peru revisa
         // relatórios" não encontra determinante na varredura).
+        // Guardas da pilha sem "e", do algarismo e do ordinal:
+        // contraste sem vírgula com verbo depois do "mas" segue
+        // contraste mesmo com âncora e adjetivo interveniente
+        // ("não analisa as listas mas analisa imagens"), a
+        // vírgula anterior preserva o elíptico com algarismo e
+        // ordinal, e o resíduo delimitado segue contraste
+        // ("conforme mas listas" nu, sem âncora; pilha com três
+        // adjetivos intervenientes; substantivo singular depois
+        // do "mas" da pilha).
         for responsibilities in [
             "Não cuida de fotos, mas analisa imagens",
             "Não é texto, mas imagem",
@@ -4364,6 +4542,14 @@ mod recommendation_tests {
             "Não todas, mas algumas fotos",
             "Não duas, mas três imagens",
             "Não é, mas analisa imagens",
+            "Não analisa fotos mas analisa imagens",
+            "Não analisa as listas mas analisa imagens",
+            "Não analisa as novas, mas analisa imagens",
+            "Não 2, mas 3 imagens",
+            "Não quartas, mas quintas imagens",
+            "Não, conforme mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas recentes antigas mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas mas lista de relatórios, analisa imagens",
             "Não, peru revisa relatórios, analisa imagens",
         ] {
             let recommendation =

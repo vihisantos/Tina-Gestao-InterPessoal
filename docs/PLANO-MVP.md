@@ -25,6 +25,21 @@
 
 **Gate:** não iniciar alterações de produto se houver mudanças locais desconhecidas ou divergência de branch sem diagnóstico.
 
+**Baseline automatizado (Refs #187):** `npm run baseline` (ou
+`node scripts/baseline-inventario.mjs`, com `--out <arquivo>` para salvar em
+vez de imprimir) emite um relatório Markdown determinístico, sem segredos e
+sem caminhos absolutos, com branch/SHA, árvore limpa ou suja (contagem e
+nomes relativos, nomes sensíveis omitidos), versões de Node/npm/Rust quando
+detectáveis (ausência registrada como ausente, sem falhar o relatório),
+inventário das migrations versionadas (número, arquivo e SHA-256 dos bytes,
+com lacunas e duplicidades da sequência), estado do bundle lido de
+`src-tauri/tauri.conf.json` e alinhamento de versão entre manifestos. A
+ferramenta não lê banco de dados, credenciais nem dados do usuário e não
+escreve nada além da saída pedida. Ela cobre a parte mecânica desta etapa e
+o inventário de arquivos da Etapa 5, mas **não** marca nenhum checkbox
+manual acima como feito: atualizar a cópia local, conferir o Windows real e
+inventariar instalações de verdade continuam sendo trabalho manual pendente.
+
 ### Etapa 1 — Reproduzir a validação técnica
 
 Executar na máquina Windows de desenvolvimento:
@@ -39,7 +54,7 @@ cargo +stable check --workspace --locked
 cargo +stable test --workspace --locked
 ```
 
-- [ ] Registrar versão de Windows, Node/npm, Rust e WebView2.
+- [ ] Registrar versão de Windows, Node/npm, Rust e WebView2 (Node/npm/Rust saem no `npm run baseline` da Etapa 0 quando detectáveis; versão do Windows e do WebView2 seguem registro manual na máquina real).
 - [ ] Comparar resultados com a CI do GitHub.
 - [ ] Corrigir somente falhas reproduzíveis e manter cada correção em branch/PR própria.
 - [ ] Não considerar testes de CI equivalentes a teste manual de instalação.
@@ -88,7 +103,7 @@ Issues relacionadas: [#30](https://github.com/vihisantos/Tina-Gestao-InterPessoa
 ### Etapa 5 — Resolver a segurança de atualização do banco
 
 - [x] Reproduzir a divergência histórica de checksum da migration inicial em cópia descartável de banco representativo (testes de `src/tests/migration_repair.rs` constroem o banco legado só com a 001 de `d42d7e1`).
-- [ ] Inventariar quais versões/bancos podem ser afetados (conhecido até aqui: somente o checksum histórico de `d42d7e1`, LF/CRLF; instalações reais ainda não inventariadas).
+- [ ] Inventariar quais versões/bancos podem ser afetados (conhecido até aqui: somente o checksum histórico de `d42d7e1`, LF/CRLF; instalações reais ainda não inventariadas). O `npm run baseline` da Etapa 0 inventaria as migrations versionadas do repositório (número, arquivo, SHA-256 dos bytes) para conferência de upgrade, mas inventário de arquivos do repo não é inventário de instalações reais, que segue pendente.
 - [x] Desenhar estratégia forward-only com backup verificável e confirmação explícita (reparo histórico da 001 em `docs/integrity/MIGRATION-CHECKSUM-REPAIR.md`).
 - [x] Criar testes de upgrade e falha segura do reparo histórico (LF/CRLF, schema divergente abortando sem escrever, schema já completo); rollback operacional/recuperação de instalação real segue pendente.
 - [x] Não editar migration publicada, alterar checksum silenciosamente ou apagar banco para fazer o teste passar.

@@ -63,8 +63,10 @@ A ferramenta:
 3. rejeita qualquer outro SQL realmente alterado, sem criar backup e sem
    gravar; no caso histórico, também rejeita schema inesperado antes do
    backup (tabela ausente, coluna `status` presente com tipo/nulidade/
-   default/CHECK divergentes, valores fora de `active/inactive/suspended`
-   ou índice homônimo divergente);
+   default/CHECK divergentes — CHECK citado em literal ou comentário não
+   conta como constraint —, valores fora de `active/inactive/suspended`,
+   índice homônimo divergente em colunas, unicidade, parcialidade,
+   collation ou ordem, ou nome do índice ocupado por tabela/view);
 4. cria `<pasta-do-banco>\backups\migration-checksum-<nanos>.db` com
    `VACUUM INTO`, validando `PRAGMA integrity_check`, contadores de todas as
    tabelas e o próprio journal de migrations;

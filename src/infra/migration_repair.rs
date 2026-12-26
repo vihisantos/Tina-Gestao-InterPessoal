@@ -230,81 +230,131 @@ impl Historical001SchemaPlan {
     }
 }
 
-/// Remove comentários SQL (`--` e `/* */`) fora de literais entre aspas
-/// simples, para um CHECK citado em comentário não validar a coluna.
-fn strip_sql_comments(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+/// Tokeniza o SQL da tabela para validar o CHECK de forma estrutural.
+///
+/// Literais entre aspas simples viram um único token com o conteúdo exato
+/// (caixa e espaços preservados): um `CHECK (...)` citado dentro de um
+/// literal — ou de comentário — nunca é confundido com a constraint real.
+/// Identificadores entre aspas duplas, crases ou colchetes só viram o nome
+/// nu quando o conteúdo é um identificador simples; qualquer outro conteúdo
+/// citado vira um marcador opaco, que não casa com a expressão esperada nem
+/// contribui palavras-chave. Palavras-chave e identificadores nus são
+/// normalizados para minúsculas.
+fn sql_tokens(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens = Vec::new();
     let mut i = 0;
-    let mut in_literal = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_literal {
-            out.push(b);
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    out.push(b'\'');
-                    i += 2;
-                    continue;
-                }
-                in_literal = false;
-            }
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
             i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            in_literal = true;
-            out.push(b);
-            i += 1;
-        } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
+        } else if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            i = (i + 2).min(chars.len());
+        } else if c == '\'' {
+            // Literal: token único, conteúdo exato, '' é aspa escapada.
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect());
+        } else if c == '"' || c == '`' || c == '[' {
+            let close = if c == '[' { ']' } else { c };
+            i += 1;
+            let mut content = String::new();
+            while i < chars.len() {
+                if chars[i] == close {
+                    // Aspa dobrada dentro de "..." ou `...` é escape.
+                    if close != ']' && chars.get(i + 1) == Some(&close) {
+                        content.push(close);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                content.push(chars[i]);
+                i += 1;
+            }
+            let plain_identifier = !content.is_empty()
+                && content
+                    .chars()
+                    .next()
+                    .is_some_and(|first| first.is_alphabetic() || first == '_')
+                && content
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$');
+            if plain_identifier {
+                tokens.push(content.to_lowercase());
+            } else {
+                tokens.push("\u{1}citado\u{1}".to_string());
+            }
+        } else if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect::<String>().to_lowercase());
+        } else if c.is_ascii_digit() {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '.' || chars[i] == '_')
+            {
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect());
         } else {
-            out.push(b);
+            tokens.push(c.to_string());
             i += 1;
         }
     }
-    // Só removemos trechos ASCII de comentário; o restante é o SQL original.
-    String::from_utf8_lossy(&out).into_owned()
+    tokens
 }
 
-/// Expressões `CHECK (...)` do SQL da tabela, normalizadas (minúsculas, sem
-/// espaços, aspas duplas viram simples), com parênteses balanceados.
-fn normalized_check_expressions(table_sql: &str) -> Vec<String> {
-    let normalized: String = strip_sql_comments(table_sql)
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| if c == '"' { '\'' } else { c })
-        .collect();
-    let bytes = normalized.as_bytes();
+/// Expressões `CHECK (...)` do SQL da tabela como sequências de tokens,
+/// com parênteses balanceados. Só o `CHECK` fora de literal/comentário
+/// conta; literais dentro da expressão mantêm o conteúdo exato.
+fn check_expressions(table_sql: &str) -> Vec<Vec<String>> {
+    let tokens = sql_tokens(table_sql);
     let mut expressions = Vec::new();
-    let mut search_from = 0;
-    while let Some(pos) = normalized[search_from..].find("check(") {
-        let start = search_from + pos + "check(".len();
-        let mut depth = 1usize;
-        let mut i = start;
-        let mut in_literal = false;
-        while i < bytes.len() && depth > 0 {
-            match bytes[i] {
-                b'\'' => in_literal = !in_literal,
-                b'(' if !in_literal => depth += 1,
-                b')' if !in_literal => depth -= 1,
-                _ => {}
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        if tokens[i] == "check" && tokens[i + 1] == "(" {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < tokens.len() && depth > 0 {
+                match tokens[j].as_str() {
+                    "(" => depth += 1,
+                    ")" => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
             }
+            if depth == 0 {
+                expressions.push(tokens[i + 2..j - 1].to_vec());
+            }
+            i += 2;
+        } else {
             i += 1;
         }
-        if depth == 0 {
-            expressions.push(normalized[start..i - 1].to_string());
-        }
-        search_from = start;
     }
     expressions
 }
@@ -345,10 +395,24 @@ async fn inspect_status_delta(
         .iter()
         .find(|row| row.get::<String, _>("name") == "status");
 
-    let index_row = sqlx::query("SELECT tbl_name FROM sqlite_master WHERE type='index' AND name=?")
-        .bind(index)
-        .fetch_optional(&mut *conn)
-        .await?;
+    // A3: o nome do índice não pode estar ocupado por tabela/view; isso
+    // aborta aqui, antes do backup, e não dentro da transação.
+    let name_objects = sqlx::query(
+        "SELECT type, tbl_name FROM sqlite_master          WHERE name=? AND type IN ('table', 'view', 'index')",
+    )
+    .bind(index)
+    .fetch_all(&mut *conn)
+    .await?;
+    if let Some(occupant) = name_objects
+        .iter()
+        .find(|row| row.get::<String, _>("type") != "index")
+    {
+        return Err(schema_conflict(format!(
+            "nome {index} já está ocupado por {} no schema;              esperado o índice simples sobre {table}(status) ou nome livre",
+            occupant.get::<String, _>("type")
+        )));
+    }
+    let index_row = name_objects.into_iter().next();
 
     let Some(status_column) = status_column else {
         if index_row.is_some() {
@@ -373,11 +437,25 @@ async fn inspect_status_delta(
         )));
     }
 
-    let status_checks: Vec<String> = normalized_check_expressions(&table_sql)
+    let status_checks: Vec<Vec<String>> = check_expressions(&table_sql)
         .into_iter()
-        .filter(|expr| expr.contains("status"))
+        .filter(|expr| expr.iter().any(|token| token == "status"))
         .collect();
-    if status_checks != ["statusin('active','inactive','suspended')"] {
+    let expected_check: Vec<String> = [
+        "status",
+        "in",
+        "(",
+        "'active'",
+        ",",
+        "'inactive'",
+        ",",
+        "'suspended'",
+        ")",
+    ]
+    .iter()
+    .map(|token| token.to_string())
+    .collect();
+    if status_checks != [expected_check] {
         return Err(schema_conflict(format!(
             "CHECK de {table}.status divergente ({status_checks:?}); \
              esperado exatamente status IN ('active', 'inactive', 'suspended')"
@@ -418,15 +496,35 @@ async fn inspect_status_delta(
     };
     let unique: i64 = index_meta.get("unique");
     let partial: i64 = index_meta.get("partial");
-    let index_columns: Vec<Option<String>> = sqlx::query_scalar(&format!(
-        "SELECT name FROM pragma_index_info('{index}') ORDER BY seqno"
+    // A2: pragma_index_xinfo expõe collation e ordem de cada coluna-chave;
+    // COLLATE NOCASE ou DESC não é o índice da 001 atual.
+    let index_key_columns: Vec<(Option<String>, i64, Option<String>)> = sqlx::query(&format!(
+        "SELECT name, \"desc\" AS is_desc, coll FROM pragma_index_xinfo('{index}') \
+             WHERE key=1 ORDER BY seqno"
     ))
     .fetch_all(&mut *conn)
-    .await?;
-    if unique != 0 || partial != 0 || index_columns != [Some("status".to_string())] {
+    .await?
+    .into_iter()
+    .map(|row| {
+        (
+            row.get::<Option<String>, _>("name"),
+            row.get::<i64, _>("is_desc"),
+            row.get::<Option<String>, _>("coll"),
+        )
+    })
+    .collect();
+    let index_shape_ok = index_key_columns.len() == 1
+        && index_key_columns[0].0.as_deref() == Some("status")
+        && index_key_columns[0].1 == 0
+        && index_key_columns[0]
+            .2
+            .as_deref()
+            .is_some_and(|coll| coll.eq_ignore_ascii_case("BINARY"));
+    if unique != 0 || partial != 0 || !index_shape_ok {
         return Err(schema_conflict(format!(
-            "índice {index} divergente (unique {unique}, partial {partial}, colunas {index_columns:?}); \
-             esperado índice simples sobre {table}(status)"
+            "índice {index} divergente (unique {unique}, partial {partial}, \
+             colunas-chave {index_key_columns:?}); \
+             esperado índice simples ascendente BINARY sobre {table}(status)"
         )));
     }
 
@@ -883,15 +981,67 @@ mod tests {
     }
 
     #[test]
-    fn check_em_comentario_nao_valida_coluna() {
-        let sql = "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active' \
+    fn check_em_comentario_ou_literal_nao_valida_coluna() {
+        let esperado: Vec<String> = [
+            "status",
+            "in",
+            "(",
+            "'active'",
+            ",",
+            "'inactive'",
+            ",",
+            "'suspended'",
+            ")",
+        ]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+        // CHECK citado em comentário não é constraint.
+        let comentario = "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active' \
                    -- CHECK (status IN ('active', 'inactive', 'suspended'))\n)";
-        assert!(normalized_check_expressions(sql).is_empty());
-        let real = "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active' \
-                    CHECK (status IN ('active', 'inactive', 'suspended')))";
-        assert_eq!(
-            normalized_check_expressions(real),
-            ["statusin('active','inactive','suspended')"]
-        );
+        assert!(check_expressions(comentario).is_empty());
+        // A1: CHECK falso dentro de literal de outra coluna (aspas duplas,
+        // simples com escape, crase e colchete) não valida a coluna sem
+        // CHECK real.
+        for falso in [
+            "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active', \
+             note TEXT DEFAULT \"CHECK (status IN ('active','inactive','suspended'))\")",
+            "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active', \
+             note TEXT DEFAULT 'CHECK (status IN (''active'',''inactive'',''suspended''))')",
+            "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active', \
+             note TEXT DEFAULT `CHECK (status IN ('active','inactive','suspended'))`)",
+            "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active', \
+             note TEXT DEFAULT [CHECK (status IN ('active','inactive','suspended'))])",
+        ] {
+            assert!(
+                check_expressions(falso).is_empty(),
+                "literal não pode virar CHECK: {falso}"
+            );
+        }
+        // Literal dentro do CHECK real mantém caixa e espaços exatos:
+        // 'ACTIVE' ou 'act ive' não são o conjunto da 001.
+        for divergente in [
+            "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active' \
+             CHECK (status IN ('ACTIVE', 'INACTIVE', 'SUSPENDED')))",
+            "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active' \
+             CHECK (status IN ('act ive', 'inactive', 'suspended')))",
+            "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active' \
+             CHECK ('status' IN ('active', 'inactive', 'suspended')))",
+        ] {
+            assert_ne!(
+                check_expressions(divergente),
+                [esperado.clone()],
+                "{divergente}"
+            );
+        }
+        // CHECK real, inclusive com identificador citado simples, vale.
+        for real in [
+            "CREATE TABLE departments (status TEXT NOT NULL DEFAULT 'active' \
+             CHECK (status IN ('active', 'inactive', 'suspended')))",
+            "CREATE TABLE departments (\"status\" TEXT NOT NULL DEFAULT 'active' \
+             CHECK (\"status\" IN ('active', 'inactive', 'suspended')))",
+        ] {
+            assert_eq!(check_expressions(real), [esperado.clone()], "{real}");
+        }
     }
 }

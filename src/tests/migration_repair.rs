@@ -457,3 +457,130 @@ async fn seed_historical_checksum_only(path: &Path) -> Vec<u8> {
     tamper_checksum(path, 1, &historical).await;
     historical
 }
+
+async fn execute_on_db(path: &Path, statements: &[&str]) {
+    let options = SqliteConnectOptions::new().filename(path);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    for statement in statements {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn reparo_historico_da_001_aborta_com_check_falso_em_literal_de_outra_coluna() {
+    // A1: departments.status na forma certa, mas SEM CHECK real; outra
+    // coluna carrega o texto do CHECK esperado dentro de um literal.
+    // Literal não é constraint: aborta sem backup e sem escrita.
+    let dir = temp_dir("migration-repair-hist-check-literal");
+    let path = dir.join("tina.db");
+    let historical_checksum = seed_historical_001_db(&path, false).await;
+    execute_on_db(
+        &path,
+        &[
+            "ALTER TABLE departments ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+            "ALTER TABLE departments ADD COLUMN note TEXT \
+             DEFAULT \"CHECK (status IN ('active','inactive','suspended'))\"",
+        ],
+    )
+    .await;
+
+    let err = Database::open_with_checksum_repair(&path, true)
+        .await
+        .expect_err("CHECK em literal não pode validar coluna sem CHECK real");
+    assert!(matches!(err, TinaError::MigrationChecksumConflict(_)));
+    assert_eq!(read_checksum(&path, 1).await, historical_checksum);
+    assert!(
+        !column_exists(&path, "positions", "status").await,
+        "nenhum delta parcial pode pousar"
+    );
+    assert!(
+        !dir.join("backups").exists(),
+        "schema divergente aborta antes do backup"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn reparo_historico_da_001_aborta_com_indice_collate_ou_desc() {
+    // A2: índice homônimo sobre status, mas com COLLATE NOCASE ou DESC,
+    // não é o índice da 001 atual.
+    for (slug, index_sql) in [
+        (
+            "collate",
+            "CREATE INDEX idx_departments_status ON departments(status COLLATE NOCASE)",
+        ),
+        (
+            "desc",
+            "CREATE INDEX idx_departments_status ON departments(status DESC)",
+        ),
+    ] {
+        let dir = temp_dir(&format!("migration-repair-hist-indice-{slug}"));
+        let path = dir.join("tina.db");
+        let historical_checksum = seed_historical_001_db(&path, false).await;
+        execute_on_db(
+            &path,
+            &[
+                "ALTER TABLE departments ADD COLUMN status TEXT NOT NULL DEFAULT 'active' \
+                 CHECK (status IN ('active', 'inactive', 'suspended'))",
+                index_sql,
+            ],
+        )
+        .await;
+
+        let err = Database::open_with_checksum_repair(&path, true)
+            .await
+            .expect_err("índice com collation/ordem divergente aborta o reparo");
+        assert!(matches!(err, TinaError::MigrationChecksumConflict(_)));
+        assert_eq!(read_checksum(&path, 1).await, historical_checksum);
+        assert!(
+            !column_exists(&path, "positions", "status").await,
+            "nenhum delta parcial pode pousar"
+        );
+        assert!(
+            !dir.join("backups").exists(),
+            "schema divergente aborta antes do backup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn reparo_historico_da_001_aborta_com_nome_do_indice_ocupado() {
+    // A3: tabela/view com o nome do índice aborta na inspeção, antes do
+    // backup, e não dentro da transação.
+    for (slug, occupant_sql) in [
+        ("tabela", "CREATE TABLE idx_departments_status (valor TEXT)"),
+        (
+            "view",
+            "CREATE VIEW idx_departments_status AS SELECT id FROM departments",
+        ),
+    ] {
+        let dir = temp_dir(&format!("migration-repair-hist-nome-ocupado-{slug}"));
+        let path = dir.join("tina.db");
+        let historical_checksum = seed_historical_001_db(&path, false).await;
+        execute_on_db(&path, &[occupant_sql]).await;
+
+        let err = Database::open_with_checksum_repair(&path, true)
+            .await
+            .expect_err("nome do índice ocupado aborta o reparo histórico");
+        assert!(matches!(err, TinaError::MigrationChecksumConflict(_)));
+        assert_eq!(read_checksum(&path, 1).await, historical_checksum);
+        assert!(
+            !column_exists(&path, "departments", "status").await,
+            "nenhum delta parcial pode pousar"
+        );
+        assert!(
+            !dir.join("backups").exists(),
+            "nome ocupado aborta antes do backup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

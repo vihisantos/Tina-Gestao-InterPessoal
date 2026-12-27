@@ -1667,3 +1667,61 @@ async fn test_migration_024_upgrade_preserves_existing_identities() {
     pool.close().await;
     cleanup_test_db(&path_str);
 }
+
+/// C1 da #169: o `create` do repositório rejeita superior com cargo
+/// inativo, com a mesma mensagem da troca de superior, sem gravar o
+/// novo funcionário; superior ativo continua aceito.
+#[tokio::test]
+async fn test_employee_create_rejects_supervisor_with_inactive_position() {
+    let (db, path) = setup_test_db("employee_create_supervisor_inactive_position").await;
+    let (_inst_id, company_id, dept_id, position_id) = setup_organization(&db).await;
+
+    let pos_repo = PositionRepository::new(db.pool());
+    let supervisor_position = pos_repo
+        .create(&dept_id, "Cargo Superior C1", 3, 900, None)
+        .await
+        .expect("Failed to create supervisor position");
+
+    let employee_repo = EmployeeRepository::new(db.pool());
+    let supervisor = employee_repo
+        .create(&supervisor_position.id, "Superior C1", None, None)
+        .await
+        .expect("Failed to create supervisor");
+
+    // Superior ativo, com cargo ativo: aceito.
+    let subordinate = employee_repo
+        .create(&position_id, "Subordinado C1", None, Some(&supervisor.id))
+        .await
+        .expect("Active supervisor must be accepted on create");
+    assert_eq!(
+        subordinate.supervisor_id.as_deref(),
+        Some(supervisor.id.as_str())
+    );
+
+    // Cargo do superior inativado direto no banco descartável
+    // (arquivamento de cargo com funcionário ativo é guardado).
+    sqlx::query("UPDATE positions SET status = 'inactive' WHERE id = ?")
+        .bind(&supervisor_position.id)
+        .execute(db.pool())
+        .await
+        .expect("Failed to deactivate supervisor position");
+
+    let error = employee_repo
+        .create(&position_id, "Rejeitado C1", None, Some(&supervisor.id))
+        .await
+        .expect_err("Supervisor with inactive position must be rejected on create");
+    assert!(
+        error.to_string().contains("superior não encontrado"),
+        "{error}"
+    );
+
+    // Nada foi gravado pela criação rejeitada.
+    let employees = employee_repo
+        .list_by_company(&company_id, true)
+        .await
+        .expect("Failed to list employees");
+    assert_eq!(employees.len(), 2);
+    assert!(employees.iter().all(|e| e.name != "Rejeitado C1"));
+
+    cleanup_test_db(&path);
+}

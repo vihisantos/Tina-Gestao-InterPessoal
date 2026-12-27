@@ -127,6 +127,13 @@ impl<'a> EmployeeRepository<'a> {
     /// * `responsibilities` - Responsabilidades opcionais
     /// * `supervisor_id` - ID do superior direto (opcional, deve ser funcionário da mesma empresa)
     ///
+    /// O superior, quando informado, precisa estar ativo, com cargo,
+    /// departamento e empresa ativos, na mesma empresa do cargo do
+    /// novo funcionário (C1 da #169, mesma regra da criação pelo
+    /// proprietário e da troca de superior); caso contrário a criação
+    /// é rejeitada sem gravar nada. O cargo do próprio funcionário
+    /// não é validado aqui, como já era neste nível do repositório.
+    ///
     /// # Retorno
     /// O funcionário criado com ID gerado automaticamente
     pub async fn create(
@@ -140,6 +147,30 @@ impl<'a> EmployeeRepository<'a> {
 
         // A criação e o eventual evento inicial de hierarquia são atômicos.
         let mut tx = self.pool.begin().await?;
+
+        if let Some(supervisor_id) = supervisor_id {
+            let supervisor_ok: i64 = sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)
+                FROM employees e
+                JOIN positions p ON e.position_id = p.id
+                JOIN departments d ON p.department_id = d.id
+                JOIN companies c ON c.id = d.company_id
+                JOIN positions np ON np.id = ?
+                JOIN departments nd ON nd.id = np.department_id
+                WHERE e.id = ? AND e.status = 'active'
+                  AND d.company_id = nd.company_id
+                  AND p.status = 'active' AND d.status = 'active' AND c.status = 'active'
+                "#,
+            )
+            .bind(position_id)
+            .bind(supervisor_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if supervisor_ok == 0 {
+                return Err(super::hierarchy::HierarchyError::SupervisorUnavailable.into());
+            }
+        }
 
         sqlx::query(
             r#"

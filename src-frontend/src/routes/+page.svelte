@@ -19,7 +19,8 @@
   import OwnerGate from '$lib/components/OwnerGate.svelte';
   import OwnerSettings from '$lib/components/OwnerSettings.svelte';
   import { emptyOwnerStatus, type OwnerStatus } from '$lib/owner-gate';
-  import { chatPendingSummary, type ChatPendingSummary } from '$lib/chat/pending';
+  import { chatPendingSummary, EMPTY_PENDING_SUMMARY, type ChatPendingSummary } from '$lib/chat/pending';
+  import { greetingForHour, QUICK_SUGGESTIONS } from '$lib/chat/shell';
   import { buildOrganizationOverview, type OrganizationOverview } from '$lib/command-center';
   import {
     OUTCOME_LABELS,
@@ -97,6 +98,47 @@
   let retryAvailable = $derived(!!retryMessageId && messages.at(-1)?.id === retryMessageId && messages.at(-1)?.role === 'user');
   let chatLimits = $state<ChatLimits>({ maxUserMessageBytes: 4032 });
   let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools' | 'ajustes'>('chat');
+  let sidebarOpen = $state(true);
+
+  // Estado forçado do shell só em desenvolvimento (vite dev), para
+  // screenshot visual conferido com dados de exemplo:
+  // ?shell=inicio|conversa. Nunca entra no build de produção.
+  const shellPreviewMode = import.meta.env.DEV
+    ? new URLSearchParams(window.location.search).get('shell')
+    : null;
+  function applyShellPreview() {
+    ownerStatus = {
+      ...emptyOwnerStatus(true),
+      unlocked: true,
+      displayName: 'Vitor',
+      recoveryConfigured: true
+    };
+    info = { version: '0.1.0', databasePath: '', databaseReady: true, message: '' };
+    hasKey = true;
+    pendingSummary = EMPTY_PENDING_SUMMARY;
+    pendingLoaded = true;
+    chats = [
+      { id: 'preview-1', title: 'Organizando minha vida pessoal, contas e compromissos', created_at: '' },
+      { id: 'preview-2', title: 'olá tina', created_at: '' },
+      { id: 'preview-3', title: 'Olá! Quero conhecer você. Quem é você e o que faz?', created_at: '' },
+      { id: 'preview-4', title: 'Olá tina, você está funcionando?', created_at: '' },
+      { id: 'preview-5', title: 'Pendências da equipe desta semana', created_at: '' },
+      { id: 'preview-6', title: 'Resumo da caixa de entrada de hoje', created_at: '' }
+    ];
+    if (shellPreviewMode === 'conversa') {
+      selected = 'preview-1';
+      messages = [
+        {
+          id: 'preview-m1', role: 'user', created_at: '',
+          content: 'Estou tendo dificuldades para organizar minha vida pessoal. Minhas contas, compromissos e responsabilidades estão ficando desorganizados, e não sei por onde começar.'
+        },
+        {
+          id: 'preview-m2', role: 'assistant', created_at: '',
+          content: 'Vamos por partes, Vitor. Primeiro eu levanto o que está aberto hoje, **contas, compromissos e responsabilidades**, e separo o que é urgente do que só está fazendo barulho.\n\nDepois a gente monta uma ordem simples pra semana, com no máximo três frentes por vez, e eu fico de olho nas pendências pra nada vencer sem você ver.\n\nQuer começar pelas contas do mês ou pelos compromissos desta semana?'
+        }
+      ];
+    }
+  }
 
   // Comando Central: métricas agregadas de avaliação da instalação.
   let centralMetrics = $state<PerformanceCentralMetrics | null>(null);
@@ -143,6 +185,66 @@
     view = 'central';
     void loadCentral();
   }
+
+  type View = typeof view;
+  const NAV_ITEMS: { id: View; label: string; icon: string }[] = [
+    { id: 'chat', label: 'Chat', icon: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' },
+    { id: 'central', label: 'Comando Central', icon: 'M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z' },
+    { id: 'organizations', label: 'Organizações', icon: 'M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16M2 21h20M9 7h2M9 11h2M9 15h2' },
+    { id: 'org-chart', label: 'Organograma', icon: 'M12 3v4M12 7H6a2 2 0 0 0-2 2v2M12 7h6a2 2 0 0 1 2 2v2M12 7v4M4 15h4v4H4zM10 15h4v4h-4zM16 15h4v4h-4zM9 3h6v4H9z' },
+    { id: 'inbox', label: 'Caixa de entrada', icon: 'M3 6h18v12H3zM3 7l9 6 9-6' },
+    { id: 'tools', label: 'Tools', icon: 'M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7z' },
+    { id: 'pessoal', label: 'Pessoal', icon: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z' }
+  ];
+  const VIEW_TITLES: Record<View, string> = {
+    chat: 'Chat', central: 'Comando Central', organizations: 'Organizações',
+    'org-chart': 'Organograma', inbox: 'Caixa de entrada', tools: 'Tools',
+    pessoal: 'Pessoal', ajustes: 'Ajustes'
+  };
+
+  function closeSidebarOnMobile() {
+    if (window.innerWidth <= 760) sidebarOpen = false;
+  }
+
+  function goView(next: View) {
+    if (next === 'central') openCentral();
+    else view = next;
+    closeSidebarOnMobile();
+  }
+
+  function newChat() {
+    if (chatBusy || chatLoading || pendingSend) return;
+    chatEpoch++;
+    view = 'chat';
+    selected = '';
+    messages = [];
+    partial = '';
+    draft = '';
+    retryMessageId = '';
+    chatError = '';
+    renaming = false;
+    renameDraft = '';
+    closeSidebarOnMobile();
+  }
+
+  function openChatFromSidebar(id: string) {
+    view = 'chat';
+    closeSidebarOnMobile();
+    void openChat(id);
+  }
+
+  // Sugestão rápida: preenche o composer e envia pelo fluxo de chat
+  // existente. Sem chave salva, só preenche, sem fingir envio.
+  function useSuggestion(prompt: string) {
+    if (chatBusy || chatLoading || pendingSend) return;
+    draft = prompt;
+    if (hasKey && !shellPreviewMode) void sendChat();
+  }
+
+  let ownerName = $derived(ownerStatus?.displayName?.trim() ?? '');
+  let greetingWord = $derived(greetingForHour(new Date().getHours()));
+  let selectedTitle = $derived(chats.find((chat) => chat.id === selected)?.title ?? '');
+  let isChatHome = $derived(view === 'chat' && !selected);
   let initialGreeting = $derived.by(() => {
     const name = ownerStatus?.displayName?.trim();
     return name
@@ -452,7 +554,7 @@
   }
 
   async function lockOwner() {
-    if (ownerBusy) return;
+    if (ownerBusy || shellPreviewMode) return;
     ownerBusy = true;
     ownerEpoch++;
     clearPrivateState();
@@ -501,6 +603,14 @@
       else unlisten = stop;
     });
 
+    sidebarOpen = window.innerWidth > 760;
+    if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa') {
+      applyShellPreview();
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    }
     if (gatePreview) {
       ownerStatus = gatePreviewStatus();
       return () => {
@@ -539,79 +649,170 @@
     preview={gatePreview}
   />
 {:else}
-<main>
-  <header>
-    <div class="brand">
-      <Logo />
-      <div>
-        <p class="eyebrow">TINA · GESTÃO INTERPESSOAL</p>
-        <h1>A sua operação, sob sua autoridade.</h1>
+<main class="shell" class:sidebar-open={sidebarOpen}>
+  {#if sidebarOpen}
+    <button class="backdrop" type="button" aria-label="Fechar menu" onclick={() => (sidebarOpen = false)}></button>
+  {/if}
+  <aside class="sidebar" aria-label="Navegação e conversas">
+    <div class="sidebar-brand">
+      <img class="brand-mascot" src="/tina.png" alt="" aria-hidden="true" />
+      <div class="brand-text">
+        <strong>Tina</strong>
+        <span>Gestão interpessoal</span>
+      </div>
+      <button class="icon-btn" type="button" aria-label="Recolher menu" title="Recolher menu" onclick={() => (sidebarOpen = false)}>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
+      </button>
+    </div>
+
+    <button class="new-chat" type="button" disabled={chatBusy || chatLoading || !!pendingSend} onclick={newChat}>
+      <span class="new-chat-plus" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+      </span>
+      Nova conversa
+    </button>
+
+    <nav class="app-nav" aria-label="Navegação principal">
+      {#each NAV_ITEMS as item (item.id)}
+        <button type="button" class:active={view === item.id} aria-current={view === item.id ? 'page' : undefined} onclick={() => goView(item.id)}>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={item.icon} /></svg>
+          <span class="nav-label">{item.label}</span>
+          {#if item.id === 'inbox' && pendingSummary && pendingSummary.total > 0}
+            <span class="nav-count" aria-label="{pendingSummary.total} pendências">{pendingSummary.total}</span>
+          {/if}
+        </button>
+      {/each}
+    </nav>
+
+    <h2 class="conversations-title">Conversas</h2>
+    <div class="conversations">
+      {#each chats as chat (chat.id)}
+        <button
+          type="button"
+          class="conversation"
+          class:active={selected === chat.id && view === 'chat'}
+          disabled={chatBusy || chatLoading || !!pendingSend}
+          aria-pressed={selected === chat.id}
+          title={chat.title}
+          onclick={() => openChatFromSidebar(chat.id)}
+        >{chat.title}</button>
+      {/each}
+      {#if chats.length === 0}
+        <p class="conversations-empty">Nenhuma conversa ainda.</p>
+      {/if}
+    </div>
+
+    <div class="sidebar-footer">
+      <button type="button" class="nav-item" class:active={view === 'ajustes'} aria-current={view === 'ajustes' ? 'page' : undefined} onclick={() => goView('ajustes')}>
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4" /></svg>
+        <span class="nav-label">Ajustes</span>
+      </button>
+      <div class="profile">
+        <span class="avatar" aria-hidden="true">{(ownerName || 'T').slice(0, 1).toUpperCase()}</span>
+        <div class="profile-text">
+          <strong>{ownerName || 'Proprietário'}</strong>
+          <span>{info ? `v${info.version}` : 'conectando…'} · local</span>
+        </div>
       </div>
     </div>
-    <div class="header-actions">
-      <span class="pill">{info ? `v${info.version}` : 'conectando…'}</span>
-      <Button variant="secondary" onclick={() => void lockOwner()}>Bloquear</Button>
-    </div>
-  </header>
+  </aside>
 
-    <section class="workspace" aria-label="Área principal">
-      <nav class="app-nav" aria-label="Navegação principal">
-        <button type="button" class:active={view === 'chat'} aria-current={view === 'chat' ? 'page' : undefined} onclick={() => (view = 'chat')}>Chat</button>
-        <button type="button" class:active={view === 'central'} aria-current={view === 'central' ? 'page' : undefined} onclick={openCentral}>Comando Central</button>
-        <button type="button" class:active={view === 'organizations'} aria-current={view === 'organizations' ? 'page' : undefined} onclick={() => (view = 'organizations')}>Organizações</button>
-        <button type="button" class:active={view === 'org-chart'} aria-current={view === 'org-chart' ? 'page' : undefined} onclick={() => (view = 'org-chart')}>Organograma</button>
-        <button type="button" class:active={view === 'inbox'} aria-current={view === 'inbox' ? 'page' : undefined} onclick={() => (view = 'inbox')}>Caixa de entrada</button>
-        <button type="button" class:active={view === 'tools'} aria-current={view === 'tools' ? 'page' : undefined} onclick={() => (view = 'tools')}>Tools</button>
-        <button type="button" class:active={view === 'pessoal'} aria-current={view === 'pessoal' ? 'page' : undefined} onclick={() => (view = 'pessoal')}>Pessoal</button>
-        <button type="button" class:active={view === 'ajustes'} aria-current={view === 'ajustes' ? 'page' : undefined} onclick={() => (view = 'ajustes')}>Ajustes</button>
-      </nav>
+  <div class="content">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" type="button" aria-label="Abrir menu" title="Abrir menu" onclick={() => (sidebarOpen = true)}>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
+      </button>
+      {#if view === 'chat' && selected}
+        {#if renaming}
+          <form class="rename-form" onsubmit={renameChat}>
+            <label class="sr-only" for="chat-title">Nome da conversa</label>
+            <input id="chat-title" required maxlength="120" bind:value={renameDraft} disabled={chatLoading || chatBusy} />
+            <button type="submit" disabled={chatLoading || chatBusy || !renameDraft.trim()}>Salvar nome</button>
+            <button type="button" disabled={chatLoading} onclick={() => { renaming = false; renameDraft = ''; }}>Cancelar</button>
+          </form>
+        {:else}
+          <h1 class="topbar-title" title={selectedTitle}>{selectedTitle}</h1>
+          <button
+            class="icon-btn"
+            type="button"
+            aria-label="Renomear conversa"
+            title="Renomear conversa"
+            disabled={chatBusy || chatLoading || !!pendingSend}
+            onclick={() => { renameDraft = selectedTitle; renaming = true; }}
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z" /></svg>
+          </button>
+        {/if}
+      {:else if view !== 'chat'}
+        <h1 class="topbar-title">{VIEW_TITLES[view]}</h1>
+      {/if}
+      <div class="topbar-actions">
+        <span class="pill version-pill">{info ? `v${info.version}` : 'conectando…'}</span>
+        <button class="lock-btn" type="button" aria-label="Bloquear" title="Bloquear" onclick={() => void lockOwner()}>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
+          <span class="lock-label">Bloquear</span>
+        </button>
+      </div>
+    </header>
 
-      {#if view === 'chat'}
-      <section class="chat-shell" aria-label="Chat da Tina">
-        <aside>
-          <h2>Conversas</h2>
-          <button disabled={chatBusy || chatLoading || !!pendingSend} onclick={() => { chatEpoch++; selected = ''; messages = []; partial = ''; draft = ''; retryMessageId = ''; chatError = ''; renaming = false; renameDraft = ''; }}>Nova conversa</button>
-          {#each chats as chat (chat.id)}
-            <button disabled={chatBusy || chatLoading || !!pendingSend} onclick={() => openChat(chat.id)} aria-pressed={selected === chat.id}>{chat.title}</button>
-          {/each}
-        </aside>
-        <div class="chat-main">
-          <h2>Tina</h2>
-          {#if selected}
-            {#if renaming}
-              <form onsubmit={renameChat}>
-                <label for="chat-title">Nome da conversa</label>
-                <input id="chat-title" required maxlength="120" bind:value={renameDraft} disabled={chatLoading || chatBusy} />
-                <button type="submit" disabled={chatLoading || chatBusy || !renameDraft.trim()}>Salvar nome</button>
-                <button type="button" disabled={chatLoading} onclick={() => { renaming = false; renameDraft = ''; }}>Cancelar</button>
-              </form>
-            {:else}
-              <button disabled={chatBusy || chatLoading || !!pendingSend} onclick={() => { renameDraft = chats.find((chat) => chat.id === selected)?.title ?? ''; renaming = true; }}>Renomear conversa</button>
-            {/if}
-          {/if}
-          {#if !hasKey}
-            <form onsubmit={saveKey}>
-              <label for="nvidia-key">Chave NVIDIA NIM</label>
-              <input id="nvidia-key" type="password" autocomplete="off" required disabled={chatLoading || chatBusy} bind:value={apiKey} />
-              <button type="submit" disabled={chatLoading || chatBusy || !apiKey.trim()}>Salvar no cofre Windows</button>
-            </form>
-          {/if}
+    {#snippet keyForm()}
+      {#if !hasKey}
+        <form class="key-form" onsubmit={saveKey}>
+          <label for="nvidia-key">Chave NVIDIA NIM</label>
+          <div class="key-row">
+            <input id="nvidia-key" type="password" autocomplete="off" required disabled={chatLoading || chatBusy} bind:value={apiKey} />
+            <button type="submit" disabled={chatLoading || chatBusy || !apiKey.trim()}>Salvar no cofre Windows</button>
+          </div>
+        </form>
+      {/if}
+    {/snippet}
+
+    {#snippet chatAlerts()}
+      {#if chatError}<p role="alert" class="error">{chatError}</p>{/if}
+      {#if retryAvailable && !chatBusy}
+        <button class="retry-btn" type="button" disabled={chatLoading || !hasKey} onclick={retryChat}>Tentar resposta novamente</button>
+      {/if}
+    {/snippet}
+
+    {#if view === 'chat'}
+      {#if isChatHome}
+        <section class="chat-home" aria-label="Chat da Tina">
+          <div class="home-inner">
+            <img class="home-mascot" src="/tina.png" alt="Tina" />
+            <h1 class="home-greeting">{greetingWord}{#if ownerName}, <span>{ownerName}</span>{/if}</h1>
+            <p class="home-subtitle">O que vamos organizar hoje?</p>
+            {@render keyForm()}
+            <ChatComposer bind:draft disabled={chatLoading || !hasKey} readOnly={!!pendingSend} busy={chatBusy} {generating} {cancelling} placeholder="Pergunte qualquer coisa à Tina…" onSend={sendChat} onCancel={cancelChat} />
+            <div class="suggestions" aria-label="Sugestões rápidas">
+              {#each QUICK_SUGGESTIONS as suggestion (suggestion.label)}
+                <button type="button" disabled={chatBusy || chatLoading || !!pendingSend} onclick={() => useSuggestion(suggestion.prompt)}>{suggestion.label}</button>
+              {/each}
+            </div>
+            {@render chatAlerts()}
+            <PendingSummary summary={pendingSummary} loading={pendingLoading} error={pendingError} onRetry={refreshPending} />
+          </div>
+        </section>
+      {:else}
+        <section class="chat-column" aria-label="Chat da Tina">
           <PendingSummary summary={pendingSummary} loading={pendingLoading} error={pendingError} onRetry={refreshPending} />
           {#key selected}
             <ChatHistory {messages} {partial} loading={chatLoading} {generating} {cancelling} greeting={initialGreeting} />
           {/key}
-          {#if selected}
+          {#if selected && !shellPreviewMode}
             <ToolPlanCard sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} />
             <DepartmentProposal sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} />
           {/if}
-          {#if chatError}<p role="alert" class="error">{chatError}</p>{/if}
-          {#if retryAvailable && !chatBusy}
-            <button disabled={chatLoading || !hasKey} onclick={retryChat}>Tentar resposta novamente</button>
-          {/if}
-          <ChatComposer bind:draft disabled={chatLoading || !hasKey} readOnly={!!pendingSend} busy={chatBusy} {generating} {cancelling} onSend={sendChat} onCancel={cancelChat} />
-        </div>
-      </section>
-      {:else if view === 'central'}
+          {@render chatAlerts()}
+          {@render keyForm()}
+          <div class="composer-wrap">
+            <ChatComposer bind:draft disabled={chatLoading || !hasKey} readOnly={!!pendingSend} busy={chatBusy} {generating} {cancelling} onSend={sendChat} onCancel={cancelChat} />
+            <p class="local-note">A Tina roda local, seus dados ficam neste PC.</p>
+          </div>
+        </section>
+      {/if}
+    {:else}
+      <div class="view-pane">
+        {#if view === 'central'}
         <section class="central-shell" aria-label="Comando Central">
           <Card title="Organizações e diretores">
             <p class="detail">Visão por organização, com responsáveis identificados pela hierarquia persistida e estado operacional registrado. Nenhum status ou horário é estimado.</p>
@@ -762,16 +963,16 @@
             {/if}
           </Card>
         </section>
-      {:else if view === 'organizations'}
-        <OrganizationDirectory />
-      {:else if view === 'org-chart'}
-        <OrganizationChart />
-      {:else if view === 'inbox'}
-        <AttentionInbox />
-      {:else if view === 'tools'}
-        <ToolsDirectory />
-      {:else if view === 'ajustes'}
-        <OwnerSettings status={ownerStatus} refreshStatus={refreshOwner} onLock={lockOwner} />
+        {:else if view === 'organizations'}
+          <OrganizationDirectory />
+        {:else if view === 'org-chart'}
+          <OrganizationChart />
+        {:else if view === 'inbox'}
+          <AttentionInbox />
+        {:else if view === 'tools'}
+          <ToolsDirectory />
+        {:else if view === 'ajustes'}
+          <OwnerSettings status={ownerStatus} refreshStatus={refreshOwner} onLock={lockOwner} />
         <section aria-label="Diagnóstico">
           <h2 class="diagnostics-title">Diagnóstico</h2>
   <section class="grid" aria-label="Estado da instalação">
@@ -807,27 +1008,222 @@
     </Card>
   </section>
         </section>
-      {:else}
-        <section class="pessoal-shell" aria-label="Pessoal">
-          <PersonnelDirectory />
-        </section>
-      {/if}
-    </section>
+        {:else}
+          <section class="pessoal-shell" aria-label="Pessoal">
+            <PersonnelDirectory />
+          </section>
+        {/if}
+      </div>
+    {/if}
+  </div>
 </main>
 {/if}
 
 <style>
-  .workspace { display: flex; flex-direction: column; gap: 1rem; }
-  .app-nav { display: inline-flex; flex-wrap: wrap; gap: .5rem; align-self: flex-start; padding: .3rem; border: 1px solid var(--tina-border); border-radius: var(--tina-radius-pill); background: var(--tina-surface-tint); }
-  .app-nav button { border: 0; background: transparent; color: var(--tina-text-muted); padding: .55rem .95rem; border-radius: var(--tina-radius-pill); font: inherit; font-weight: 600; cursor: pointer; }
-  .app-nav button.active { background: var(--tina-surface); color: var(--tina-pink-deep); box-shadow: 0 1px 0 rgba(0,0,0,.02); }
-  .app-nav button:focus-visible { outline: 2px solid var(--tina-pink); outline-offset: 2px; }
-  .chat-shell { display: grid; grid-template-columns: minmax(130px, 220px) 1fr; gap: 1rem; }
-  .chat-shell aside, .chat-main { display: flex; flex-direction: column; gap: .75rem; min-width: 0; padding: 1rem; border: 1px solid var(--tina-border); border-radius: 12px; background: var(--tina-surface-tint); }
-  .chat-main form { display: flex; flex-direction: column; gap: .5rem; }
-  .chat-shell button, .chat-shell input { padding: .65rem; border: 1px solid var(--tina-border); border-radius: 8px; font: inherit; }
+  :global(*) { box-sizing: border-box; }
+  :global(body) {
+    margin: 0;
+    background-color: var(--tina-bg);
+    background-image: var(--tina-gradient-page);
+    color: var(--tina-text);
+    font-family: var(--tina-font);
+    -webkit-font-smoothing: antialiased;
+  }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+  /* Shell: sidebar fina recolhível + conteúdo */
+  .shell { display: flex; height: 100dvh; overflow: hidden; }
+  .sidebar {
+    width: 264px; flex: none;
+    display: flex; flex-direction: column; gap: .9rem;
+    padding: 1rem .8rem;
+    background: var(--tina-surface-tint);
+    border-right: 1px solid var(--tina-border);
+    min-height: 0;
+  }
+  .shell:not(.sidebar-open) .sidebar { display: none; }
+  .backdrop { display: none; }
+  .sidebar-brand { display: flex; align-items: center; gap: .6rem; padding: 0 .3rem; }
+  .brand-mascot { width: 2rem; height: 2rem; object-fit: contain; flex: none; }
+  .brand-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.2; }
+  .brand-text strong { font-size: 1.05rem; color: var(--tina-title); }
+  .brand-text span { font-size: .72rem; color: var(--tina-text-muted); white-space: nowrap; }
+  .icon-btn {
+    display: grid; place-items: center; flex: none;
+    width: 2.1rem; height: 2.1rem; padding: 0;
+    border: 0; border-radius: var(--tina-radius-md);
+    background: transparent; color: var(--tina-text-muted); cursor: pointer;
+  }
+  .icon-btn:hover { background: var(--tina-surface-pink); color: var(--tina-pink-deep); }
+  .icon-btn:focus-visible { outline: 2px solid var(--tina-pink); outline-offset: 2px; }
+  .new-chat {
+    display: flex; align-items: center; gap: .6rem;
+    padding: .65rem .8rem; width: 100%;
+    border: 1px solid var(--tina-border-strong); border-radius: var(--tina-radius-pill);
+    background: var(--tina-surface); color: var(--tina-title);
+    font: inherit; font-weight: 700; text-align: left; cursor: pointer;
+    box-shadow: var(--tina-shadow-card);
+  }
+  .new-chat:hover:not(:disabled) { border-color: var(--tina-pink); }
+  .new-chat:disabled { opacity: .55; cursor: default; }
+  .new-chat-plus {
+    display: grid; place-items: center; flex: none;
+    width: 1.45rem; height: 1.45rem; border-radius: 50%;
+    background: var(--tina-gradient-button); color: var(--tina-text-on-pink);
+  }
+  .app-nav { display: flex; flex-direction: column; gap: .15rem; }
+  .app-nav button, .nav-item {
+    display: flex; align-items: center; gap: .65rem;
+    padding: .55rem .7rem; width: 100%;
+    border: 0; border-radius: var(--tina-radius-md);
+    background: transparent; color: var(--tina-text);
+    font: inherit; font-weight: 550; text-align: left; cursor: pointer;
+  }
+  .app-nav button:hover, .nav-item:hover { background: var(--tina-surface-pink); }
+  .app-nav button.active, .nav-item.active { background: var(--tina-surface-pink); color: var(--tina-pink-deep); font-weight: 700; }
+  .app-nav button:focus-visible, .nav-item:focus-visible, .new-chat:focus-visible, .conversation:focus-visible {
+    outline: 2px solid var(--tina-pink); outline-offset: 2px;
+  }
+  .nav-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .nav-count {
+    flex: none; min-width: 1.35rem; padding: .05rem .35rem;
+    border: 1px solid var(--tina-border-strong); border-radius: var(--tina-radius-pill);
+    background: var(--tina-surface); color: var(--tina-pink-deep);
+    font-size: .72rem; font-weight: 700; text-align: center;
+  }
+  .conversations-title {
+    margin: .4rem .7rem 0; font-size: .7rem; font-weight: 700;
+    letter-spacing: .12em; text-transform: uppercase; color: var(--tina-text-soft);
+  }
+  .conversations {
+    flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin;
+    display: flex; flex-direction: column; gap: .1rem;
+  }
+  .conversation {
+    padding: .5rem .7rem; width: 100%;
+    border: 0; border-radius: var(--tina-radius-md);
+    background: transparent; color: var(--tina-text);
+    font: inherit; font-size: .92rem; text-align: left; cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .conversation:hover:not(:disabled) { background: var(--tina-surface-pink); }
+  .conversation.active { background: var(--tina-surface-pink); font-weight: 700; }
+  .conversation:disabled { opacity: .55; cursor: default; }
+  .conversations-empty { margin: .2rem .7rem; color: var(--tina-text-muted); font-size: .88rem; }
+  .sidebar-footer { display: flex; flex-direction: column; gap: .5rem; border-top: 1px solid var(--tina-border); padding-top: .7rem; }
+  .profile { display: flex; align-items: center; gap: .65rem; padding: 0 .7rem; min-width: 0; }
+  .avatar {
+    display: grid; place-items: center; flex: none;
+    width: 2.1rem; height: 2.1rem; border-radius: 50%;
+    background: var(--tina-gradient-button); color: var(--tina-text-on-pink);
+    font-weight: 700;
+  }
+  .profile-text { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
+  .profile-text strong { font-size: .92rem; color: var(--tina-title); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .profile-text span { font-size: .75rem; color: var(--tina-text-muted); white-space: nowrap; }
+
+  /* Conteúdo + topo */
+  .content { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .topbar {
+    display: flex; align-items: center; gap: .6rem;
+    padding: .8rem 1.25rem; min-height: 3.6rem;
+  }
+  .shell.sidebar-open .menu-btn { display: none; }
+  .topbar-title {
+    margin: 0; font-size: 1rem; font-weight: 700; color: var(--tina-title);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
+  .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: .6rem; flex: none; }
+  .pill {
+    padding: .35rem .8rem; border: 1px solid var(--tina-border-strong);
+    border-radius: var(--tina-radius-pill); background: var(--tina-surface-tint);
+    color: var(--tina-text-pink); font-size: .8rem; font-weight: 600; white-space: nowrap;
+  }
+  .lock-btn {
+    display: inline-flex; align-items: center; gap: .45rem;
+    padding: .5rem .95rem; border: 1px solid var(--tina-border-strong);
+    border-radius: var(--tina-radius-pill); background: var(--tina-surface);
+    color: var(--tina-title); font: inherit; font-weight: 600; cursor: pointer;
+  }
+  .lock-btn:hover { border-color: var(--tina-pink); color: var(--tina-pink-deep); }
+  .lock-btn:focus-visible { outline: 2px solid var(--tina-pink); outline-offset: 2px; }
+  .rename-form { display: flex; align-items: center; gap: .5rem; flex: 1; min-width: 0; }
+  .rename-form input {
+    flex: 1; min-width: 0; max-width: 26rem; padding: .5rem .7rem;
+    border: 1px solid var(--tina-border-strong); border-radius: var(--tina-radius-md);
+    font: inherit; background: var(--tina-surface); color: var(--tina-text);
+  }
+  .rename-form button, .retry-btn {
+    padding: .5rem .9rem; border: 1px solid var(--tina-border-strong);
+    border-radius: var(--tina-radius-pill); background: var(--tina-surface);
+    color: var(--tina-pink-deep); font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+  .rename-form button:disabled, .retry-btn:disabled { opacity: .55; cursor: default; }
+  .retry-btn { align-self: flex-start; }
+
+  /* Início limpo e centrado */
+  .chat-home { flex: 1; min-height: 0; overflow-y: auto; display: flex; }
+  .home-inner {
+    margin: auto; width: min(760px, 100%); padding: 1.5rem 1.25rem 2.5rem;
+    display: flex; flex-direction: column; align-items: center; gap: 1rem;
+  }
+  .home-mascot {
+    width: 6.5rem; height: 6.5rem; object-fit: contain;
+    animation: tina-float 3.6s ease-in-out infinite;
+  }
+  @keyframes tina-float {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-.45rem); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .home-mascot { animation: none; }
+  }
+  .home-greeting { margin: 0; font-size: 2.4rem; line-height: 1.15; color: var(--tina-title); text-align: center; letter-spacing: -.01em; }
+  .home-greeting span { color: var(--tina-pink-deep); }
+  .home-subtitle { margin: -.4rem 0 .6rem; color: var(--tina-text-muted); font-size: 1.05rem; text-align: center; }
+  .suggestions { display: flex; flex-wrap: wrap; justify-content: center; gap: .55rem; }
+  .suggestions button {
+    padding: .55rem 1rem; border: 1px solid var(--tina-border-strong);
+    border-radius: var(--tina-radius-pill); background: var(--tina-surface);
+    color: var(--tina-text); font: inherit; font-size: .92rem; cursor: pointer;
+  }
+  .suggestions button:hover:not(:disabled) { border-color: var(--tina-pink); color: var(--tina-pink-deep); background: var(--tina-surface-tint); }
+  .suggestions button:disabled { opacity: .55; cursor: default; }
+  .suggestions button:focus-visible { outline: 2px solid var(--tina-pink); outline-offset: 2px; }
+
+  /* Conversa sem card gigante, largura de leitura */
+  .chat-column {
+    flex: 1; min-height: 0; width: min(760px, 100%); margin: 0 auto;
+    padding: .25rem 1.25rem 0;
+    display: flex; flex-direction: column; gap: .75rem;
+  }
+  .composer-wrap { padding-bottom: .8rem; display: flex; flex-direction: column; gap: .3rem; }
+  .local-note { margin: 0; text-align: center; color: var(--tina-text-soft); font-size: .78rem; }
+  .key-form {
+    width: 100%; display: flex; flex-direction: column; gap: .5rem;
+    padding: .9rem 1rem; border: 1px solid var(--tina-border);
+    border-radius: var(--tina-radius-lg); background: var(--tina-surface-tint);
+  }
+  .key-form label { font-weight: 600; font-size: .92rem; }
+  .key-row { display: flex; gap: .5rem; flex-wrap: wrap; }
+  .key-row input {
+    flex: 1; min-width: 12rem; padding: .6rem .75rem;
+    border: 1px solid var(--tina-border-strong); border-radius: var(--tina-radius-md);
+    font: inherit; background: var(--tina-surface); color: var(--tina-text);
+  }
+  .key-row button {
+    padding: .6rem 1rem; border: 0; border-radius: var(--tina-radius-pill);
+    background: var(--tina-gradient-button); color: var(--tina-text-on-pink);
+    font: inherit; font-weight: 700; cursor: pointer;
+  }
+  .key-row button:disabled { opacity: .55; cursor: default; }
+  .error { margin: 0; color: var(--tina-pink-deep); font-weight: 600; }
+
+  /* Demais áreas */
+  .view-pane { flex: 1; min-height: 0; overflow-y: auto; padding: .5rem 2rem 3rem; }
+  .view-pane > :global(*) { max-width: 1060px; margin-inline: auto; }
   .pessoal-shell { max-width: 52rem; }
-  .central-shell { max-width: 52rem; }
+  .central-shell { max-width: 52rem; display: flex; flex-direction: column; gap: 1rem; }
   .organization-overview { display: grid; gap: 0; margin-top: .75rem; overflow-x: auto; }
   .organization-overview-row { display: grid; grid-template-columns: minmax(10rem, 1.3fr) minmax(9rem, 1fr) minmax(6rem, .6fr) minmax(11rem, 1fr); gap: .75rem; align-items: center; padding: .75rem .5rem; border-bottom: 1px solid var(--tina-border); min-width: 38rem; font-size: .9rem; }
   .organization-overview-header { color: var(--tina-text-muted); font-size: .78rem; font-weight: 700; }
@@ -846,143 +1242,44 @@
   .central-employee-meta { font-size: .85rem; color: var(--tina-text-muted); }
   .central-link { color: var(--tina-pink-deep); font-weight: 600; text-decoration: none; }
   .central-link:hover { text-decoration: underline; }
-  @media (max-width: 640px) { .chat-shell { grid-template-columns: 1fr; } .app-nav { width: 100%; } .app-nav button { flex: 1; } }
+  .diagnostics-title { margin: 1.5rem 0 .8rem; font-size: 1.05rem; color: var(--tina-title); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
+  .value { margin: 0; font-size: 1.05rem; line-height: 1.4; color: var(--tina-text); }
+  .path { font-family: var(--tina-font-mono); font-size: .82rem; word-break: break-all; color: var(--tina-text-pink); }
+  .detail { margin: 0; color: var(--tina-text-muted); font-size: .85rem; line-height: 1.55; }
+  .detail strong { color: var(--tina-text-soft); font-weight: 600; }
+  .detail strong.ok-text { color: var(--tina-pink-deep); }
+  code { background: var(--tina-surface-tint); color: var(--tina-text-pink); padding: .12rem .35rem; border-radius: var(--tina-radius-sm); font-size: .85em; }
 
-  :global(*) {
-    box-sizing: border-box;
+  /* Mobile: sidebar escondida atrás do menu, Bloquear só cadeado */
+  @media (max-width: 760px) {
+    .sidebar {
+      position: fixed; z-index: 40; left: 0; top: 0; bottom: 0;
+      width: min(300px, 86vw);
+      transform: translateX(-105%);
+      transition: transform .22s ease;
+      box-shadow: var(--tina-shadow-card-hover);
+    }
+    .shell:not(.sidebar-open) .sidebar { display: flex; }
+    .shell.sidebar-open .sidebar { transform: translateX(0); }
+    .shell.sidebar-open .menu-btn { display: grid; }
+    .backdrop {
+      display: block; position: fixed; z-index: 39; inset: 0;
+      border: 0; padding: 0; cursor: pointer;
+      background: color-mix(in srgb, var(--tina-text) 28%, transparent);
+    }
+    .version-pill, .lock-label { display: none; }
+    .lock-btn { padding: .55rem .7rem; }
+    .topbar { padding: .7rem .9rem; }
+    .chat-column { padding-inline: .9rem; }
+    .home-inner { padding-inline: .9rem; }
+    .home-greeting { font-size: 2rem; }
+    .suggestions { flex-direction: column; align-items: stretch; width: 100%; }
+    .suggestions button { text-align: left; }
+    .view-pane { padding: .5rem 1rem 2.5rem; }
   }
-
-  :global(body) {
-    margin: 0;
-    background-color: var(--tina-bg);
-    background-image: var(--tina-gradient-page);
-    color: var(--tina-text);
-    font-family: var(--tina-font);
-    -webkit-font-smoothing: antialiased;
+  @media (prefers-reduced-motion: reduce) {
+    .sidebar { transition: none; }
   }
-
-  main {
-    max-width: 1060px;
-    margin: 0 auto;
-    padding: 2.5rem 2rem 3rem;
-  }
-
-  header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 1rem;
-    margin-bottom: 2rem;
-  }
-
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 1rem;
-  }
-
-  .eyebrow {
-    margin: 0 0 0.3rem;
-    color: var(--tina-text-pink-soft);
-    font-size: 0.72rem;
-    font-weight: 600;
-    letter-spacing: 0.14em;
-  }
-
-  h1 {
-    margin: 0;
-    font-size: 1.8rem;
-    line-height: 1.2;
-    color: var(--tina-title);
-    letter-spacing: -0.01em;
-  }
-
-  .header-actions {
-    display: flex;
-    align-items: center;
-    gap: 0.7rem;
-  }
-
-  .diagnostics-title {
-    margin: 0.5rem 0 0.8rem;
-    font-size: 1.05rem;
-    color: var(--tina-title);
-  }
-
-  .pill {
-    padding: 0.4rem 0.85rem;
-    border: 1px solid var(--tina-border-strong);
-    border-radius: var(--tina-radius-pill);
-    background: var(--tina-surface-tint);
-    color: var(--tina-text-pink);
-    font-size: 0.8rem;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-
-
-
-
-  .error {
-    margin-top: 0.75rem !important;
-    color: var(--tina-pink-deep) !important;
-    font-weight: 600;
-  }
-
-
-
-
-
-
-
-
-
-
-
-
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: 1rem;
-  }
-
-  .value {
-    margin: 0;
-    font-size: 1.05rem;
-    line-height: 1.4;
-    color: var(--tina-text);
-  }
-
-  .path {
-    font-family: var(--tina-font-mono);
-    font-size: 0.82rem;
-    word-break: break-all;
-    color: var(--tina-text-pink);
-  }
-
-  .detail {
-    margin: 0;
-    color: var(--tina-text-muted);
-    font-size: 0.85rem;
-    line-height: 1.55;
-  }
-
-  .detail strong {
-    color: var(--tina-text-soft);
-    font-weight: 600;
-  }
-
-  .detail strong.ok-text {
-    color: var(--tina-pink-deep);
-  }
-
-  code {
-    background: var(--tina-surface-tint);
-    color: var(--tina-text-pink);
-    padding: 0.12rem 0.35rem;
-    border-radius: var(--tina-radius-sm);
-    font-size: 0.85em;
-  }
-
-
 </style>
+

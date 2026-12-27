@@ -175,6 +175,63 @@ describe('baseline-inventario (scripts/baseline-inventario.mjs)', () => {
     expect(sanitized).toHaveLength(names.length);
   });
 
+  it('omite D1: til, espaço e mais como separador do nome sensível, sem esconder legítimos', () => {
+    const names = [
+      // D1: prefixo com til, espaço ou mais antes do nome sensível.
+      'backup~envrc',
+      'backup~id_rsa',
+      'backup envrc',
+      'backup+envrc',
+      'backup id_rsa',
+      'backup+id_rsa',
+      'backup~npmrc',
+      'backup netrc',
+      'backup+git-credentials',
+      'config/backup~envrc',
+      'config/backup~id_ed25519',
+      'BACKUP~ENVRC',
+      'BACKUP ID_RSA',
+      // Mesmo separador no sufixo, pela mesma classe.
+      '.envrc backup',
+      'id_rsa+backup',
+      '.env backup',
+      // Legítimos declarados seguem visíveis, inclusive com til, espaço
+      // ou mais fora da posição de separador do nome sensível.
+      'environment.ts',
+      'env.example',
+      'src/app.ts',
+      'id_rsax',
+      'env/app.ts',
+      'envrc-helper.ts',
+      'valid_rsa',
+      'meuenvrc',
+      'backup.envrcx',
+      'backup~environment.ts',
+      'backup environment.ts',
+      'backup+environment.ts',
+      'meu arquivo.ts',
+      'soma+total.ts'
+    ];
+    const sanitized = baseline.sanitizeDirtyNames(names);
+    expect(sanitized.filter((n: string) => n !== '[nome omitido]')).toEqual([
+      'backup environment.ts',
+      'backup+environment.ts',
+      'backup.envrcx',
+      'backup~environment.ts',
+      'env.example',
+      'env/app.ts',
+      'environment.ts',
+      'envrc-helper.ts',
+      'id_rsax',
+      'meu arquivo.ts',
+      'meuenvrc',
+      'soma+total.ts',
+      'src/app.ts',
+      'valid_rsa'
+    ]);
+    expect(sanitized).toHaveLength(names.length);
+  });
+
   it('--out/--root sem valor e argumento desconhecido são erro, sem fallback', () => {
     expect(() => baseline.parseCliArgs(['--out'])).toThrow('--out sem valor');
     expect(() => baseline.parseCliArgs(['--root'])).toThrow('--root sem valor');

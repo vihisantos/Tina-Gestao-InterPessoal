@@ -207,11 +207,20 @@ fn has_url_with_credential(lowered: &str) -> bool {
     // `//usuario:senha@host` também embute credencial. Exige
     // dois-pontos no userinfo para não barrar texto comum com
     // `//` ou arroba solta, e a autoridade encerra em espaço ou
-    // delimitador, como no mascaramento de links. O `;` não
-    // encerra a autoridade: é subdelimitador válido no userinfo
-    // (`//usuario:senha;extra@host` — M2 menor da auditoria da
-    // #196), e os dois-pontos percent-encoded (`%3A`, já em
-    // minúsculas aqui) contam como separador de credencial.
+    // delimitador, como no mascaramento de links. Nenhum
+    // subdelimitador válido no userinfo encerra a autoridade:
+    // `;` (M2 menor da auditoria da #196) e também `,`, `'` e
+    // `(` (M1 menor da auditoria da #199), pois
+    // `//usuario:senha,extra@host` e afins embutem a mesma
+    // credencial. Vírgula de prosa não vira falso positivo:
+    // ela vem seguida de espaço, que encerra a autoridade
+    // antes de qualquer `@`, e sem dois-pontos no trecho não
+    // há forma de credencial. Os dois-pontos percent-encoded
+    // (`%3A`, já em minúsculas aqui) contam como separador de
+    // credencial. Host vazio também barra (M2 menor da
+    // auditoria da #199): `//usuario:senha@` e
+    // `//usuario:senha@/ajuda` expõem a credencial do mesmo
+    // jeito, e a forma com esquema já barrava pelo laço acima.
     let mut rest = lowered;
     while let Some(pos) = rest.find("//") {
         let after = &rest[pos + 2..];
@@ -222,12 +231,9 @@ fn has_url_with_credential(lowered: &str) -> bool {
                         c,
                         '/' | '?'
                             | '#'
-                            | ','
                             | '<'
                             | '>'
                             | '"'
-                            | '\''
-                            | '('
                             | ')'
                             | '['
                             | ']'
@@ -240,8 +246,8 @@ fn has_url_with_credential(lowered: &str) -> bool {
             })
             .unwrap_or(after.len());
         let authority = &after[..authority_end];
-        if let Some((userinfo, host)) = authority.rsplit_once('@') {
-            if (userinfo.contains(':') || userinfo.contains("%3a")) && !host.is_empty() {
+        if let Some((userinfo, _host)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') || userinfo.contains("%3a") {
                 return true;
             }
         }

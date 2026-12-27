@@ -130,3 +130,22 @@ nos comandos IPC fecha, sem fechar a issue.
   comandos IPC registrados, não para esse arquivo. Não ligá-lo
   sem antes sanitizar os erros e retirar os caminhos do
   retorno (ou removê-lo numa limpeza separada).
+
+## Menores da auditoria da PR #199
+
+- **M1**: nenhum subdelimitador válido no userinfo encerra a
+  autoridade da forma sem esquema. Além do `;`, agora `,`, `'`
+  e `(` também atravessam a varredura, então
+  `//usuario:senha,extra@host` e afins genericizam. Vírgula de
+  prosa não vira falso positivo: ela vem seguida de espaço,
+  que encerra a autoridade antes de qualquer `@`, e sem
+  dois-pontos no trecho não há forma de credencial.
+- **M2**: host vazio após o `@` também genericiza na forma
+  sem esquema (`//usuario:senha@` e `//usuario:senha@/ajuda`),
+  pois a credencial fica visível do mesmo jeito; a forma com
+  esquema já barrava. Link protocol-relative comum (inclusive
+  com porta, entre parênteses ou aspas), horário e texto com
+  `//` sem credencial continuam atravessando.
+
+Segue aberto na #169: N1 (harness `tauri/test` para executar o
+ramo do command).

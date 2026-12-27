@@ -17,7 +17,7 @@ use crate::config::AppConfig;
 use crate::core::authorization::{
     Actor, ActorContext, AuthorizationPolicy, Operation, ResourceScope,
 };
-use crate::core::owner_auth::{OwnerAccess, OwnerAccountStatus};
+use crate::core::owner_auth::{OwnerAccess, OwnerAccountStatus, OwnerAuthError, OwnerResetOutcome};
 use crate::error::Result;
 use crate::orchestration::plan::PlanCard;
 
@@ -250,15 +250,20 @@ impl TinaApp {
         })
     }
 
-    /// Consulta se existe cadastro inicial e se a sessão está desbloqueada.
+    /// Consulta cadastro, sessão, bloqueio, tentativas e kit de recuperação.
     pub async fn owner_status(&self) -> Result<OwnerAccountStatus> {
         self.owner_access
-            .status(self.database.pool(), &self.config.installation_id)
+            .status(
+                self.database.pool(),
+                &self.config.installation_id,
+                self.config.security.max_login_attempts,
+            )
             .await
     }
 
-    /// Cadastra conta inicial e gera a chave no cofre do Windows.
-    pub async fn create_owner_account(&self, name: &str, password: &str) -> Result<()> {
+    /// Cadastra conta inicial, gera a chave no cofre do Windows e o kit de
+    /// recuperação. Devolve a chave de recuperação uma única vez.
+    pub async fn create_owner_account(&self, name: &str, password: &str) -> Result<String> {
         self.owner_access
             .create_account(
                 self.database.pool(),
@@ -270,8 +275,9 @@ impl TinaApp {
             .await
     }
 
-    /// Autentica o proprietÃƒÂ¡rio por senha e verifica a chave protegida no vault.
-    pub async fn sign_in_owner(&self, password: &str) -> Result<()> {
+    /// Autentica o proprietário por senha e verifica a chave protegida no
+    /// cofre. Erro estruturado e humanizado para a tela de portão.
+    pub async fn sign_in_owner(&self, password: &str) -> std::result::Result<(), OwnerAuthError> {
         self.owner_access
             .sign_in(
                 self.database.pool(),
@@ -284,7 +290,120 @@ impl TinaApp {
             .await
     }
 
-    /// Encerra a sessÃƒÂ£o autenticada.
+    /// Recupera o acesso com a chave do kit e define uma senha nova.
+    /// Devolve a chave de recuperação nova, uma única vez. Encerra a sessão.
+    pub async fn recover_owner_access(
+        &self,
+        recovery_key: &str,
+        new_password: &str,
+    ) -> std::result::Result<String, OwnerAuthError> {
+        self.owner_access
+            .recover_with_key(
+                self.database.pool(),
+                &self.config.installation_id,
+                recovery_key,
+                new_password,
+                self.config.security.max_login_attempts,
+                self.config.security.lockout_duration_seconds,
+                cfg!(windows),
+            )
+            .await
+    }
+
+    /// Troca a senha com a senha atual; exige sessão desbloqueada.
+    pub async fn change_owner_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+    ) -> std::result::Result<(), OwnerAuthError> {
+        if !self.owner_access.is_unlocked().unwrap_or(false) {
+            return Err(OwnerAuthError {
+                code: "locked_session".into(),
+                message: "Entre na Tina para trocar sua senha.".into(),
+                attempts_remaining: None,
+                locked_until: None,
+            });
+        }
+        self.owner_access
+            .change_password(
+                self.database.pool(),
+                &self.config.installation_id,
+                current_password,
+                new_password,
+                self.config.security.max_login_attempts,
+                self.config.security.lockout_duration_seconds,
+            )
+            .await
+    }
+
+    /// Gera chave de recuperação nova com a senha atual; exige sessão
+    /// desbloqueada. Devolve a chave nova uma única vez.
+    pub async fn regenerate_owner_recovery_key(
+        &self,
+        current_password: &str,
+    ) -> std::result::Result<String, OwnerAuthError> {
+        if !self.owner_access.is_unlocked().unwrap_or(false) {
+            return Err(OwnerAuthError {
+                code: "locked_session".into(),
+                message: "Entre na Tina para gerar uma chave de recuperação nova.".into(),
+                attempts_remaining: None,
+                locked_until: None,
+            });
+        }
+        self.owner_access
+            .regenerate_recovery_key(
+                self.database.pool(),
+                &self.config.installation_id,
+                current_password,
+                self.config.security.max_login_attempts,
+                self.config.security.lockout_duration_seconds,
+            )
+            .await
+    }
+
+    /// Redefine o acesso sem senha e sem chave, com backup automático
+    /// verificado ao lado do banco antes de apagar só a conta e o kit.
+    /// Os dados do aplicativo são preservados (o banco não é cifrado hoje).
+    pub async fn reset_owner_access(&self, confirmation: &str) -> Result<OwnerResetOutcome> {
+        let dir = self
+            .config
+            .database_path
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| self.config.data_dir.clone());
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let backup_path = dir.join(format!("tina-backup-antes-do-reset-{stamp}-{suffix}.db"));
+        self.owner_access
+            .reset_access(
+                self.database.pool(),
+                &self.config.installation_id,
+                confirmation,
+                &backup_path,
+                cfg!(windows),
+            )
+            .await
+    }
+
+    /// Semeia conta completa sem cofre Windows, para testes descartáveis.
+    #[cfg(test)]
+    pub(crate) async fn seed_owner_for_test(
+        &self,
+        display_name: &str,
+        password: &str,
+    ) -> Result<String> {
+        self.owner_access
+            .seed_account_for_test(
+                self.database.pool(),
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                display_name,
+                password,
+            )
+            .await
+    }
+
+    /// Encerra a sessão autenticada.
     pub fn lock_owner(&self) -> Result<()> {
         self.owner_access.lock()
     }

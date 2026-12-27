@@ -1,0 +1,73 @@
+import { describe, expect, it } from 'vitest';
+import {
+  formatCountdown,
+  parseOwnerAuthError,
+  passwordReady,
+  passwordRequirements,
+  passwordStrength,
+  recoveryGroupMatches,
+  recoveryKitFileText,
+  secondsUntil
+} from '../src/lib/owner-gate';
+
+describe('tela de portão: senha nova', () => {
+  it('exige 12+ caracteres e confirmação igual, resto é recomendação', () => {
+    expect(passwordReady('curta', 'curta')).toBe(false);
+    expect(passwordReady('uma frase longa e boa', 'outra frase longa')).toBe(false);
+    expect(passwordReady('uma frase longa e boa', 'uma frase longa e boa')).toBe(true);
+    const requirements = passwordRequirements('uma frase longa e boa', 'uma frase longa e boa');
+    expect(requirements.filter((r) => r.required).every((r) => r.met)).toBe(true);
+  });
+
+  it('força cresce com tamanho e mistura', () => {
+    expect(passwordStrength('curta').score).toBe(0);
+    expect(passwordStrength('UmaSenhaForte-2026!').score).toBe(4);
+    expect(passwordStrength('UmaSenhaForte-2026!').label).toBe('muito forte');
+  });
+});
+
+describe('tela de portão: erro estruturado e bloqueio', () => {
+  it('preserva código, tentativas e fim do bloqueio do IPC', () => {
+    const error = parseOwnerAuthError({
+      code: 'locked',
+      message: 'Muitas tentativas seguidas.',
+      attemptsRemaining: 0,
+      lockedUntil: 1_800_000_000
+    });
+    expect(error.code).toBe('locked');
+    expect(error.attemptsRemaining).toBe(0);
+    expect(error.lockedUntil).toBe(1_800_000_000);
+  });
+
+  it('texto solto e objeto estranho viram mensagem humana', () => {
+    expect(parseOwnerAuthError('falhou').message).toBe('falhou');
+    expect(parseOwnerAuthError({ sql: 'select' }).message).not.toContain('select');
+    expect(parseOwnerAuthError(undefined).code).toBe('internal');
+  });
+
+  it('contagem regressiva nunca é negativa e formata mm:ss', () => {
+    expect(secondsUntil(null)).toBe(0);
+    expect(secondsUntil(1000, 2_000_000)).toBe(0);
+    expect(formatCountdown(754)).toBe('12:34');
+    expect(formatCountdown(32)).toBe('32s');
+    expect(formatCountdown(0)).toBe('0s');
+  });
+});
+
+describe('kit de recuperação na interface', () => {
+  const key = 'K7QX-3M9P-T2WD-8H4N-Z6RB-5FJC-9K2M-Q8XD';
+
+  it('verificação de trecho aceita caixa baixa e espaços', () => {
+    expect(recoveryGroupMatches(key, 2, 't2wd')).toBe(true);
+    expect(recoveryGroupMatches(key, 2, ' T2WD ')).toBe(true);
+    expect(recoveryGroupMatches(key, 2, 'K7QX')).toBe(false);
+    expect(recoveryGroupMatches(key, 99, 'K7QX')).toBe(false);
+  });
+
+  it('arquivo baixável traz a chave e o aviso de guarda', () => {
+    const text = recoveryKitFileText(key, 'Vitor');
+    expect(text).toContain(key);
+    expect(text).toContain('Vitor');
+    expect(text).toContain('Nunca compartilhe');
+  });
+});

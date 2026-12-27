@@ -146,6 +146,12 @@ calculada pelas consultas recursivas do serviço.
 - Um funcionário não pode ser seu próprio superior.
 - O superior deve existir, estar ativo (`status = 'active'`) e pertencer à
   mesma empresa (a empresa já pertence a uma instalação validada no comando).
+- A mesma regra vale na criação de funcionário com superior informado: o
+  superior precisa existir, estar ativo, com cargo, departamento e empresa
+  ativos, e na mesma empresa do cargo do novo funcionário. Fora disso, a
+  criação é rejeitada sem gravar o funcionário nem o histórico, com a mesma
+  mensagem da troca de superior ("superior não encontrado, inativo ou fora
+  do escopo da empresa").
 - Ciclos diretos e indiretos são rejeitados: a alteração é recusada se o
   funcionário aparecer em qualquer ponto da cadeia de ancestrais do superior
   proposto.

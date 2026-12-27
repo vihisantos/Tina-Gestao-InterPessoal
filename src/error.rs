@@ -209,13 +209,25 @@ fn has_url_with_credential(lowered: &str) -> bool {
     // `//` ou arroba solta, e a autoridade encerra em espaço ou
     // delimitador, como no mascaramento de links. Nenhum
     // subdelimitador válido no userinfo encerra a autoridade:
-    // `;` (M2 menor da auditoria da #196) e também `,`, `'` e
-    // `(` (M1 menor da auditoria da #199), pois
-    // `//usuario:senha,extra@host` e afins embutem a mesma
+    // `;` (M2 menor da auditoria da #196), `,`, `'` e `(`
+    // (M1 menor da auditoria da #199) e também `)` (M1 menor
+    // da auditoria da #205, o último subdelimitador que ainda
+    // encerrava), pois `//usuario:senha,extra@host`,
+    // `//usuario:senha)extra@host` e afins embutem a mesma
     // credencial. Vírgula de prosa não vira falso positivo:
     // ela vem seguida de espaço, que encerra a autoridade
     // antes de qualquer `@`, e sem dois-pontos no trecho não
-    // há forma de credencial. Os dois-pontos percent-encoded
+    // há forma de credencial. Link legítimo entre parênteses
+    // também não vira falso positivo, com ou sem caminho e
+    // com porta (`(//exemplo.com:8080/ajuda)`,
+    // `(//exemplo.com:8080)`, `(//exemplo.com)`): sem `@`
+    // colado após o `)` não há userinfo, e o caminho encerra
+    // a autoridade na barra antes do fechamento. O custo
+    // aceito é texto colado sem espaço após o `)` em forma
+    // de credencial (`(//exemplo.com:8080)contato:fulano@host`),
+    // indistinguível de userinfo com `)` e porta no lugar da
+    // senha, como já valia para a vírgula colada. Os
+    // dois-pontos percent-encoded
     // (`%3A`, já em minúsculas aqui) contam como separador de
     // credencial. Host vazio também barra (M2 menor da
     // auditoria da #199): `//usuario:senha@` e
@@ -234,7 +246,6 @@ fn has_url_with_credential(lowered: &str) -> bool {
                             | '<'
                             | '>'
                             | '"'
-                            | ')'
                             | '['
                             | ']'
                             | '{'

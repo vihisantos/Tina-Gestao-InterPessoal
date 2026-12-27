@@ -539,6 +539,58 @@ fn ipc_message_menores_auditoria_199() {
     }
 }
 
+#[test]
+fn ipc_message_menor_auditoria_205() {
+    // M1: `)` é subdelimitador válido no userinfo e não
+    // encerra mais a autoridade da forma sem esquema, então
+    // `//usuario:senha)extra@host` genericiza, inclusive
+    // entre parênteses de prosa, com fechamentos repetidos,
+    // dois-pontos percent-encoded e host vazio após o `@`.
+    // A forma com esquema já barrava e fica travada aqui.
+    for contaminada in [
+        "veja //usuario:senha)extra@exemplo.com/ajuda",
+        "veja (//usuario:senha)extra@exemplo.com/ajuda) para detalhes",
+        "veja //usuario:senha))extra@exemplo.com/ajuda",
+        "veja //usuario%3asenha)extra@exemplo.com/ajuda",
+        "veja //usuario:senha)extra@",
+        "veja https://usuario:senha)extra@exemplo.com/ajuda",
+    ] {
+        for msg in [
+            TinaError::Other(contaminada.into()).ipc_message("chat"),
+            TinaError::Validation(contaminada.into()).ipc_message("chat"),
+        ] {
+            assert_eq!(
+                msg, "Não foi possível concluir a operação de chat. Tente novamente.",
+                "{contaminada}"
+            );
+            assert!(!msg.contains("senha"), "{msg}");
+        }
+    }
+
+    // Sem falso positivo novo: link legítimo entre parênteses
+    // em prosa, com e sem caminho e com porta, atravessa como
+    // está, assim como contato com dois-pontos e arroba
+    // separados do fechamento por espaço. Texto colado sem
+    // espaço após o `)` em forma de credencial genericiza,
+    // custo aceito e indistinguível de userinfo com `)`.
+    for legitima in [
+        "veja (//exemplo.com:8080/ajuda) para detalhes",
+        "veja (//exemplo.com/ajuda) para detalhes",
+        "veja (//exemplo.com:8080) para detalhes",
+        "veja (//exemplo.com) para detalhes",
+        "veja (//exemplo.com:8080) e escreva para contato: fulano@exemplo.com",
+    ] {
+        let msg = TinaError::Other(legitima.into()).ipc_message("chat");
+        assert_eq!(msg, legitima);
+    }
+    let colada = TinaError::Other("veja (//exemplo.com:8080)contato:fulano@exemplo.com".into())
+        .ipc_message("chat");
+    assert_eq!(
+        colada,
+        "Não foi possível concluir a operação de chat. Tente novamente."
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Caminho dos comandos organizacionais (TinaApp)
 // ---------------------------------------------------------------------------

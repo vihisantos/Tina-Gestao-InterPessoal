@@ -147,5 +147,21 @@ nos comandos IPC fecha, sem fechar a issue.
   com porta, entre parênteses ou aspas), horário e texto com
   `//` sem credencial continuam atravessando.
 
+## Menor da auditoria da PR #205
+
+- **M1**: `)` era o último subdelimitador válido no userinfo
+  que ainda encerrava a autoridade da forma sem esquema.
+  Agora ele também atravessa a varredura, então
+  `//usuario:senha)extra@host` genericiza, inclusive entre
+  parênteses de prosa e com dois-pontos percent-encoded.
+  Link legítimo entre parênteses continua atravessando, com
+  e sem caminho e com porta (`(//exemplo.com:8080/ajuda)`,
+  `(//exemplo.com:8080)`, `(//exemplo.com)`), porque sem
+  `@` colado após o `)` não há userinfo. Custo aceito:
+  texto colado sem espaço após o `)` em forma de credencial
+  (`(//exemplo.com:8080)contato:fulano@host`) genericiza,
+  indistinguível de userinfo com `)`, como já valia para a
+  vírgula colada.
+
 Segue aberto na #169: N1 (harness `tauri/test` para executar o
 ramo do command).

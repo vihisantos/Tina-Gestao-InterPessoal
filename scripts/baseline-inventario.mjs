@@ -27,11 +27,19 @@ import { fileURLToPath } from 'node:url';
 // envrc para não esconder código como envrc-helper.ts. O mesmo vale para
 // .npmrc/.netrc/.git-credentials. Chaves SSH aceitam prefixo e sufixo com
 // separador (backup_id_rsa, id_rsa_backup, id_rsa.pub), sem atingir nomes
-// que só começam parecido (id_rsax, valid_rsa). Omitir é só o nome, nunca
-// o conteúdo; na dúvida entre cópia renomeada e código, o lado conservador
-// omite (é o caso pré-existente de .env.example, mantido de propósito).
+// que só começam parecido (id_rsax, valid_rsa). Os separadores reconhecidos
+// são ponto, sublinhado, hífen, til, espaço e mais, dos dois lados do nome
+// sensível (backup~envrc, backup envrc, backup+id_rsa, .envrc backup):
+// nenhum legítimo declarado usa espaço ou mais antes do nome sensível, e
+// código que use (ex.: config envrc.ts) cai no custo conservador já
+// declarado. Limite preciso: separador exótico fora dessa lista (ex.:
+// backup@envrc) e envrc-backup sem o ponto inicial seguem visíveis, este
+// último indistinguível do legítimo envrc-helper.ts. Omitir é só o nome,
+// nunca o conteúdo; na dúvida entre cópia renomeada e código, o lado
+// conservador omite (é o caso pré-existente de .env.example, mantido de
+// propósito).
 const SENSITIVE_NAME =
-  /(^|\/)([^\/]*\.env([._~-].*)?|[^\/]*[._-]envrc([._~-].*)?|[^\/]*[._-](npmrc|netrc|git-credentials)([._~-].*)?|([^\/]*[._-])?id_(rsa|dsa|ecdsa|ed25519)([._~-].*)?|.*(credential|credencial|secret|segredo|token|password|passwd|senha|api[_-]?key|private[_-]?key).*|.*\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?|.*\.(pem|key|pfx|p12))$/i;
+  /(^|\/)([^\/]*\.env([._~+ -].*)?|[^\/]*[._~+ -]envrc([._~+ -].*)?|[^\/]*[._~+ -](npmrc|netrc|git-credentials)([._~+ -].*)?|([^\/]*[._~+ -])?id_(rsa|dsa|ecdsa|ed25519)([._~+ -].*)?|.*(credential|credencial|secret|segredo|token|password|passwd|senha|api[_-]?key|private[_-]?key).*|.*\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?|.*\.(pem|key|pfx|p12))$/i;
 
 // Ordenação por code units: determinística entre máquinas, sem depender do
 // locale/ICU (localeCompare varia com o locale).

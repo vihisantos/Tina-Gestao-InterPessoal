@@ -22,7 +22,12 @@ fn temp_app_path(name: &str) -> PathBuf {
 
 async fn seeded_app(name: &str) -> (TinaApp, String, PathBuf) {
     let path = temp_app_path(name);
-    let app = TinaApp::initialize_at(&path, "gate-installation", "gate-owner")
+    // Instalação única por teste: no Windows, recuperação e reset tocam a
+    // entrada do cofre indexada pelo installation_id, e os testes rodam em
+    // paralelo. Id compartilhado faz o reset de um teste apagar a entrada
+    // que a recuperação de outro acabou de gravar (corrida no CI Windows).
+    let installation_id = format!("gate-installation-{}", Uuid::new_v4());
+    let app = TinaApp::initialize_at(&path, &installation_id, "gate-owner")
         .await
         .unwrap();
     let recovery_key = app.seed_owner_for_test("Vitor", SENHA).await.unwrap();
@@ -161,12 +166,11 @@ async fn status_exposes_lockout_attempts_and_kit_without_secret() {
     assert_eq!(status.recovery_locked_until, None);
     assert_eq!(status.recovery_attempts_remaining, Some(5));
     // A chave em si nunca fica no banco: só hash Argon2id e cópia cifrada.
-    let stored_hash: String = sqlx::query_scalar(
-        "SELECT recovery_key_hash FROM owner_recovery_kit WHERE installation_id = 'gate-installation'",
-    )
-    .fetch_one(app.database().pool())
-    .await
-    .unwrap();
+    let stored_hash: String =
+        sqlx::query_scalar("SELECT recovery_key_hash FROM owner_recovery_kit")
+            .fetch_one(app.database().pool())
+            .await
+            .unwrap();
     assert!(stored_hash.starts_with("$argon2id$"));
     assert!(!stored_hash.contains(&recovery_key.replace('-', "")));
 
@@ -348,7 +352,7 @@ async fn reset_backs_up_first_and_preserves_application_data() {
     sqlx::query(
         "INSERT INTO organizational_audit_events \
          (id, installation_id, entity_type, entity_id, action, outcome) \
-         VALUES ('marker-1', 'gate-installation', 'company', 'c1', 'created', 'success')",
+         VALUES ('marker-1', (SELECT id FROM installations), 'company', 'c1', 'created', 'success')",
     )
     .execute(app.database().pool())
     .await
@@ -433,6 +437,8 @@ async fn migration_044_on_fresh_database() {
 #[tokio::test]
 async fn migration_044_upgrades_pre_kit_account_and_kit_can_be_created() {
     // Banco anterior ao kit: migrations até a 043, conta legada sem kit.
+    // Instalação única: a recuperação final grava no cofre do Windows.
+    let installation_id = format!("gate-installation-{}", Uuid::new_v4());
     let path = temp_app_path("migration-upgrade");
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -457,7 +463,8 @@ async fn migration_044_upgrades_pre_kit_account_and_kit_can_be_created() {
     .run(&pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO installations (id, name, root_path, version, owner_uuid) VALUES ('gate-installation', 'Tina', '/tmp/gate', '0.1.0', 'gate-owner')")
+    sqlx::query("INSERT INTO installations (id, name, root_path, version, owner_uuid) VALUES (?, 'Tina', '/tmp/gate', '0.1.0', 'gate-owner')")
+        .bind(&installation_id)
         .execute(&pool)
         .await
         .unwrap();
@@ -472,16 +479,18 @@ async fn migration_044_upgrades_pre_kit_account_and_kit_can_be_created() {
     };
     sqlx::query(
         "INSERT INTO owner_accounts (installation_id, owner_uuid, display_name, password_hash) \
-         VALUES ('gate-installation', 'gate-owner', 'Vitor', ?)",
+         VALUES (?, 'gate-owner', 'Vitor', ?)",
     )
+    .bind(&installation_id)
     .bind(&hash)
     .execute(&pool)
     .await
     .unwrap();
-    let wrapped = crate::core::key_recovery::wrap(SENHA, "gate-installation", &[7u8; 32]).unwrap();
+    let wrapped = crate::core::key_recovery::wrap(SENHA, &installation_id, &[7u8; 32]).unwrap();
     sqlx::query(
-        "INSERT INTO owner_key_recovery (installation_id, salt, nonce, ciphertext) VALUES ('gate-installation', ?, ?, ?)",
+        "INSERT INTO owner_key_recovery (installation_id, salt, nonce, ciphertext) VALUES (?, ?, ?, ?)",
     )
+    .bind(&installation_id)
     .bind(&wrapped.salt)
     .bind(&wrapped.nonce)
     .bind(&wrapped.ciphertext)
@@ -491,7 +500,7 @@ async fn migration_044_upgrades_pre_kit_account_and_kit_can_be_created() {
     pool.close().await;
 
     // Upgrade pela abertura normal: 044 aplica, conta preservada, sem kit.
-    let app = TinaApp::initialize_at(&path, "gate-installation", "gate-owner")
+    let app = TinaApp::initialize_at(&path, &installation_id, "gate-owner")
         .await
         .unwrap();
     let status = app.owner_status().await.unwrap();

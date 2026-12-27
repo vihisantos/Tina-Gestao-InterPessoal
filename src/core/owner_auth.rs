@@ -772,20 +772,22 @@ impl OwnerAccess {
             ));
         }
 
-        sqlx::query(
-            "UPDATE owner_accounts SET failed_attempts = 0, locked_until = 0 WHERE installation_id = ?",
-        )
-        .bind(installation_id)
-        .execute(pool)
-        .await?;
-
-        // Sessão sem expiração é proibida, inclusive por configuração inválida.
+        // Sessão sem expiração é proibida, inclusive por configuração
+        // inválida. Validar antes de zerar os contadores: login que falha
+        // por configuração não apaga o histórico de tentativas.
         if timeout_seconds == 0 {
             return Err(OwnerAuthError::internal());
         }
         let expiry = Instant::now()
             .checked_add(Duration::from_secs(timeout_seconds))
             .ok_or_else(OwnerAuthError::internal)?;
+
+        sqlx::query(
+            "UPDATE owner_accounts SET failed_attempts = 0, locked_until = 0 WHERE installation_id = ?",
+        )
+        .bind(installation_id)
+        .execute(pool)
+        .await?;
         let mut session = self
             .session
             .lock()

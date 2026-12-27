@@ -3,7 +3,6 @@
   // Card central, mascote flutuando, um campo de senha, recuperação com
   // kit e reset honesto sem chave. Nada de diagnóstico aqui dentro.
   import { invoke } from '@tauri-apps/api/core';
-  import Button from './Button.svelte';
   import PasswordField from './PasswordField.svelte';
   import RecoveryKeyCard from './RecoveryKeyCard.svelte';
   import {
@@ -12,7 +11,9 @@
     passwordReady,
     passwordRequirements,
     passwordStrength,
+    resolveGateModeSync,
     secondsUntil,
+    type GateMode,
     type OwnerAuthError,
     type OwnerStatus
   } from '$lib/owner-gate';
@@ -33,7 +34,7 @@
     preview?: { mode: string; recoveryKey?: string };
   } = $props();
 
-  type Mode = 'login' | 'setup' | 'forgot' | 'recover' | 'reset' | 'kit' | 'reset-done';
+  type Mode = GateMode;
   let mode = $state<Mode>(
     preview?.mode === 'setup' || preview?.mode === 'kit'
       ? 'setup'
@@ -56,7 +57,6 @@
   let confirmPassword = $state('');
   let recoveryKeyInput = $state('');
   let recoveryKeyShown = $state(preview?.recoveryKey ?? '');
-  let kitContext = $state<'setup' | 'recovered'>('setup');
   let resetConfirmation = $state('');
   let backupPath = $state('');
 
@@ -98,6 +98,26 @@
     notice = '';
     password = '';
   }
+
+  // O status chega depois da montagem (começa null), então o modo inicial
+  // pode nascer errado. Sincroniza quando ele chega ou muda, sem atropelar
+  // fluxo já iniciado (esqueci/recuperar/reset/kit, cadastro em andamento
+  // ou operação em curso); a regra pura vive em owner-gate.ts.
+  $effect(() => {
+    const next = resolveGateModeSync(mode, status?.configured ?? null, {
+      preview: Boolean(preview),
+      busy,
+      setupInProgress: setupStep > 1 || recoveryKeyShown !== ''
+    });
+    if (!next) return;
+    if (next === 'setup') {
+      setupStep = 1;
+      newPassword = '';
+      confirmPassword = '';
+      recoveryKeyShown = '';
+    }
+    go(next);
+  });
 
   async function submitLogin(event: SubmitEvent) {
     event.preventDefault();
@@ -142,7 +162,6 @@
         displayName: name.trim(),
         password: newPassword
       });
-      kitContext = 'setup';
       setupStep = 3;
       await refreshStatus();
     } catch (cause) {
@@ -184,7 +203,6 @@
       recoveryKeyInput = '';
       newPassword = '';
       confirmPassword = '';
-      kitContext = 'recovered';
       mode = 'kit';
       await refreshStatus();
     } catch (cause) {

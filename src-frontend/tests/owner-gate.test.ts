@@ -7,8 +7,34 @@ import {
   passwordStrength,
   recoveryGroupMatches,
   recoveryKitFileText,
+  resolveGateModeSync,
   secondsUntil
 } from '../src/lib/owner-gate';
+
+describe('tela de portão: sincronização com o status (primeiro acesso)', () => {
+  it('status chegando sem conta leva do login inicial ao cadastro', () => {
+    // Montagem real: status null (modo nasce login), depois configured=false.
+    expect(resolveGateModeSync('login', null)).toBeNull();
+    expect(resolveGateModeSync('login', false)).toBe('setup');
+    expect(resolveGateModeSync('setup', false)).toBeNull();
+  });
+
+  it('status chegando com conta mantém o login e sai de cadastro ocioso', () => {
+    expect(resolveGateModeSync('login', true)).toBeNull();
+    expect(resolveGateModeSync('setup', true)).toBe('login');
+  });
+
+  it('não atropela fluxo já iniciado nem operação em curso', () => {
+    for (const mode of ['forgot', 'recover', 'reset', 'kit', 'reset-done'] as const) {
+      expect(resolveGateModeSync(mode, false)).toBeNull();
+      expect(resolveGateModeSync(mode, true)).toBeNull();
+    }
+    // Conta recém-criada aparece configurada ainda na etapa do kit.
+    expect(resolveGateModeSync('setup', true, { setupInProgress: true })).toBeNull();
+    expect(resolveGateModeSync('login', false, { busy: true })).toBeNull();
+    expect(resolveGateModeSync('login', false, { preview: true })).toBeNull();
+  });
+});
 
 describe('tela de portão: senha nova', () => {
   it('exige 12+ caracteres e confirmação igual, resto é recomendação', () => {

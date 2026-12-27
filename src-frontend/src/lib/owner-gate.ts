@@ -20,6 +20,32 @@ export type OwnerAuthError = {
   lockedUntil: number | null;
 };
 
+export type GateMode = 'login' | 'setup' | 'forgot' | 'recover' | 'reset' | 'kit' | 'reset-done';
+
+/**
+ * Modo para o qual o portão deve sincronizar quando o status chega ou muda,
+ * ou `null` para manter o modo atual.
+ *
+ * O status chega de forma assíncrona (monta `null`, depois o real), então o
+ * modo inicial pode nascer errado: sem conta tem que cair no cadastro
+ * (`setup`), com conta no login. Fluxos já iniciados pela pessoa nunca são
+ * atropelados: esqueci/recuperar/reset/kit/reset concluído ficam onde estão,
+ * assim como um cadastro em andamento (etapa da senha ou do kit, quando a
+ * conta recém-criada já aparece como configurada no status) e qualquer
+ * operação em curso (`busy`). Preview de screenshot também não sincroniza.
+ */
+export function resolveGateModeSync(
+  currentMode: GateMode,
+  configured: boolean | null,
+  options: { preview?: boolean; busy?: boolean; setupInProgress?: boolean } = {}
+): GateMode | null {
+  if (configured === null || options.preview || options.busy) return null;
+  if (currentMode !== 'login' && currentMode !== 'setup') return null;
+  if (currentMode === 'setup' && options.setupInProgress) return null;
+  const target: GateMode = configured ? 'login' : 'setup';
+  return target === currentMode ? null : target;
+}
+
 /** Status vazio para estados de erro de verificação de sessão. */
 export function emptyOwnerStatus(configured = true): OwnerStatus {
   return {

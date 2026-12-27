@@ -16,6 +16,9 @@
   import ToolsDirectory from '$lib/components/ToolsDirectory.svelte';
   import ToolPlanCard from '$lib/components/ToolPlanCard.svelte';
   import PendingSummary from '$lib/components/PendingSummary.svelte';
+  import OwnerGate from '$lib/components/OwnerGate.svelte';
+  import OwnerSettings from '$lib/components/OwnerSettings.svelte';
+  import { emptyOwnerStatus, type OwnerStatus } from '$lib/owner-gate';
   import { chatPendingSummary, type ChatPendingSummary } from '$lib/chat/pending';
   import { buildOrganizationOverview, type OrganizationOverview } from '$lib/command-center';
   import {
@@ -43,14 +46,30 @@
   let pingResult = $state<string | null>(null);
   let readyEvent = $state(false);
 
-  type OwnerStatus = { configured: boolean; unlocked: boolean; displayName: string | null };
-
   let ownerStatus = $state<OwnerStatus | null>(null);
-  let ownerName = $state('');
-  let ownerPassword = $state('');
-  let ownerConfirm = $state('');
   let ownerBusy = $state(false);
   let ownerError = $state<string | null>(null);
+
+  // Estado forçado da tela de portão só em desenvolvimento (vite dev),
+  // para screenshot visual conferido: ?gate=login|locked|setup|kit|recover|reset
+  const gatePreviewMode = import.meta.env.DEV
+    ? new URLSearchParams(window.location.search).get('gate')
+    : null;
+  const gatePreview = gatePreviewMode
+    ? { mode: gatePreviewMode, recoveryKey: 'K7QX-3M9P-T2WD-8H4N-Z6RB-5FJC-9K2M-Q8XD' }
+    : undefined;
+  function gatePreviewStatus(): OwnerStatus {
+    const base = emptyOwnerStatus(gatePreviewMode !== 'setup' && gatePreviewMode !== 'kit');
+    return {
+      ...base,
+      displayName: base.configured ? 'Vitor' : null,
+      attemptsRemaining: gatePreviewMode === 'locked' ? 0 : 5,
+      lockedUntil:
+        gatePreviewMode === 'locked' ? Math.floor(Date.now() / 1000) + 754 : null,
+      recoveryConfigured: base.configured,
+      recoveryAttemptsRemaining: base.configured ? 5 : null
+    };
+  }
 
   type ChatSession = { id: string; title: string; created_at: string };
   type ChatMessage = { id: string; role: string; content: string; created_at: string; tool_call_id?: string | null; tool_calls_json?: string | null };
@@ -77,7 +96,7 @@
   let pendingSend: { sessionId: string; messageId: string; content: string; title: string; creating: boolean } | null = $state(null);
   let retryAvailable = $derived(!!retryMessageId && messages.at(-1)?.id === retryMessageId && messages.at(-1)?.role === 'user');
   let chatLimits = $state<ChatLimits>({ maxUserMessageBytes: 4032 });
-  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools'>('chat');
+  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools' | 'ajustes'>('chat');
 
   // Comando Central: métricas agregadas de avaliação da instalação.
   let centralMetrics = $state<PerformanceCentralMetrics | null>(null);
@@ -371,7 +390,7 @@
     chats = []; messages = []; selected = ''; partial = ''; draft = ''; apiKey = '';
     hasKey = false; chatBusy = false; chatLoading = false; generating = false;
     cancelling = false; retryMessageId = ''; runId = ''; renaming = false; renameDraft = '';
-    chatError = ''; info = null; ownerPassword = ''; ownerConfirm = ''; pendingSend = null;
+    chatError = ''; info = null; pendingSend = null;
     centralMetrics = null; centralLoading = false; centralError = '';
     supervisionMetrics = null; supervisionError = '';
     pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
@@ -399,7 +418,7 @@
       ownerBusy = true;
       ownerEpoch++;
       clearPrivateState();
-      ownerStatus = { configured: true, unlocked: false, displayName: null };
+      ownerStatus = emptyOwnerStatus();
       ownerError = 'Não foi possível verificar a sessão. Entre novamente.';
       await invoke('lock_owner').catch(() => {});
       ownerBusy = false;
@@ -425,31 +444,11 @@
     }
   }
 
-  async function submitOwner(event: SubmitEvent) {
-    event.preventDefault();
-    if (!ownerStatus || ownerBusy) return;
-    if (!ownerStatus.configured && ownerPassword !== ownerConfirm) {
-      ownerError = 'As senhas precisam ser iguais.';
-      return;
-    }
-    ownerBusy = true;
+  async function handleAuthenticated() {
     ownerEpoch++;
     ownerError = null;
-    try {
-      if (!ownerStatus.configured) {
-        await invoke('create_owner_account', { displayName: ownerName, password: ownerPassword });
-      }
-      await invoke('sign_in_owner', { password: ownerPassword });
-      ownerPassword = '';
-      ownerConfirm = '';
-      await refreshOwner();
-      await loadBootstrap();
-    } catch (cause) {
-      await refreshOwner();
-      ownerError = String(cause);
-    } finally {
-      ownerBusy = false;
-    }
+    await refreshOwner();
+    await loadBootstrap();
   }
 
   async function lockOwner() {
@@ -457,7 +456,7 @@
     ownerBusy = true;
     ownerEpoch++;
     clearPrivateState();
-    ownerStatus = { configured: true, unlocked: false, displayName: null };
+    ownerStatus = emptyOwnerStatus();
     try {
       await invoke('lock_owner');
       await refreshOwner();
@@ -502,6 +501,13 @@
       else unlisten = stop;
     });
 
+    if (gatePreview) {
+      ownerStatus = gatePreviewStatus();
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    }
     void loadBootstrap();
     void refreshOwner();
     const interval = window.setInterval(() => void verifySession(), 1000);
@@ -524,6 +530,15 @@
   <link rel="icon" href="/tina.png" />
 </svelte:head>
 
+{#if !ownerStatus?.unlocked}
+  <OwnerGate
+    status={ownerStatus}
+    refreshStatus={refreshOwner}
+    onAuthenticated={handleAuthenticated}
+    entryNotice={ownerError}
+    preview={gatePreview}
+  />
+{:else}
 <main>
   <header>
     <div class="brand">
@@ -533,80 +548,12 @@
         <h1>A sua operação, sob sua autoridade.</h1>
       </div>
     </div>
-    <span class="pill">{info ? `v${info.version}` : 'conectando…'}</span>
+    <div class="header-actions">
+      <span class="pill">{info ? `v${info.version}` : 'conectando…'}</span>
+      <Button variant="secondary" onclick={() => void lockOwner()}>Bloquear</Button>
+    </div>
   </header>
 
-  {#if !ownerStatus?.unlocked}
-  <section class="intro">
-    <div class="intro-text">
-      <p>
-        Primeira versão executável da Tina. Ela abre em uma janela desktop real,
-        mantém todos os dados na máquina e já conversa com o backend Rust por
-        comandos e eventos nativos do Tauri.
-      </p>
-      {#if error}
-        <p class="error" role="alert">Falha de comunicação: {error}</p>
-      {/if}
-    </div>
-    <img class="mascot" src="/tina.png" alt="" aria-hidden="true" />
-  </section>
-  {/if}
-
-  <section class="owner-onboarding" aria-label="Conta do proprietário">
-    <Card title={ownerStatus?.configured ? 'Acesso do proprietário' : 'Crie sua conta na Tina'}>
-      {#if ownerStatus === null}
-        <p>Verificando conta local…</p>
-      {:else if ownerStatus.unlocked}
-        <p>Bem-vindo, {ownerStatus.displayName}. Sua sessão está desbloqueada.</p>
-        <Button onclick={lockOwner}>Bloquear sessão</Button>
-      {:else}
-        <p>
-          {ownerStatus.configured
-            ? 'Digite sua senha mestra para entrar.'
-            : 'Primeiro acesso: crie a conta do proprietário. A Tina gerará uma chave forte e a guardará no cofre do Windows.'}
-        </p>
-        <form class="owner-form" onsubmit={submitOwner}>
-          {#if !ownerStatus.configured}
-            <label for="owner-name">Seu nome</label>
-            <input id="owner-name" autocomplete="name" minlength="2" maxlength="80" required bind:value={ownerName} />
-          {/if}
-          <label for="owner-password">Senha mestra</label>
-          <input
-            id="owner-password"
-            type="password"
-            autocomplete={ownerStatus.configured ? 'current-password' : 'new-password'}
-            minlength={ownerStatus.configured ? undefined : 12}
-            maxlength="256"
-            required
-            bind:value={ownerPassword}
-          />
-          {#if !ownerStatus.configured}
-            <label for="owner-confirm">Confirme sua senha</label>
-            <input
-              id="owner-confirm"
-              type="password"
-              autocomplete="new-password"
-              minlength="12"
-              maxlength="256"
-              required
-              bind:value={ownerConfirm}
-            />
-          {/if}
-          <button type="submit" disabled={ownerBusy}>
-            {ownerBusy ? 'Verificando…' : ownerStatus.configured ? 'Entrar na Tina' : 'Criar conta e entrar'}
-          </button>
-        </form>
-        {#if !ownerStatus.configured}
-          <p class="owner-warning">Guarde sua senha. A recuperação e exportação da chave serão implementadas em etapa futura.</p>
-        {/if}
-      {/if}
-      {#if ownerError}
-        <p role="alert" class="error">{ownerError}</p>
-      {/if}
-    </Card>
-  </section>
-
-  {#if ownerStatus?.unlocked}
     <section class="workspace" aria-label="Área principal">
       <nav class="app-nav" aria-label="Navegação principal">
         <button type="button" class:active={view === 'chat'} aria-current={view === 'chat' ? 'page' : undefined} onclick={() => (view = 'chat')}>Chat</button>
@@ -616,6 +563,7 @@
         <button type="button" class:active={view === 'inbox'} aria-current={view === 'inbox' ? 'page' : undefined} onclick={() => (view = 'inbox')}>Caixa de entrada</button>
         <button type="button" class:active={view === 'tools'} aria-current={view === 'tools' ? 'page' : undefined} onclick={() => (view = 'tools')}>Tools</button>
         <button type="button" class:active={view === 'pessoal'} aria-current={view === 'pessoal' ? 'page' : undefined} onclick={() => (view = 'pessoal')}>Pessoal</button>
+        <button type="button" class:active={view === 'ajustes'} aria-current={view === 'ajustes' ? 'page' : undefined} onclick={() => (view = 'ajustes')}>Ajustes</button>
       </nav>
 
       {#if view === 'chat'}
@@ -822,13 +770,10 @@
         <AttentionInbox />
       {:else if view === 'tools'}
         <ToolsDirectory />
-      {:else}
-        <section class="pessoal-shell" aria-label="Pessoal">
-          <PersonnelDirectory />
-        </section>
-      {/if}
-    </section>
-  {:else}
+      {:else if view === 'ajustes'}
+        <OwnerSettings status={ownerStatus} refreshStatus={refreshOwner} onLock={lockOwner} />
+        <section aria-label="Diagnóstico">
+          <h2 class="diagnostics-title">Diagnóstico</h2>
   <section class="grid" aria-label="Estado da instalação">
     <Card title="Ambiente desktop">
       {#snippet badge()}
@@ -861,22 +806,21 @@
       <Button onclick={checkBridge}>Verificar comunicação</Button>
     </Card>
   </section>
-
-  <footer>
-    <p>
-      Altere qualquer texto ou cor deste arquivo e salve: a janela recarrega
-      automaticamente pelo hot reload do SvelteKit. Alterações em Rust
-      recompilam o aplicativo via Tauri.
-    </p>
-  </footer>
-  {/if}
+        </section>
+      {:else}
+        <section class="pessoal-shell" aria-label="Pessoal">
+          <PersonnelDirectory />
+        </section>
+      {/if}
+    </section>
 </main>
+{/if}
 
 <style>
   .workspace { display: flex; flex-direction: column; gap: 1rem; }
   .app-nav { display: inline-flex; flex-wrap: wrap; gap: .5rem; align-self: flex-start; padding: .3rem; border: 1px solid var(--tina-border); border-radius: var(--tina-radius-pill); background: var(--tina-surface-tint); }
   .app-nav button { border: 0; background: transparent; color: var(--tina-text-muted); padding: .55rem .95rem; border-radius: var(--tina-radius-pill); font: inherit; font-weight: 600; cursor: pointer; }
-  .app-nav button.active { background: #fff; color: var(--tina-pink-deep); box-shadow: 0 1px 0 rgba(0,0,0,.02); }
+  .app-nav button.active { background: var(--tina-surface); color: var(--tina-pink-deep); box-shadow: 0 1px 0 rgba(0,0,0,.02); }
   .app-nav button:focus-visible { outline: 2px solid var(--tina-pink); outline-offset: 2px; }
   .chat-shell { display: grid; grid-template-columns: minmax(130px, 220px) 1fr; gap: 1rem; }
   .chat-shell aside, .chat-main { display: flex; flex-direction: column; gap: .75rem; min-width: 0; padding: 1rem; border: 1px solid var(--tina-border); border-radius: 12px; background: var(--tina-surface-tint); }
@@ -953,9 +897,21 @@
     letter-spacing: -0.01em;
   }
 
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+  }
+
+  .diagnostics-title {
+    margin: 0.5rem 0 0.8rem;
+    font-size: 1.05rem;
+    color: var(--tina-title);
+  }
+
   .pill {
     padding: 0.4rem 0.85rem;
-    border: 1px solid #ffd6e4;
+    border: 1px solid var(--tina-border-strong);
     border-radius: var(--tina-radius-pill);
     background: var(--tina-surface-tint);
     color: var(--tina-text-pink);
@@ -964,27 +920,8 @@
     white-space: nowrap;
   }
 
-  .intro {
-    display: flex;
-    align-items: center;
-    gap: 1.5rem;
-    padding: 1.4rem 1.3rem 1.4rem 1.4rem;
-    margin-bottom: 1.25rem;
-    border: 1px solid var(--tina-border);
-    border-left: 3px solid var(--tina-pink-soft);
-    border-radius: var(--tina-radius-lg);
-    background: var(--tina-gradient-soft);
-  }
 
-  .intro-text {
-    flex: 1 1 auto;
-  }
 
-  .intro p {
-    margin: 0;
-    line-height: 1.65;
-    color: var(--tina-text-muted);
-  }
 
   .error {
     margin-top: 0.75rem !important;
@@ -992,75 +929,16 @@
     font-weight: 600;
   }
 
-  .mascot {
-    flex: none;
-    width: 7.5rem;
-    height: auto;
-    display: block;
-    filter: drop-shadow(0 14px 18px rgba(208, 115, 146, 0.28));
-    animation: tina-float 6s ease-in-out infinite;
-  }
 
-  @keyframes tina-float {
-    0%,
-    100% {
-      transform: translateY(0);
-    }
-    50% {
-      transform: translateY(-7px);
-    }
-  }
 
-  @media (prefers-reduced-motion: reduce) {
-    .mascot {
-      animation: none;
-    }
-  }
 
-  .owner-onboarding {
-    margin-bottom: 1.25rem;
-  }
 
-  .owner-onboarding p {
-    color: var(--tina-text-muted);
-  }
 
-  .owner-form {
-    display: flex;
-    flex-direction: column;
-    gap: 0.65rem;
-    max-width: 420px;
-  }
 
-  .owner-form label {
-    font-weight: 600;
-  }
 
-  .owner-form input {
-    padding: 0.75rem;
-    border: 1px solid var(--tina-border);
-    border-radius: 8px;
-    background: white;
-    color: var(--tina-text);
-  }
 
-  .owner-form button {
-    padding: 0.75rem;
-    border: none;
-    border-radius: 8px;
-    background: #ee6495;
-    color: white;
-    cursor: pointer;
-    font-weight: 700;
-  }
 
-  .owner-form button:disabled {
-    opacity: 0.6;
-  }
 
-  .owner-warning {
-    font-size: 0.85rem;
-  }
 
   .grid {
     display: grid;
@@ -1079,7 +957,7 @@
     font-family: var(--tina-font-mono);
     font-size: 0.82rem;
     word-break: break-all;
-    color: #c2416f;
+    color: var(--tina-text-pink);
   }
 
   .detail {
@@ -1090,7 +968,7 @@
   }
 
   .detail strong {
-    color: #a9788a;
+    color: var(--tina-text-soft);
     font-weight: 600;
   }
 
@@ -1106,18 +984,5 @@
     font-size: 0.85em;
   }
 
-  footer {
-    margin-top: 2rem;
-    padding-top: 1rem;
-    border-top: 1px solid #ffe8f0;
-    color: var(--tina-text-soft);
-    font-size: 0.82rem;
-    line-height: 1.6;
-  }
 
-  @media (max-width: 640px) {
-    .mascot {
-      width: 5.5rem;
-    }
-  }
 </style>

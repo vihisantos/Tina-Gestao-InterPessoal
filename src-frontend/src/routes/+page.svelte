@@ -7,7 +7,6 @@
   import Card from '$lib/components/Card.svelte';
   import ChatHistory from '$lib/components/ChatHistory.svelte';
   import ChatComposer from '$lib/components/ChatComposer.svelte';
-  import Logo from '$lib/components/Logo.svelte';
   import PersonnelDirectory from '$lib/components/PersonnelDirectory.svelte';
   import DepartmentProposal from '$lib/components/DepartmentProposal.svelte';
   import OrganizationDirectory from '$lib/components/OrganizationDirectory.svelte';
@@ -102,7 +101,8 @@
 
   // Estado forçado do shell só em desenvolvimento (vite dev), para
   // screenshot visual conferido com dados de exemplo:
-  // ?shell=inicio|conversa. Nunca entra no build de produção.
+  // ?shell=inicio|conversa|plano (plano = conversa com plano longo de
+  // exemplo na área de decisão rolável). Nunca entra no build de produção.
   const shellPreviewMode = import.meta.env.DEV
     ? new URLSearchParams(window.location.search).get('shell')
     : null;
@@ -125,7 +125,7 @@
       { id: 'preview-5', title: 'Pendências da equipe desta semana', created_at: '' },
       { id: 'preview-6', title: 'Resumo da caixa de entrada de hoje', created_at: '' }
     ];
-    if (shellPreviewMode === 'conversa') {
+    if (shellPreviewMode === 'conversa' || shellPreviewMode === 'plano') {
       selected = 'preview-1';
       messages = [
         {
@@ -604,8 +604,15 @@
     });
 
     sidebarOpen = window.innerWidth > 760;
-    if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa') {
+    if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa' || shellPreviewMode === 'plano') {
       applyShellPreview();
+      if (shellPreviewMode === 'plano') {
+        // Screenshot do plano longo já rolado até os botões de decisão.
+        requestAnimationFrame(() => {
+          const area = document.querySelector('.decision-scroll');
+          if (area) area.scrollTop = area.scrollHeight;
+        });
+      }
       return () => {
         disposed = true;
         unlisten?.();
@@ -653,7 +660,7 @@
   {#if sidebarOpen}
     <button class="backdrop" type="button" aria-label="Fechar menu" onclick={() => (sidebarOpen = false)}></button>
   {/if}
-  <aside class="sidebar" aria-label="Navegação e conversas">
+  <aside class="sidebar" aria-label="Navegação e conversas" inert={!sidebarOpen}>
     <div class="sidebar-brand">
       <img class="brand-mascot" src="/tina.png" alt="" aria-hidden="true" />
       <div class="brand-text">
@@ -798,9 +805,35 @@
           {#key selected}
             <ChatHistory {messages} {partial} loading={chatLoading} {generating} {cancelling} greeting={initialGreeting} />
           {/key}
-          {#if selected && !shellPreviewMode}
-            <ToolPlanCard sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} />
-            <DepartmentProposal sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} />
+          {#if shellPreviewMode === 'plano'}
+            <!-- Plano longo só de exemplo (vite dev) para conferir a área
+                 de decisão rolável com os botões alcançáveis. -->
+            <div class="decision-scroll">
+              <Card title="Plano de ações da Tina">
+                {#snippet badge()}<Badge tone="ok">Aguardando autorização</Badge>{/snippet}
+                <p style="margin: 0 0 .4rem">14 ação(ões) em sequência · até 20 chamadas · até 6 rodadas · estimativa de 12000 tokens.</p>
+                <ol style="margin: .6rem 0; padding-left: 1.25rem; display: grid; gap: .55rem">
+                  {#each Array.from({ length: 14 }, (_, i) => i) as step (step)}
+                    <li style="padding: .45rem .6rem; border: 1px solid var(--tina-border); border-radius: var(--tina-radius-pill); background: var(--tina-surface-tint)">
+                      <p style="margin: 0"><strong>{step + 1}. Criar tarefa de exemplo {step + 1}</strong> <span style="color: var(--tina-text-muted); font-size: .78rem">pendente</span></p>
+                      <p style="margin: .2rem 0 0; font-size: .84rem">Efeito de exemplo da etapa {step + 1}: registro criado no banco local somente após a sua autorização, sem repetir etapas já concluídas.</p>
+                    </li>
+                  {/each}
+                </ol>
+                <p style="color: var(--tina-text-muted); font-size: .82rem">Nenhuma ação será executada antes da sua autorização. Etapas já concluídas nunca são repetidas; falhas parciais não desfazem efeitos gravados.</p>
+                <div style="display: flex; flex-wrap: wrap; gap: .5rem">
+                  <Button>Aprovar e executar</Button>
+                  <Button variant="secondary">Recusar</Button>
+                  <Button variant="secondary">Cancelar</Button>
+                  <Button variant="secondary">Substituir explicitamente</Button>
+                </div>
+              </Card>
+            </div>
+          {:else if selected && !shellPreviewMode}
+            <!-- Cartões de decisão com teto de altura e rolagem própria:
+                 plano/proposta longa nunca empurra os botões nem o
+                 composer para fora da tela. -->
+            <div class="decision-scroll"><ToolPlanCard sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} /><DepartmentProposal sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} /></div>
           {/if}
           {@render chatAlerts()}
           {@render keyForm()}
@@ -1197,7 +1230,18 @@
     padding: .25rem 1.25rem 0;
     display: flex; flex-direction: column; gap: .75rem;
   }
-  .composer-wrap { padding-bottom: .8rem; display: flex; flex-direction: column; gap: .3rem; }
+  /* Decisão (plano/proposta) rola na própria área com teto de altura;
+     o histórico encolhe e o composer fica sempre visível no rodapé. */
+  .decision-scroll {
+    flex: 0 1 auto; min-height: 0;
+    max-height: min(45dvh, 34rem);
+    overflow-y: auto; scrollbar-width: thin;
+    display: flex; flex-direction: column; gap: .75rem;
+    padding-right: .15rem;
+  }
+  .decision-scroll:empty { display: none; }
+  .decision-scroll > :global(*) { flex: none; }
+  .composer-wrap { flex: none; padding-bottom: .8rem; display: flex; flex-direction: column; gap: .3rem; }
   .local-note { margin: 0; text-align: center; color: var(--tina-text-soft); font-size: .78rem; }
   .key-form {
     width: 100%; display: flex; flex-direction: column; gap: .5rem;
@@ -1260,8 +1304,13 @@
       transition: transform .22s ease;
       box-shadow: var(--tina-shadow-card-hover);
     }
-    .shell:not(.sidebar-open) .sidebar { display: flex; }
-    .shell.sidebar-open .sidebar { transform: translateX(0); }
+    /* Fechada: fora da tela, invisível para AT e sem foco (inert no aside);
+       visibility só some depois da transição de saída. */
+    .shell:not(.sidebar-open) .sidebar {
+      display: flex; visibility: hidden;
+      transition: transform .22s ease, visibility 0s linear .22s;
+    }
+    .shell.sidebar-open .sidebar { transform: translateX(0); visibility: visible; }
     .shell.sidebar-open .menu-btn { display: grid; }
     .backdrop {
       display: block; position: fixed; z-index: 39; inset: 0;
@@ -1279,7 +1328,7 @@
     .view-pane { padding: .5rem 1rem 2.5rem; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .sidebar { transition: none; }
+    .sidebar, .shell:not(.sidebar-open) .sidebar { transition: none; }
   }
 </style>
 

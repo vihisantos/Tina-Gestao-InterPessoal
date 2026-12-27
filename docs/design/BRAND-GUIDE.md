@@ -306,7 +306,12 @@ aparecer em uma segunda tela, ele deve virar componente antes de ser copiado.
   mascotinha ao lado, título com renomear em ícone, pendências em barrinha
   fina e composer fixo embaixo.
 - **Bloquear visível no topo** sempre; no mobile a sidebar fica escondida
-  atrás do botão de menu e Bloquear vira só o cadeado.
+  atrás do botão de menu e Bloquear vira só o cadeado. Fechada, a sidebar
+  sai também do Tab e da tecnologia assistiva (`inert` + `visibility`).
+- **Cartões de decisão** (plano de ações e proposta) ficam entre o histórico
+  e o composer numa área com teto de altura e rolagem própria: plano ou
+  proposta longa nunca empurra os botões de aprovar/recusar nem o composer
+  para fora da tela.
 - Referência apenas de layout; nenhuma marca ou asset de terceiros entra.
 
 ---

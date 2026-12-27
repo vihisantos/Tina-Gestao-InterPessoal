@@ -46,6 +46,33 @@ export function resolveGateModeSync(
   return target === currentMode ? null : target;
 }
 
+/**
+ * O que o portão mostra enquanto não tem o status da conta: `loading`
+ * enquanto a primeira leitura está em curso e `status-error` quando ela
+ * falhou (há aviso de erro para mostrar, com tentar de novo). Sem isso,
+ * uma falha ao ler o status virava "Acordando a Tina…" para sempre.
+ */
+export function gateStatusView(
+  status: OwnerStatus | null,
+  entryNotice: string | null | undefined
+): 'loading' | 'status-error' | 'ready' {
+  if (status !== null) return 'ready';
+  return entryNotice?.trim() ? 'status-error' : 'loading';
+}
+
+/**
+ * Aviso de tentativas restantes a partir do `attemptsRemaining` que o
+ * backend devolve no erro, sem presumir qual é o limite configurado:
+ * mostra sempre que ainda resta tentativa, seja o teto 3, 5 ou outro.
+ * `null` (backend não informou) e zero (bloqueio, tratado à parte) não
+ * geram aviso.
+ */
+export function attemptsRemainingNotice(attemptsRemaining: number | null): string | null {
+  if (attemptsRemaining === null || attemptsRemaining <= 0) return null;
+  const noun = attemptsRemaining === 1 ? 'tentativa' : 'tentativas';
+  return `Você ainda tem ${attemptsRemaining} ${noun} antes de uma pausa.`;
+}
+
 /** Status vazio para estados de erro de verificação de sessão. */
 export function emptyOwnerStatus(configured = true): OwnerStatus {
   return {
@@ -90,17 +117,27 @@ export type PasswordRequirement = {
   required: boolean;
 };
 
+/**
+ * Caracteres da senha contados por code points, igual ao `chars()` do
+ * backend. `password.length` conta unidades UTF-16 e infla a conta de
+ * senhas com emoji e outros caracteres fora do BMP.
+ */
+export function passwordCharacterCount(password: string): number {
+  return [...password].length;
+}
+
 /** Requisitos vivos da senha nova. O backend exige 12 a 256 caracteres. */
 export function passwordRequirements(password: string, confirmation: string): PasswordRequirement[] {
+  const count = passwordCharacterCount(password);
   return [
     {
-      label: 'Pelo menos 12 caracteres',
-      met: password.length >= 12,
+      label: 'Entre 12 e 256 caracteres',
+      met: count >= 12 && count <= 256,
       required: true
     },
     {
       label: 'Confirmação igual à senha',
-      met: password.length > 0 && password === confirmation,
+      met: count > 0 && password === confirmation,
       required: true
     },
     {
@@ -110,7 +147,7 @@ export function passwordRequirements(password: string, confirmation: string): Pa
     },
     {
       label: 'Um símbolo ou frase longa (16+ caracteres)',
-      met: /[^a-zA-ZÀ-ÿ0-9\s]/.test(password) || password.length >= 16,
+      met: /[^a-zA-ZÀ-ÿ0-9\s]/.test(password) || count >= 16,
       required: false
     }
   ];
@@ -126,9 +163,10 @@ export type PasswordStrength = { score: number; label: string };
 
 /** Força indicativa (0 a 4), só orientação visual. */
 export function passwordStrength(password: string): PasswordStrength {
+  const count = passwordCharacterCount(password);
   let score = 0;
-  if (password.length >= 12) score += 1;
-  if (password.length >= 16) score += 1;
+  if (count >= 12) score += 1;
+  if (count >= 16) score += 1;
   if (/[a-zÀ-ÿ]/.test(password) && /[A-ZÀ-Þ]/.test(password)) score += 1;
   if (/\d/.test(password) && /[^a-zA-ZÀ-ÿ0-9\s]/.test(password)) score += 1;
   const labels = ['muito fraca', 'fraca', 'boa', 'forte', 'muito forte'];

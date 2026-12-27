@@ -8,7 +8,11 @@
     autocomplete = 'current-password',
     disabled = false,
     autofocus = false,
-    maxlength = 256
+    // O limite da senha é 256 caracteres (code points) no backend, mas o
+    // maxlength do HTML conta unidades UTF-16: 512 garante que uma senha
+    // válida de 256 caracteres, mesmo só com emoji, caiba no campo. Quem
+    // barra o excesso é a regra de requisitos, contada por code points.
+    maxlength = 512
   }: {
     id: string;
     label: string;

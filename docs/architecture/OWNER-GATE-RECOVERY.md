@@ -43,6 +43,12 @@ travas do aplicativo e protegem a chave do cofre, não o arquivo do banco.
    derivada da senha, kit e a entrada do cofre; os dados são preservados
    porque hoje o banco não é cifrado. **Quando houver criptografia em
    repouso, reset sem a chave significará perda dos dados cifrados.**
+   O backup (`tina-backup-antes-do-reset-*.db`, ao lado do banco) é uma
+   cópia completa e sensível: contém os dados e a conta antiga, com hash
+   da senha, hash do kit e cópias cifradas. A tela de conclusão mostra o
+   caminho e orienta proteger o arquivo e apagá-lo depois de criar a
+   conta nova e conferir os dados; ele não deve ficar esquecido no
+   computador nem ser compartilhado.
 5. **Ajustes** (app desbloqueado): trocar senha com a senha atual,
    gerar/regenerar a chave de recuperação e bloquear a sessão. Contas
    anteriores ao kit geram a primeira chave aqui.
@@ -58,4 +64,19 @@ append-only), sem nenhum segredo.
 (`code`, `message`, `attemptsRemaining`, `lockedUntil`) com mensagem
 humana em pt-BR. `owner_status` expõe `lockedUntil`,
 `attemptsRemaining`, `recoveryConfigured` e o bloqueio do kit, sem
-expor segredo.
+expor segredo. Se a leitura do status falhar, o portão mostra a falha
+com botão de tentar de novo, em vez de ficar na tela de abertura.
+
+Códigos estáveis (`code`):
+
+- `not_configured`: ainda não há conta nesta instalação.
+- `wrong_password`: senha incorreta (conta no rate-limit do login).
+- `locked`: bloqueio vigente por tentativas seguidas, com `lockedUntil`.
+- `wrong_recovery_key`: chave de recuperação incorreta (rate-limit próprio).
+- `recovery_not_configured`: conta anterior ao kit, sem chave gerada.
+- `weak_password`: senha nova fora de 12 a 256 caracteres.
+- `same_password`: senha nova igual à atual na troca de senha.
+- `locked_session`: troca de senha ou regeneração da chave pedidas sem
+  sessão desbloqueada.
+- `vault_unavailable`: cofre do Windows indisponível.
+- `internal`: falha interna, sem detalhe exposto.

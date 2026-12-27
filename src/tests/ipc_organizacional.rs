@@ -494,6 +494,51 @@ fn ipc_message_menores_auditoria_196() {
     }
 }
 
+#[test]
+fn ipc_message_menores_auditoria_199() {
+    // M1: subdelimitadores válidos no userinfo (`,`, `'`, `(`)
+    // não encerram mais a autoridade da forma sem esquema, e
+    // M2: host vazio após o `@` também genericiza, pois a
+    // credencial fica visível do mesmo jeito. A forma com
+    // esquema e host vazio já barrava e fica travada aqui.
+    for contaminada in [
+        "veja //usuario:senha,extra@exemplo.com/ajuda",
+        "veja //usuario:senha'extra@exemplo.com/ajuda",
+        "veja //usuario:senha(extra@exemplo.com/ajuda",
+        "veja //usuario%3asenha,extra@exemplo.com/ajuda",
+        "veja //usuario:senha@",
+        "veja //usuario:senha@/ajuda",
+        "veja https://usuario:senha@/ajuda",
+    ] {
+        for msg in [
+            TinaError::Other(contaminada.into()).ipc_message("chat"),
+            TinaError::Validation(contaminada.into()).ipc_message("chat"),
+        ] {
+            assert_eq!(
+                msg, "Não foi possível concluir a operação de chat. Tente novamente.",
+                "{contaminada}"
+            );
+            assert!(!msg.contains("senha"), "{msg}");
+        }
+    }
+
+    // Sem falso positivo novo: vírgula de prosa (seguida de
+    // espaço), link entre parênteses ou aspas simples, horário
+    // e contato com dois-pontos e arroba separados do `//` por
+    // espaço atravessam como estão.
+    for legitima in [
+        "veja //exemplo.com, confirmar depois",
+        "veja //exemplo.com/ajuda, confirmar depois",
+        "veja (//exemplo.com:8080/ajuda) para detalhes",
+        "veja '//exemplo.com/ajuda' para detalhes",
+        "reunião às 10:30, confirmar // presença",
+        "contato: fulano@exemplo.com // confirmar depois",
+    ] {
+        let msg = TinaError::Other(legitima.into()).ipc_message("chat");
+        assert_eq!(msg, legitima);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Caminho dos comandos organizacionais (TinaApp)
 // ---------------------------------------------------------------------------

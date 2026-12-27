@@ -59,7 +59,10 @@ pub struct OwnerAccountStatus {
 pub struct OwnerAuthError {
     /// Código estável para a interface: `not_configured`, `wrong_password`,
     /// `locked`, `wrong_recovery_key`, `recovery_not_configured`,
-    /// `vault_unavailable` ou `internal`.
+    /// `weak_password` (senha nova fora de 12 a 256 caracteres),
+    /// `same_password` (senha nova igual à atual na troca),
+    /// `locked_session` (troca de senha ou regeneração da chave sem sessão
+    /// desbloqueada), `vault_unavailable` ou `internal`.
     pub code: String,
     /// Mensagem humana em pt-BR pronta para exibição.
     pub message: String,

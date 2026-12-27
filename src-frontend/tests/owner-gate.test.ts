@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  attemptsRemainingNotice,
+  emptyOwnerStatus,
   formatCountdown,
+  gateStatusView,
   parseOwnerAuthError,
+  passwordCharacterCount,
   passwordReady,
   passwordRequirements,
   passwordStrength,
@@ -36,6 +40,31 @@ describe('tela de portão: sincronização com o status (primeiro acesso)', () =
   });
 });
 
+describe('tela de portão: status e tentativas restantes', () => {
+  it('falha ao ler o status vira erro com tentar de novo, não abertura eterna', () => {
+    expect(gateStatusView(null, null)).toBe('loading');
+    expect(gateStatusView(null, '')).toBe('loading');
+    expect(gateStatusView(null, 'banco indisponível')).toBe('status-error');
+    expect(gateStatusView(emptyOwnerStatus(), 'banco indisponível')).toBe('ready');
+  });
+
+  it('aviso de tentativas usa o restante do backend sem presumir teto de 5', () => {
+    // Limite configurado maior que 5: o aviso aparece já nas primeiras falhas.
+    expect(attemptsRemainingNotice(9)).toBe(
+      'Você ainda tem 9 tentativas antes de uma pausa.'
+    );
+    expect(attemptsRemainingNotice(4)).toBe(
+      'Você ainda tem 4 tentativas antes de uma pausa.'
+    );
+    expect(attemptsRemainingNotice(1)).toBe(
+      'Você ainda tem 1 tentativa antes de uma pausa.'
+    );
+    // Zero é bloqueio (contagem regressiva à parte); null é "não informado".
+    expect(attemptsRemainingNotice(0)).toBeNull();
+    expect(attemptsRemainingNotice(null)).toBeNull();
+  });
+});
+
 describe('tela de portão: senha nova', () => {
   it('exige 12+ caracteres e confirmação igual, resto é recomendação', () => {
     expect(passwordReady('curta', 'curta')).toBe(false);
@@ -43,6 +72,21 @@ describe('tela de portão: senha nova', () => {
     expect(passwordReady('uma frase longa e boa', 'uma frase longa e boa')).toBe(true);
     const requirements = passwordRequirements('uma frase longa e boa', 'uma frase longa e boa');
     expect(requirements.filter((r) => r.required).every((r) => r.met)).toBe(true);
+  });
+
+  it('conta caracteres por code points, igual ao backend', () => {
+    // Cada emoji fora do BMP ocupa 2 unidades UTF-16, mas é 1 caractere.
+    const emojis = '😀'.repeat(11);
+    expect(emojis.length).toBe(22);
+    expect(passwordCharacterCount(emojis)).toBe(11);
+    // 11 emoji não bastam (backend exige 12); 12 bastam.
+    expect(passwordReady(emojis, emojis)).toBe(false);
+    expect(passwordReady('😀'.repeat(12), '😀'.repeat(12))).toBe(true);
+    // Teto de 256 caracteres também é por code points.
+    expect(passwordReady('a'.repeat(256), 'a'.repeat(256))).toBe(true);
+    expect(passwordReady('😀'.repeat(257), '😀'.repeat(257))).toBe(false);
+    // 12 emoji contam 12 caracteres (não 24): só o ponto do tamanho mínimo.
+    expect(passwordStrength('😀'.repeat(12)).score).toBe(1);
   });
 
   it('força cresce com tamanho e mistura', () => {

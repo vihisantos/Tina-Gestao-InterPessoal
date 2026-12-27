@@ -6,7 +6,9 @@
   import PasswordField from './PasswordField.svelte';
   import RecoveryKeyCard from './RecoveryKeyCard.svelte';
   import {
+    attemptsRemainingNotice,
     formatCountdown,
+    gateStatusView,
     parseOwnerAuthError,
     passwordReady,
     passwordRequirements,
@@ -75,7 +77,23 @@
       nowMs
     )
   );
-  const attemptsLeft = $derived(error?.attemptsRemaining ?? status?.attemptsRemaining ?? null);
+  // Tentativas restantes vêm do erro que o backend devolveu, sem presumir
+  // o limite configurado (não é sempre 5).
+  const attemptsNotice = $derived(
+    error ? attemptsRemainingNotice(error.attemptsRemaining) : null
+  );
+  const statusView = $derived(gateStatusView(status, entryNotice));
+  let retryingStatus = $state(false);
+
+  async function retryStatus() {
+    if (retryingStatus) return;
+    retryingStatus = true;
+    try {
+      await refreshStatus();
+    } finally {
+      retryingStatus = false;
+    }
+  }
   const requirements = $derived(passwordRequirements(newPassword, confirmPassword));
   const strength = $derived(passwordStrength(newPassword));
   const greeting = $derived(
@@ -253,7 +271,22 @@
   <section class="card" aria-label="Entrada da Tina">
     <img class="mascot" src="/tina.png" alt="" aria-hidden="true" />
 
-    {#if status === null && !preview}
+    {#if status === null && !preview && statusView === 'status-error'}
+      <h1>Não consegui abrir sua casa</h1>
+      <p class="subtitle">
+        Não deu para ler o estado da sua conta neste computador. Seus dados continuam aqui,
+        nada foi apagado. Tente de novo; se continuar assim, feche e abra a Tina outra vez.
+      </p>
+      <p class="error" role="alert">{entryNotice}</p>
+      <button
+        class="primary retry"
+        type="button"
+        disabled={retryingStatus}
+        onclick={() => void retryStatus()}
+      >
+        {retryingStatus ? 'Tentando…' : 'Tentar de novo'}
+      </button>
+    {:else if status === null && !preview}
       <h1>Acordando a Tina…</h1>
       <p class="subtitle">Um instante, estou abrindo sua casa.</p>
     {:else if mode === 'login'}
@@ -279,10 +312,7 @@
           {:else if error}
             <p class="error" role="alert">
               {error.message}
-              {#if attemptsLeft !== null && attemptsLeft > 0 && attemptsLeft < 5}
-                Você ainda tem {attemptsLeft}
-                {attemptsLeft === 1 ? 'tentativa' : 'tentativas'} antes de uma pausa.
-              {/if}
+              {#if attemptsNotice}{attemptsNotice}{/if}
             </p>
           {/if}
           {#if notice || entryNotice}<p class="notice">{notice || entryNotice}</p>{/if}
@@ -420,11 +450,12 @@
               autocomplete="off"
               autocapitalize="characters"
               spellcheck="false"
-              placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+              placeholder="XXXX-XXXX-…-XXXX"
               required
               autofocus
               bind:value={recoveryKeyInput}
             />
+            <p class="hint">São 8 grupos de 4 caracteres, separados por hífen.</p>
           </div>
           <PasswordField
             id="gate-recover-password"
@@ -457,10 +488,7 @@
             {:else if error}
               <p class="error" role="alert">
                 {error.message}
-                {#if error.attemptsRemaining !== null && error.attemptsRemaining > 0}
-                  Você ainda tem {error.attemptsRemaining}
-                  {error.attemptsRemaining === 1 ? 'tentativa' : 'tentativas'} antes de uma pausa.
-                {/if}
+                {#if attemptsNotice}{attemptsNotice}{/if}
               </p>
             {/if}
           </div>
@@ -534,6 +562,12 @@
         Seus dados continuam aqui e o backup de segurança ficou guardado neste computador:
       </p>
       <p class="backup-path">{backupPath}</p>
+      <p class="notice">
+        Esse backup é uma cópia completa dos seus dados e da conta antiga, então trate o arquivo
+        como sensível: não compartilhe e guarde em lugar seguro. Depois de criar a conta nova e
+        conferir que está tudo no lugar, apague o backup para ele não ficar esquecido no
+        computador. Apagar o backup não afeta seus dados atuais.
+      </p>
       <p class="subtitle">
         Agora crie sua conta de novo, com uma senha nova e uma chave de recuperação nova para
         guardar bem guardada.
@@ -674,6 +708,17 @@
 
   .primary.danger {
     background: var(--tina-pink-deep);
+  }
+
+  .primary.retry {
+    margin-top: 1.2rem;
+  }
+
+  .field .hint {
+    margin: 0;
+    color: var(--tina-text-muted);
+    font-size: 0.85rem;
+    line-height: 1.5;
   }
 
   .link {

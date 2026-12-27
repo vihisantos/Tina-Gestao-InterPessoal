@@ -13,14 +13,27 @@ nomeados em "Limites conhecidos".
   trabalho") tem grafia acentuada distinta do conectivo de contraste "mas".
   A normalização preserva essa distinção com um marcador interno, para o
   adjetivo não encerrar o alcance da negação. O "mas" sem acento, sem
-  vírgula anterior e com determinante (artigo/contração, demonstrativo,
-  possessivo/quantificador), numeral da classe fechada ou "e" em pilha de
-  adjetivos como token imediatamente anterior também é lido como adjetivo
-  ("conforme suas/essas/todas/duas mas listas"). A guarda olha só esse token
-  imediato, sem varrer adjetivos intervenientes para trás.
+  vírgula anterior, também é lido como adjetivo quando o token
+  imediatamente anterior é determinante (artigo/contração, demonstrativo,
+  possessivo/quantificador), numeral ou "e" em pilha de adjetivos
+  ("conforme suas/essas/todas/duas mas listas"). Numeral inclui a classe
+  fechada por extenso, algarismo puro com indicador ordinal opcional
+  ("conforme 2 mas listas", "conforme 2ª mas listas") e ordinais além de
+  terceiro ("conforme quartas mas listas", "conforme décimas mas
+  listas"). A pilha de adjetivos sem "e" final também fecha: até dois
+  adjetivos plurais intervenientes de pelo menos quatro letras, terminados
+  em "-as", "-es" ou "-is", com um "e" opcional entre eles, ancorados em
+  determinante ou numeral, sem vírgula na janela e seguidos de substantivo
+  plural aceito pela heurística de conteúdo: pelo menos quatro letras,
+  terminado em "-s" mas não em "-os" e sem morfologia adjetival,
+  participial ou verbal ("conforme suas novas mas listas", e
+  o mesmo com "essas novas", "todas novas", "duas novas", "as novas",
+  "suas novas antigas" ou "suas novas e antigas" antes de "mas listas").
   A vírgula anterior preserva o contraste genuíno ("não as suas, mas as
-  minhas fotos", "não todas, mas algumas fotos" e "não é, mas analisa
-  imagens" continuam fechando o positivo).
+  minhas fotos", "não todas, mas algumas fotos", "não 2, mas 3 imagens" e
+  "não é, mas analisa imagens" continuam fechando o positivo), e o
+  contraste sem vírgula com verbo depois do "mas" também segue contraste
+  ("não analisa as listas mas analisa imagens").
 - **Adjetivo pré-posto em -u** ("o cru sistema de fotos"): a terminação -u
   entra na transparência adjetival da varredura de determinante, como já
   ocorria com -e/-o/-or/-el/-om/-au/-eu. O custo é o sujeito com artigo em
@@ -35,17 +48,32 @@ guardas de predicado retomado (complementos 2/3 e sonda P10), a classe
 inteira do fragmento nu sem determinante e a restauração dos sujeitos com
 artigo que hoje viram falso negativo seguro (-a, -or/-nte/-o, -ão/-el/-is,
 -om/-au/-eu e agora -u). Esses resíduos conhecidos são direção segura, com
-incerteza declarada. Resta um resíduo ambíguo nomeado: como a guarda olha
-só o token imediatamente anterior ao "mas" sem acento, sem varrer para trás,
-segue lido como contraste, como antes deste recorte, e pode encerrar o
-alcance da negação todo "mas" sem acento e sem vírgula anterior cujo token
-imediato não seja determinante, numeral da classe fechada ou "e" de pilha.
-Isso inclui o "mas" nu sem determinante ("conforme mas listas"); a pilha de
-adjetivos sem "e" depois de determinante ou numeral, em que o adjetivo
-interveniente é o token imediato ("Não, conforme suas novas mas listas de
-relatórios, analisa imagens", e o mesmo com "essas novas", "todas novas",
-"duas novas" ou "as novas" antes de "mas listas"); e o numeral fora da
-classe fechada, como algarismo ("conforme 2 mas listas") ou ordinal além de
-terceiro ("conforme quartas mas listas"). Só a grafia acentuada "más" ou o
-token imediato coberto acima desambiguam. A issue #172 segue aberta também
-para esse resíduo.
+incerteza declarada. Resta um resíduo ambíguo nomeado do "mas" sem acento:
+fora dos contextos cobertos acima, ele segue lido como contraste, como
+antes deste recorte, e pode encerrar o alcance da negação. Isso inclui o
+"mas" nu sem âncora ("conforme mas listas"); a pilha sem determinante ou
+numeral que a ancore ("conforme novas antigas mas listas"); a pilha com
+mais de dois adjetivos intervenientes ("conforme suas novas recentes
+antigas mas listas"); a pilha seguida de substantivo singular ("conforme
+suas novas mas lista"); e o numeral em forma mista alfanumérica
+("conforme 2a mas listas"). A condição da pilha é morfológica e exata, e
+o que fica fora dela segue contraste pelo mesmo motivo: adjetivo
+interveniente com menos de quatro letras ou fora das terminações
+"-as"/"-es"/"-is", como "-ns" ("conforme suas comuns mas listas") ou
+masculino plural em "-os" ("conforme seus novos mas listas"); e
+substantivo seguinte terminado em "-os", mesmo feminino plural
+("conforme suas novas mas fotos", "conforme suas novas mas relatórios"),
+com menos de quatro letras ("conforme suas novas mas pés") ou com
+morfologia adjetival, participial ou verbal que a heurística de conteúdo
+rejeita ("conforme suas novas mas analisadas listas"). Há também um custo
+nomeado, mais largo que o exemplo da pilha: todo contraste elíptico sem
+vírgula em que o "mas" cai num contexto coberto acima vira falso negativo
+seguro, com incerteza declarada. Isso inclui a pilha com substantivo no
+lugar do adjetivo interveniente ("não analisa as novas mas imagens",
+lido como "as novas más imagens"; "não analisa suas listas mas imagens")
+e o token imediato determinante ou numeral, mesmo quando o token é
+substantivo ou algarismo ("não 2 mas 3 imagens", "não quartas mas
+quintas imagens", "não analisa quartos mas imagens"); com vírgula
+anterior ou verbo depois do "mas", o contraste segue fechando o
+positivo. Só a grafia acentuada "más" ou os contextos cobertos acima
+desambiguam. A issue #172 segue aberta também para esse resíduo.

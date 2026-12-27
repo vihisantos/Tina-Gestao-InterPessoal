@@ -483,7 +483,7 @@ impl<'a> AgentModelProfileRepository<'a> {
 /// segue ambíguo e só o contexto o desambigua em
 /// `token_segments`, sempre sem vírgula anterior: determinante,
 /// numeral ou "e" de pilha como token imediatamente anterior, ou
-/// pilha curta de até dois adjetivos plurais intervenientes em
+/// pilha curta de até três adjetivos plurais intervenientes em
 /// "-as"/"-es"/"-is" (com um "e" opcional entre eles) ancorada
 /// em determinante ou numeral e seguida de substantivo plural
 /// aceito pela heurística de conteúdo (pelo menos quatro
@@ -491,7 +491,7 @@ impl<'a> AgentModelProfileRepository<'a> {
 /// a classe fechada, algarismo puro (com indicador ordinal
 /// opcional) e ordinais além de terceiro. Fora desse contexto
 /// vale o contraste, e o resíduo (ex.: "conforme mas listas"
-/// nu, sem âncora; pilha com mais de dois adjetivos
+/// nu, sem âncora; pilha com mais de três adjetivos
 /// intervenientes ou sem âncora; interveniente fora de
 /// "-as"/"-es"/"-is", como "suas comuns mas listas";
 /// substantivo seguinte em "-os", como "suas novas mas fotos";
@@ -1251,8 +1251,9 @@ fn is_plural_adjective_token(token: &str) -> bool {
 /// O "mas" sem acento fecha uma pilha curta de adjetivos sem
 /// "e" final ("conforme suas novas mas listas", resíduo
 /// nomeado na reauditoria 2 da PR #192)? Varre para trás no
-/// máximo dois adjetivos plurais intervenientes, com um "e"
-/// opcional entre eles ("suas novas e antigas mas listas"),
+/// máximo três adjetivos plurais intervenientes, com um "e"
+/// opcional entre eles ("suas novas e antigas mas listas",
+/// "suas novas recentes e antigas mas listas"),
 /// até uma âncora determinante ou numeral, sem vírgula antes
 /// de nenhum interveniente nem do "mas", e exige substantivo
 /// plural aceito pela heurística de conteúdo logo depois do
@@ -1262,7 +1263,8 @@ fn is_plural_adjective_token(token: &str) -> bool {
 /// letras, terminado em "-s" mas não em "-os" e aprovado por
 /// `is_content_noun` (sem morfologia adjetival, participial ou
 /// verbal). Sem âncora ("conforme mas listas" nu, "conforme
-/// novas antigas mas listas"), com mais de dois intervenientes,
+/// novas antigas mas listas"), com mais de três intervenientes
+/// ("conforme suas novas recentes antigas atuais mas listas"),
 /// com interveniente fora de "-as"/"-es"/"-is" ("suas comuns
 /// mas listas"), com substantivo singular depois ou com
 /// substantivo seguinte em "-os" mesmo feminino plural ("suas
@@ -1296,9 +1298,9 @@ fn mas_is_adjective_in_pile(
     let mut index = tokens.len();
     let mut intervening = 0;
     let mut skipped_conjunction = false;
-    while index > 0 && intervening < 2 {
+    while index > 0 && intervening < 3 {
         let previous = tokens[index - 1].as_str();
-        if previous == "e" && intervening == 1 && !skipped_conjunction {
+        if previous == "e" && (1..=2).contains(&intervening) && !skipped_conjunction {
             // "e" só entre dois adjetivos da pilha, nunca como
             // âncora da varredura nem colado no "mas" (esse caso
             // já é a regra do token imediato).
@@ -1429,7 +1431,7 @@ fn token_segments(normalized: &str) -> Vec<TokenSegment> {
             // novas mas listas") fecha pela varredura curta de
             // `mas_is_adjective_in_pile`. Fora desses contextos
             // (ex.: "conforme mas listas" nu, sem âncora; pilha
-            // com mais de dois adjetivos intervenientes;
+            // com mais de três adjetivos intervenientes;
             // interveniente fora de "-as"/"-es"/"-is", como
             // "suas comuns mas listas"; substantivo seguinte em
             // "-os", como "suas novas mas fotos") o "mas" segue
@@ -4516,6 +4518,10 @@ mod recommendation_tests {
             "Não, conforme as novas mas listas de relatórios, analisa imagens",
             "Não, conforme suas novas antigas mas listas de relatórios, analisa imagens",
             "Não, conforme suas novas e antigas mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas recentes antigas mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas recentes e antigas mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas e recentes antigas mas listas de relatórios, analisa imagens",
+            "Não, conforme duas novas recentes antigas mas listas de relatórios, analisa imagens",
             "Não, conforme suas recentes mas listas de relatórios, analisa imagens",
             "Não, conforme 2 mas listas de relatórios, analisa imagens",
             "Não, conforme 2ª mas listas de relatórios, analisa imagens",
@@ -4568,8 +4574,9 @@ mod recommendation_tests {
         // ("não analisa as listas mas analisa imagens"), a
         // vírgula anterior preserva o elíptico com algarismo e
         // ordinal, e o resíduo delimitado segue contraste
-        // ("conforme mas listas" nu, sem âncora; pilha com três
-        // adjetivos intervenientes; substantivo singular depois
+        // ("conforme mas listas" nu, sem âncora; pilha com quatro
+        // adjetivos intervenientes, acima do teto de três da
+        // pilha; substantivo singular depois
         // do "mas" da pilha). B1 da auditoria da PR #202: a
         // condição morfológica exata da pilha deixa fora, como
         // resíduo nomeado da #172, substantivo seguinte em "-os"
@@ -4596,7 +4603,7 @@ mod recommendation_tests {
             "Não 2, mas 3 imagens",
             "Não quartas, mas quintas imagens",
             "Não, conforme mas listas de relatórios, analisa imagens",
-            "Não, conforme suas novas recentes antigas mas listas de relatórios, analisa imagens",
+            "Não, conforme suas novas recentes antigas atuais mas listas de relatórios, analisa imagens",
             "Não, conforme suas novas mas lista de relatórios, analisa imagens",
             "Não, conforme suas novas mas fotos de relatórios, analisa imagens",
             "Não, conforme suas novas mas relatórios de imagens, analisa imagens",
@@ -4630,7 +4637,9 @@ mod recommendation_tests {
         // token imediato determinante ou numeral, mesmo
         // substantivo ou algarismo ("não 2 mas 3 imagens", "não
         // quartas mas quintas imagens", "não analisa quartos
-        // mas imagens"), leem o "mas" como adjetivo e viram
+        // mas imagens") e a pilha de três intervenientes
+        // ("não analisa as novas recentes antigas mas imagens"),
+        // leem o "mas" como adjetivo e viram
         // falso negativo seguro: tier padrão, incerteza
         // declarada e nenhum sinal visual afirmado. Com vírgula
         // anterior o contraste segue fechando o positivo, como
@@ -4641,6 +4650,7 @@ mod recommendation_tests {
             "Não 2 mas 3 imagens",
             "Não quartas mas quintas imagens",
             "Não analisa quartos mas imagens",
+            "Não analisa as novas recentes antigas mas imagens",
         ] {
             let recommendation =
                 recommend_agent_model(&signals(2, 1, None, Some(responsibilities), &[]));

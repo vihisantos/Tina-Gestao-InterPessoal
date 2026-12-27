@@ -20,7 +20,7 @@ nomeados em "Limites conhecidos".
   fechada por extenso, algarismo puro com indicador ordinal opcional
   ("conforme 2 mas listas", "conforme 2ª mas listas") e ordinais além de
   terceiro ("conforme quartas mas listas", "conforme décimas mas
-  listas"). A pilha de adjetivos sem "e" final também fecha: até dois
+  listas"). A pilha de adjetivos sem "e" final também fecha: até três
   adjetivos plurais intervenientes de pelo menos quatro letras, terminados
   em "-as", "-es" ou "-is", com um "e" opcional entre eles, ancorados em
   determinante ou numeral, sem vírgula na janela e seguidos de substantivo
@@ -28,7 +28,9 @@ nomeados em "Limites conhecidos".
   terminado em "-s" mas não em "-os" e sem morfologia adjetival,
   participial ou verbal ("conforme suas novas mas listas", e
   o mesmo com "essas novas", "todas novas", "duas novas", "as novas",
-  "suas novas antigas" ou "suas novas e antigas" antes de "mas listas").
+  "suas novas antigas", "suas novas e antigas" ou "suas novas
+  recentes antigas" (com um "e" opcional entre os três) antes de
+  "mas listas").
   A vírgula anterior preserva o contraste genuíno ("não as suas, mas as
   minhas fotos", "não todas, mas algumas fotos", "não 2, mas 3 imagens" e
   "não é, mas analisa imagens" continuam fechando o positivo), e o
@@ -53,8 +55,8 @@ fora dos contextos cobertos acima, ele segue lido como contraste, como
 antes deste recorte, e pode encerrar o alcance da negação. Isso inclui o
 "mas" nu sem âncora ("conforme mas listas"); a pilha sem determinante ou
 numeral que a ancore ("conforme novas antigas mas listas"); a pilha com
-mais de dois adjetivos intervenientes ("conforme suas novas recentes
-antigas mas listas"); a pilha seguida de substantivo singular ("conforme
+mais de três adjetivos intervenientes ("conforme suas novas recentes
+antigas atuais mas listas"); a pilha seguida de substantivo singular ("conforme
 suas novas mas lista"); e o numeral em forma mista alfanumérica
 ("conforme 2a mas listas"). A condição da pilha é morfológica e exata, e
 o que fica fora dela segue contraste pelo mesmo motivo: adjetivo
@@ -70,7 +72,8 @@ nomeado, mais largo que o exemplo da pilha: todo contraste elíptico sem
 vírgula em que o "mas" cai num contexto coberto acima vira falso negativo
 seguro, com incerteza declarada. Isso inclui a pilha com substantivo no
 lugar do adjetivo interveniente ("não analisa as novas mas imagens",
-lido como "as novas más imagens"; "não analisa suas listas mas imagens")
+lido como "as novas más imagens"; "não analisa suas listas mas imagens";
+"não analisa as novas recentes antigas mas imagens")
 e o token imediato determinante ou numeral, mesmo quando o token é
 substantivo ou algarismo ("não 2 mas 3 imagens", "não quartas mas
 quintas imagens", "não analisa quartos mas imagens"); com vírgula

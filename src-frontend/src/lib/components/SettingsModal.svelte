@@ -146,7 +146,7 @@
     if (event.key === 'Tab' && dialogEl) {
       const focusable = Array.from(
         dialogEl.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), input:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'
+          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])'
         )
       ).filter((el) => el.offsetParent !== null);
       if (focusable.length === 0) return;
@@ -647,6 +647,9 @@
 
   /* Cards existentes (conta, diagnóstico) entram no mesmo vidro. */
   .content :global(.card) {
+    /* Sem flex:none o card encolhe abaixo do conteúdo (min-height: 0
+       tira o piso) e o formulário da chave vaza sobre o card seguinte. */
+    flex: none;
     min-height: 0;
     border-radius: 1.15rem;
     border-color: color-mix(in srgb, var(--tina-surface) 72%, transparent);

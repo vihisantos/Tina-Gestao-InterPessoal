@@ -17,6 +17,7 @@
   import PendingSummary from '$lib/components/PendingSummary.svelte';
   import OwnerGate from '$lib/components/OwnerGate.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
+  import NvidiaKeySettings from '$lib/components/NvidiaKeySettings.svelte';
   import {
     isSettingsSectionId,
     type SettingsNavigateTarget,
@@ -1050,6 +1051,9 @@
     {/if}
   </div>
 </main>
+{#snippet nvidiaKey()}
+  <NvidiaKeySettings onChanged={(configured) => (hasKey = configured)} />
+{/snippet}
 <SettingsModal
   open={settingsOpen}
   onClose={() => (settingsOpen = false)}
@@ -1062,6 +1066,7 @@
   onCheckBridge={() => void checkBridge()}
   onNavigate={navigateFromSettings}
   initialSection={settingsInitialSection}
+  {nvidiaKey}
 />
 {/if}
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   // Ajustes da conta dentro do app desbloqueado: trocar senha, gerar chave
-  // de recuperação nova e bloquear a sessão.
+  // de recuperação nova e bloquear a sessão. A chave NVIDIA mora na seção
+  // própria do modal de Ajustes, não aqui.
   import { invoke } from '@tauri-apps/api/core';
   import Button from './Button.svelte';
   import Card from './Card.svelte';

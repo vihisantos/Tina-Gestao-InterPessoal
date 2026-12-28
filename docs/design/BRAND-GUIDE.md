@@ -314,6 +314,32 @@ aparecer em uma segunda tela, ele deve virar componente antes de ser copiado.
   para fora da tela.
 - Referência apenas de layout; nenhuma marca ou asset de terceiros entra.
 
+### 8.7 Ajustes em modal liquid glass (aprovado em 27/12/2026)
+
+- **Ajustes não é página nem view**: clicar em Ajustes na sidebar abre um
+  modal central sobre o app escurecido e desfocado (scrim com
+  `backdrop-filter: blur + saturate`), mantendo a tela atual atrás. Fecha
+  no X circular, clicando no fundo ou com Esc, com transição suave de
+  escala e opacidade que respeita `prefers-reduced-motion`.
+- **O vidro** é branco rosado translúcido, só com tokens `--tina-*` e
+  translucidez via `color-mix`: borda clara, brilho interno no topo e
+  sombra macia. Cards e busca no mesmo vidro, um tom acima; nenhum hex
+  solto e nenhum emoji, ícones SVG de traço fino.
+- **Seções agrupadas na lateral do modal**, com busca que filtra de
+  verdade (sem acento nem caixa) e estado vazio honesto: **Você** (Geral,
+  Conta e segurança), **A Tina** (Chave NVIDIA e modelos, Permissões,
+  Memória e dados) e **O app** (Aparência, Notificações, Diagnóstico,
+  Sobre).
+- **Mobile (até 760px)**: o modal vira folha quase cheia, a lista de
+  seções é a primeira tela com X visível e tocar numa seção abre o
+  detalhe com voltar e X.
+- **Nenhum botão morto**: onde a coisa mora em outra tela (Tools, Pessoal,
+  Caixa de entrada, revisão de memória), a seção explica e o botão navega
+  pra lá, fechando o modal. Onde não existe (exportar tudo, aviso do
+  Windows, modo escuro), a seção diz isso em texto simples, sem
+  interruptor fingindo funcionar. Diagnóstico mora na seção Diagnóstico
+  do modal (Ambiente desktop, Banco local e Comunicação interna).
+
 ---
 
 ## 9. Movimento

@@ -30,8 +30,8 @@ travas do aplicativo e protegem a chave do cofre, não o arquivo do banco.
 2. **Entrada**: card central com a mascote, saudação com nome, um campo
    de senha com mostrar/ocultar, Caps Lock, foco automático, Enter entra,
    erro humano com tentativas restantes e contagem regressiva no
-   bloqueio. Diagnóstico (ambiente, banco, ponte) mora em **Ajustes**,
-   dentro do app desbloqueado.
+   bloqueio. Diagnóstico (ambiente, banco, comunicação interna) mora na
+   seção **Diagnóstico** do modal de Ajustes, dentro do app desbloqueado.
 3. **Esqueci minha senha, com a chave**: define senha nova, recifra a
    cópia derivada da senha, gera chave de recuperação nova (a usada
    morre), encerra a sessão e registra auditoria. Rate-limit próprio do
@@ -49,9 +49,15 @@ travas do aplicativo e protegem a chave do cofre, não o arquivo do banco.
    caminho e orienta proteger o arquivo e apagá-lo depois de criar a
    conta nova e conferir os dados; ele não deve ficar esquecido no
    computador nem ser compartilhado.
-5. **Ajustes** (app desbloqueado): trocar senha com a senha atual,
-   gerar/regenerar a chave de recuperação e bloquear a sessão. Contas
-   anteriores ao kit geram a primeira chave aqui.
+5. **Ajustes** (app desbloqueado): modal sobre o app, aberto pela sidebar,
+   com seções agrupadas (Você, A Tina, O app) e busca. Conta e segurança
+   reúne trocar senha com a senha atual, gerar/regenerar a chave de
+   recuperação e bloquear a sessão; contas anteriores ao kit geram a
+   primeira chave aqui. As demais seções explicam e apontam pra onde cada
+   coisa mora (chave NVIDIA e modelos, permissões em Tools, memória e
+   dados, aparência fixa branco e rosa, notificações pela Caixa de
+   entrada, diagnóstico e sobre), sem botão morto: o que ainda não existe
+   (exportar tudo, aviso do Windows, modo escuro) é dito em texto simples.
 
 Recuperação, troca de senha, regeneração e reset registram evento na
 trilha organizacional existente (`organizational_audit_events`,

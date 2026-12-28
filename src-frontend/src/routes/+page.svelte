@@ -16,7 +16,12 @@
   import ToolPlanCard from '$lib/components/ToolPlanCard.svelte';
   import PendingSummary from '$lib/components/PendingSummary.svelte';
   import OwnerGate from '$lib/components/OwnerGate.svelte';
-  import OwnerSettings from '$lib/components/OwnerSettings.svelte';
+  import SettingsModal from '$lib/components/SettingsModal.svelte';
+  import {
+    isSettingsSectionId,
+    type SettingsNavigateTarget,
+    type SettingsSectionId
+  } from '$lib/settings-modal';
   import { emptyOwnerStatus, type OwnerStatus } from '$lib/owner-gate';
   import { chatPendingSummary, EMPTY_PENDING_SUMMARY, type ChatPendingSummary } from '$lib/chat/pending';
   import { greetingForHour, QUICK_SUGGESTIONS } from '$lib/chat/shell';
@@ -96,13 +101,18 @@
   let pendingSend: { sessionId: string; messageId: string; content: string; title: string; creating: boolean } | null = $state(null);
   let retryAvailable = $derived(!!retryMessageId && messages.at(-1)?.id === retryMessageId && messages.at(-1)?.role === 'user');
   let chatLimits = $state<ChatLimits>({ maxUserMessageBytes: 4032 });
-  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools' | 'ajustes'>('chat');
+  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools'>('chat');
+  // Ajustes não é view: é modal sobre a tela atual.
+  let settingsOpen = $state(false);
+  let settingsInitialSection = $state<SettingsSectionId | null>(null);
   let sidebarOpen = $state(true);
 
   // Estado forçado do shell só em desenvolvimento (vite dev), para
   // screenshot visual conferido com dados de exemplo:
-  // ?shell=inicio|conversa|plano (plano = conversa com plano longo de
-  // exemplo na área de decisão rolável). Nunca entra no build de produção.
+  // ?shell=inicio|conversa|plano|ajustes (plano = conversa com plano longo
+  // de exemplo na área de decisão rolável; ajustes abre o modal de
+  // Ajustes, com &secao=geral|conta|nvidia|... pra seção inicial).
+  // Nunca entra no build de produção.
   const shellPreviewMode = import.meta.env.DEV
     ? new URLSearchParams(window.location.search).get('shell')
     : null;
@@ -113,7 +123,18 @@
       displayName: 'Vitor',
       recoveryConfigured: true
     };
-    info = { version: '0.1.0', databasePath: '', databaseReady: true, message: '' };
+    info = {
+      version: '0.1.0',
+      databasePath: 'C:\\Users\\Vitor\\AppData\\Roaming\\tina\\tina.db',
+      databaseReady: true,
+      message: 'Tina inicializada localmente'
+    };
+    readyEvent = true;
+    if (shellPreviewMode === 'ajustes') {
+      const secao = new URLSearchParams(window.location.search).get('secao');
+      settingsInitialSection = isSettingsSectionId(secao) ? secao : null;
+      settingsOpen = true;
+    }
     hasKey = true;
     pendingSummary = EMPTY_PENDING_SUMMARY;
     pendingLoaded = true;
@@ -199,11 +220,22 @@
   const VIEW_TITLES: Record<View, string> = {
     chat: 'Chat', central: 'Comando Central', organizations: 'Organizações',
     'org-chart': 'Organograma', inbox: 'Caixa de entrada', tools: 'Tools',
-    pessoal: 'Pessoal', ajustes: 'Ajustes'
+    pessoal: 'Pessoal'
   };
 
   function closeSidebarOnMobile() {
     if (window.innerWidth <= 760) sidebarOpen = false;
+  }
+
+  function openSettings() {
+    settingsInitialSection = null;
+    settingsOpen = true;
+    closeSidebarOnMobile();
+  }
+
+  function navigateFromSettings(target: SettingsNavigateTarget) {
+    settingsOpen = false;
+    goView(target);
   }
 
   function goView(next: View) {
@@ -497,6 +529,7 @@
     supervisionMetrics = null; supervisionError = '';
     pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
     view = 'chat';
+    settingsOpen = false;
   }
 
   async function verifySession() {
@@ -583,6 +616,10 @@
   }
 
   async function checkBridge() {
+    if (shellPreviewMode) {
+      pingResult = 'pong';
+      return;
+    }
     try {
       pingResult = await invoke<string>('ping');
       error = null;
@@ -604,7 +641,7 @@
     });
 
     sidebarOpen = window.innerWidth > 760;
-    if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa' || shellPreviewMode === 'plano') {
+    if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa' || shellPreviewMode === 'plano' || shellPreviewMode === 'ajustes') {
       applyShellPreview();
       if (shellPreviewMode === 'plano') {
         // Screenshot do plano longo já rolado até os botões de decisão.
@@ -710,7 +747,7 @@
     </div>
 
     <div class="sidebar-footer">
-      <button type="button" class="nav-item" class:active={view === 'ajustes'} aria-current={view === 'ajustes' ? 'page' : undefined} onclick={() => goView('ajustes')}>
+      <button type="button" class="nav-item" class:active={settingsOpen} aria-haspopup="dialog" onclick={openSettings}>
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4" /></svg>
         <span class="nav-label">Ajustes</span>
       </button>
@@ -1004,43 +1041,6 @@
           <AttentionInbox />
         {:else if view === 'tools'}
           <ToolsDirectory />
-        {:else if view === 'ajustes'}
-          <OwnerSettings status={ownerStatus} refreshStatus={refreshOwner} onLock={lockOwner} />
-        <section aria-label="Diagnóstico">
-          <h2 class="diagnostics-title">Diagnóstico</h2>
-  <section class="grid" aria-label="Estado da instalação">
-    <Card title="Ambiente desktop">
-      {#snippet badge()}
-        <Badge tone="ok">Tauri 2</Badge>
-      {/snippet}
-      <p class="value">{info ? info.message : 'Lendo estado local…'}</p>
-      <p class="detail">
-        Evento <code>tina://ready</code>
-        <strong class:ok-text={readyEvent}>{readyEvent ? 'recebido' : 'aguardando'}</strong>
-      </p>
-    </Card>
-
-    <Card title="Banco local">
-      {#snippet badge()}
-        <Badge tone={info?.databaseReady ? 'ok' : 'default'}>
-          {info?.databaseReady ? 'pronto' : '…'}
-        </Badge>
-      {/snippet}
-      <p class="value path">{info?.databasePath ?? 'Localizando %APPDATA%\\tina\\tina.db…'}</p>
-      <p class="detail">SQLite criado e migrado na inicialização, sem serviço externo.</p>
-    </Card>
-
-    <Card title="Ponte Rust ↔ Svelte">
-      {#snippet badge()}
-        <Badge tone={pingResult === 'pong' ? 'ok' : 'default'}>
-          {pingResult === 'pong' ? 'ativa' : 'testar'}
-        </Badge>
-      {/snippet}
-      <p class="value">{pingResult ? `invoke('ping') → ${pingResult}` : 'Nenhum teste enviado ainda.'}</p>
-      <Button onclick={checkBridge}>Verificar comunicação</Button>
-    </Card>
-  </section>
-        </section>
         {:else}
           <section class="pessoal-shell" aria-label="Pessoal">
             <PersonnelDirectory />
@@ -1050,6 +1050,19 @@
     {/if}
   </div>
 </main>
+<SettingsModal
+  open={settingsOpen}
+  onClose={() => (settingsOpen = false)}
+  {ownerStatus}
+  refreshStatus={refreshOwner}
+  onLock={lockOwner}
+  {info}
+  {readyEvent}
+  {pingResult}
+  onCheckBridge={() => void checkBridge()}
+  onNavigate={navigateFromSettings}
+  initialSection={settingsInitialSection}
+/>
 {/if}
 
 <style>
@@ -1286,14 +1299,7 @@
   .central-employee-meta { font-size: .85rem; color: var(--tina-text-muted); }
   .central-link { color: var(--tina-pink-deep); font-weight: 600; text-decoration: none; }
   .central-link:hover { text-decoration: underline; }
-  .diagnostics-title { margin: 1.5rem 0 .8rem; font-size: 1.05rem; color: var(--tina-title); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
-  .value { margin: 0; font-size: 1.05rem; line-height: 1.4; color: var(--tina-text); }
-  .path { font-family: var(--tina-font-mono); font-size: .82rem; word-break: break-all; color: var(--tina-text-pink); }
   .detail { margin: 0; color: var(--tina-text-muted); font-size: .85rem; line-height: 1.55; }
-  .detail strong { color: var(--tina-text-soft); font-weight: 600; }
-  .detail strong.ok-text { color: var(--tina-pink-deep); }
-  code { background: var(--tina-surface-tint); color: var(--tina-text-pink); padding: .12rem .35rem; border-radius: var(--tina-radius-sm); font-size: .85em; }
 
   /* Mobile: sidebar escondida atrás do menu, Bloquear só cadeado */
   @media (max-width: 760px) {

@@ -65,26 +65,13 @@ pub async fn get_company(
     state: State<'_, TinaApp>,
     company_id: String,
 ) -> Result<CompanyDto, String> {
-    let db = state
-        .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.ipc_message("empresas"))?;
-    let repo = db.companies();
-    let installation_id = get_installation_id(&state);
-
-    let company = repo
-        .find_by_id(&company_id)
+    // Delegação fina (N1 da #169): o ramo escopado mora em
+    // `TinaApp::owner_get_company`, exercitado por teste permanente.
+    state
+        .owner_get_company(&company_id)
         .await
-        .map_err(|e| e.ipc_message("empresas"))?;
-
-    if !repo
-        .belongs_to_installation(&company.id, &installation_id)
-        .await
-        .map_err(|e| e.ipc_message("empresas"))?
-    {
-        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
-    }
-
-    Ok(CompanyDto::from(company))
+        .map(CompanyDto::from)
+        .map_err(|e| e.ipc_message("empresas"))
 }
 
 /// Cria uma nova empresa (o installation_id é obtido automaticamente do contexto confiável)

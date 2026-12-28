@@ -83,44 +83,13 @@ pub async fn get_department(
     state: State<'_, TinaApp>,
     department_id: String,
 ) -> Result<DepartmentDto, String> {
-    let db = state
-        .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.ipc_message("departamentos"))?;
-    let dept_repo = db.departments();
-    let installation_id = get_installation_id(&state);
-
-    let dept = dept_repo
-        .find_by_id(&department_id)
+    // Delegação fina (N1 da #169): o ramo escopado mora em
+    // `TinaApp::owner_get_department`, exercitado por teste permanente.
+    state
+        .owner_get_department(&department_id)
         .await
-        .map_err(|e| e.ipc_message("departamentos"))?;
-
-    // Verificar se pertence à instalação (via cadeia empresa → departamento)
-    let company_repo = db.companies();
-    let companies = company_repo
-        .list_by_installation(&installation_id)
-        .await
-        .map_err(|e| e.ipc_message("departamentos"))?
-        .into_iter()
-        .map(|c| c.id)
-        .collect::<Vec<_>>();
-
-    let mut found = false;
-    for company_id in companies {
-        if dept_repo
-            .belongs_to_company(&department_id, &company_id)
-            .await
-            .map_err(|e| e.ipc_message("departamentos"))?
-        {
-            found = true;
-            break;
-        }
-    }
-
-    if !found {
-        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
-    }
-
-    Ok(DepartmentDto::from(dept))
+        .map(DepartmentDto::from)
+        .map_err(|e| e.ipc_message("departamentos"))
 }
 
 /// Cria um novo departamento (com auditoria de autoria transacional)

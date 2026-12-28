@@ -165,3 +165,27 @@ nos comandos IPC fecha, sem fechar a issue.
 
 Segue aberto na #169: N1 (harness `tauri/test` para executar o
 ramo do command).
+
+## N1 da #169 — ramo da leitura pontual executado em teste
+
+O N1 pedia endurecer o teste de leitura pontual, que comparava a
+constante `IPC_NOT_FOUND_MESSAGE` consigo mesma sem executar o ramo
+dos commands Tauri `get_company`, `get_department`, `get_position`
+e `get_employee`. Em vez de habilitar o harness `tauri/test`, o ramo
+escopado (sessão, busca, conferência de pertencimento à instalação
+e mensagem única para inexistente ou alheio) passou a morar em
+`TinaApp::owner_get_company`, `owner_get_department`,
+`owner_get_position` e `owner_get_employee`, no crate principal; os
+commands viraram delegação fina com `ipc_message` na área de cada
+entidade, sem mudar nenhuma mensagem devolvida ao frontend.
+
+O teste permanente
+`leitura_pontual_nao_revela_existencia_de_outra_instalacao` executa
+esse ramo de verdade contra uma segunda instalação real no mesmo
+banco descartável: para as quatro entidades, o registro próprio é
+devolvido e o inexistente e o alheio produzem exatamente a mesma
+mensagem, sem revelar existência. Limite declarado: a casca Tauri em
+si (serialização IPC e `State`) não é exercitada, porque não carrega
+regra de escopo; se um harness `tauri/test` for adotado no futuro,
+ele cobre essa casca. Com isso o N1 fecha, sem fechar a #169, cujos
+demais resíduos seguem na issue.

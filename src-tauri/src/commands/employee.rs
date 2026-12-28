@@ -112,26 +112,13 @@ pub async fn get_employee(
     state: State<'_, TinaApp>,
     employee_id: String,
 ) -> Result<EmployeeDto, String> {
-    let db = state
-        .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.ipc_message("funcionários"))?;
-    let repo = db.employees();
-    let installation_id = get_installation_id(&state);
-
-    let employee = repo
-        .find_by_id(&employee_id)
+    // Delegação fina (N1 da #169): o ramo escopado mora em
+    // `TinaApp::owner_get_employee`, exercitado por teste permanente.
+    state
+        .owner_get_employee(&employee_id)
         .await
-        .map_err(|e| e.ipc_message("funcionários"))?;
-
-    if !repo
-        .belongs_to_installation(&employee_id, &installation_id)
-        .await
-        .map_err(|e| e.ipc_message("funcionários"))?
-    {
-        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
-    }
-
-    Ok(EmployeeDto::from(employee))
+        .map(EmployeeDto::from)
+        .map_err(|e| e.ipc_message("funcionários"))
 }
 
 /// Lista funcionários de uma empresa (apenas ativos, com cargos e departamentos ativos)

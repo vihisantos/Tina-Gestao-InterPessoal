@@ -790,20 +790,15 @@ async fn test_ipc_organizacional_fluxo_completo() {
 // Correções da auditoria da PR #168 (findings A e B)
 // ---------------------------------------------------------------------------
 
-/// Finding B: leitura pontual de registro de outra instalação devolve
-/// exatamente a mesma mensagem de um ID inexistente. Sem isso, o IPC
-/// vira oráculo de existência entre instalações. O teste cria uma
-/// segunda instalação real no mesmo banco, com cadeia organizacional
-/// completa, e compara os dois casos entidade a entidade usando as
-/// mesmas vias dos commands `get_*` (repositório + escopo) e a
-/// mensagem única `IPC_NOT_FOUND_MESSAGE`.
-///
-/// Limite N1 (#169): o ramo do command Tauri em si não é executado
-/// aqui porque o workspace não tem harness `tauri/test` (feature não
-/// habilitada em `src-tauri/Cargo.toml`); o teste cobre as vias que
-/// os commands chamam. Reabrir quando um harness de command existir
-/// ou for aprovado, executando `get_*` de outra instalação e
-/// comparando com o inexistente.
+/// Finding B + N1 (#169): leitura pontual de registro de outra
+/// instalação devolve exatamente a mesma mensagem de um ID
+/// inexistente, executando o ramo real que os commands Tauri
+/// `get_*` chamam. O ramo escopado mora em `TinaApp::owner_get_*`
+/// (o command é delegação fina), então o teste o executa de verdade
+/// com uma segunda instalação real no mesmo banco descartável, sem
+/// harness `tauri/test` e sem comparar a constante consigo mesma:
+/// para cada entidade, inexistente e alheio produzem a mensagem
+/// idêntica via `ipc_message`, e o registro próprio é devolvido.
 #[tokio::test]
 async fn leitura_pontual_nao_revela_existencia_de_outra_instalacao() {
     use crate::error::IPC_NOT_FOUND_MESSAGE;
@@ -819,25 +814,25 @@ async fn leitura_pontual_nao_revela_existencia_de_outra_instalacao() {
     let path = std::env::temp_dir().join(format!("tina-ipc-org-scope-{timestamp}.db"));
     let path_str = path.to_string_lossy().to_string();
 
-    let db = crate::Database::open(&path).await.expect("open test db");
-    let pool = db.pool();
+    // A instalação 1 é a do aplicativo (contexto confiável); a
+    // instalação 2, com cadeia organizacional completa, vive no
+    // mesmo banco descartável como "outra instalação".
+    let app = crate::TinaApp::initialize_at(&path, "owner-scope-1", "owner-scope-owner-1")
+        .await
+        .expect("initialize app");
+    let pool = app.database().pool();
     let installations = InstallationRepository::new(pool);
     let companies = CompanyRepository::new(pool);
     let departments = DepartmentRepository::new(pool);
     let positions = PositionRepository::new(pool);
     let employees = EmployeeRepository::new(pool);
 
-    let inst1 = installations
-        .create("Instalação 1", "owner-scope-1")
-        .await
-        .expect("inst1");
     let inst2 = installations
         .create("Instalação 2", "owner-scope-2")
         .await
         .expect("inst2");
-
     let comp1 = companies
-        .create(&inst1.id, "Empresa 1")
+        .create("owner-scope-1", "Empresa 1")
         .await
         .expect("comp1");
     let comp2 = companies
@@ -869,86 +864,112 @@ async fn leitura_pontual_nao_revela_existencia_de_outra_instalacao() {
         .await
         .expect("emp2");
 
-    // Empresa: inexistente e de outra instalação, mesma mensagem.
-    let missing_company = companies
-        .find_by_id("empresa-inexistente")
+    // Sessão bloqueada nega a leitura pontual antes de qualquer
+    // distinção de existência.
+    let locked = app
+        .owner_get_company(&comp1.id)
+        .await
+        .unwrap_err()
+        .ipc_message("empresas");
+    assert!(
+        locked.contains("sessão do proprietário bloqueada"),
+        "{locked}"
+    );
+
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    // Empresa: próprio devolvido; inexistente e alheio, mesma
+    // mensagem executando o ramo do command.
+    assert_eq!(
+        app.owner_get_company(&comp1.id)
+            .await
+            .expect("own company")
+            .id,
+        comp1.id
+    );
+    let missing_company = app
+        .owner_get_company("empresa-inexistente")
+        .await
+        .unwrap_err()
+        .ipc_message("empresas");
+    let foreign_company = app
+        .owner_get_company(&comp2.id)
         .await
         .unwrap_err()
         .ipc_message("empresas");
     assert_eq!(missing_company, IPC_NOT_FOUND_MESSAGE);
-    assert!(companies.find_by_id(&comp2.id).await.is_ok());
-    assert!(!companies
-        .belongs_to_installation(&comp2.id, &inst1.id)
-        .await
-        .expect("scope company"));
-    assert!(companies
-        .belongs_to_installation(&comp1.id, &inst1.id)
-        .await
-        .expect("scope company own"));
-    assert_eq!(IPC_NOT_FOUND_MESSAGE, missing_company);
-    assert!(!IPC_NOT_FOUND_MESSAGE.contains("pertence"));
+    assert_eq!(foreign_company, missing_company);
 
-    // Departamento: a cadeia empresa → instalação da instalação 1 não
-    // alcança o departamento da instalação 2.
-    let missing_department = departments
-        .find_by_id("departamento-inexistente")
+    // Departamento: idem, pela cadeia empresa → instalação.
+    assert_eq!(
+        app.owner_get_department(&dept1.id)
+            .await
+            .expect("own department")
+            .id,
+        dept1.id
+    );
+    let missing_department = app
+        .owner_get_department("departamento-inexistente")
+        .await
+        .unwrap_err()
+        .ipc_message("departamentos");
+    let foreign_department = app
+        .owner_get_department(&dept2.id)
         .await
         .unwrap_err()
         .ipc_message("departamentos");
     assert_eq!(missing_department, IPC_NOT_FOUND_MESSAGE);
-    assert!(departments.find_by_id(&dept2.id).await.is_ok());
-    assert!(!departments
-        .belongs_to_company(&dept2.id, &comp1.id)
-        .await
-        .expect("scope department"));
-    assert!(departments
-        .belongs_to_company(&dept1.id, &comp1.id)
-        .await
-        .expect("scope department own"));
+    assert_eq!(foreign_department, missing_department);
 
-    // Cargo: idem, incluindo a validação de cargo do fluxo de
-    // funcionários (inexistente, inativo e fora de escopo fundidos).
-    let missing_position = positions
-        .find_by_id("cargo-inexistente")
+    // Cargo: idem.
+    assert_eq!(
+        app.owner_get_position(&pos1.id)
+            .await
+            .expect("own position")
+            .id,
+        pos1.id
+    );
+    let missing_position = app
+        .owner_get_position("cargo-inexistente")
+        .await
+        .unwrap_err()
+        .ipc_message("cargos");
+    let foreign_position = app
+        .owner_get_position(&pos2.id)
         .await
         .unwrap_err()
         .ipc_message("cargos");
     assert_eq!(missing_position, IPC_NOT_FOUND_MESSAGE);
-    assert!(positions.find_by_id(&pos2.id).await.is_ok());
-    assert!(!positions
-        .belongs_to_company(&pos2.id, &comp1.id)
-        .await
-        .expect("scope position"));
-    assert!(positions
-        .belongs_to_company(&pos1.id, &comp1.id)
-        .await
-        .expect("scope position own"));
+    assert_eq!(foreign_position, missing_position);
 
-    // Funcionário: idem via cadeia completa até a instalação.
-    let missing_employee = employees
-        .find_by_id("funcionario-inexistente")
+    // Funcionário: idem, pela cadeia completa até a instalação.
+    assert_eq!(
+        app.owner_get_employee(&emp1.id)
+            .await
+            .expect("own employee")
+            .id,
+        emp1.id
+    );
+    let missing_employee = app
+        .owner_get_employee("funcionario-inexistente")
+        .await
+        .unwrap_err()
+        .ipc_message("funcionários");
+    let foreign_employee = app
+        .owner_get_employee(&emp2.id)
         .await
         .unwrap_err()
         .ipc_message("funcionários");
     assert_eq!(missing_employee, IPC_NOT_FOUND_MESSAGE);
-    assert!(employees.find_by_id(&emp2.id).await.is_ok());
-    assert!(!employees
-        .belongs_to_installation(&emp2.id, &inst1.id)
-        .await
-        .expect("scope employee"));
-    assert!(employees
-        .belongs_to_installation(&emp1.id, &inst1.id)
-        .await
-        .expect("scope employee own"));
+    assert_eq!(foreign_employee, missing_employee);
 
-    // As quatro mensagens são idênticas entre si: nenhum texto
-    // distingue existência, instalação ou estado do registro alheio.
-    assert_eq!(missing_company, missing_department);
-    assert_eq!(missing_department, missing_position);
-    assert_eq!(missing_position, missing_employee);
-    assert_sem_detalhe_interno(IPC_NOT_FOUND_MESSAGE);
+    // Nenhum texto distingue existência, instalação ou estado do
+    // registro alheio, e nada de detalhe interno atravessa.
+    assert!(!foreign_company.contains("pertence"));
+    assert_sem_detalhe_interno(&foreign_company);
+    assert_sem_detalhe_interno(&foreign_employee);
 
-    drop(db);
+    drop(app);
     cleanup_test_db(&path_str);
 }
 

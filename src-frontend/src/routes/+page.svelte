@@ -14,6 +14,7 @@
   import AttentionInbox from '$lib/components/AttentionInbox.svelte';
   import ToolsDirectory from '$lib/components/ToolsDirectory.svelte';
   import ScheduledTasks from '$lib/components/ScheduledTasks.svelte';
+  import { dispatchDueScheduledTasks } from '$lib/scheduled-tasks';
   import ToolPlanCard from '$lib/components/ToolPlanCard.svelte';
   import PendingSummary from '$lib/components/PendingSummary.svelte';
   import OwnerGate from '$lib/components/OwnerGate.svelte';
@@ -128,6 +129,24 @@
   let retryAvailable = $derived(!!retryMessageId && messages.at(-1)?.id === retryMessageId && messages.at(-1)?.role === 'user');
   let chatLimits = $state<ChatLimits>({ maxUserMessageBytes: 4032 });
   let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools' | 'tarefas' | 'group' | 'employee'>('chat');
+  // Tarefa programada realmente em execução agora (#26/#30). Só nasce
+  // do evento do backend após a transição para `running` e some no
+  // fim do disparo: nenhum indicador antes de o chat começar.
+  let scheduledRunning = $state<{ runId: string; title: string; employeeName: string | null } | null>(null);
+  let scheduledTickRunning = false;
+  async function tickScheduledTasks() {
+    if (scheduledTickRunning || !ownerStatus?.unlocked || shellPreviewMode || gatePreview) return;
+    scheduledTickRunning = true;
+    try {
+      await dispatchDueScheduledTasks();
+    } catch {
+      // Sessão bloqueada/expirada no meio do tick: nada dispara e o
+      // próximo tick confere de novo. Sem erro inventado na tela.
+    } finally {
+      scheduledTickRunning = false;
+      scheduledRunning = null;
+    }
+  }
   // Sessão única de 24h da Tina: ativa, arquivadas e leitura de arquivada.
   let archivedSessions = $state<TinaSession[]>([]);
   let historyOpen = $state(false);
@@ -1050,6 +1069,7 @@
     pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
     archivedSessions = []; historyOpen = false; readingArchived = null; confirmNewChat = false;
     sidebarCompanies = []; sidebarError = '';
+    scheduledRunning = null;
     selectedGroup = null; selectedEmployee = null;
     view = 'chat';
     settingsOpen = false;
@@ -1095,7 +1115,7 @@
       if (!status.unlocked) clearPrivateState();
       ownerStatus = status;
       ownerError = null;
-      if (status.unlocked) await loadChat();
+      if (status.unlocked) { await loadChat(); void tickScheduledTasks(); }
     } catch (cause) {
       if (epoch !== ownerEpoch) return;
       clearPrivateState();
@@ -1164,6 +1184,15 @@
       if (disposed) stop();
       else unlisten = stop;
     });
+    // Indicador de tarefa programada: só com execução começada no
+    // backend (evento após `running`), nunca por agendamento futuro.
+    let unlistenScheduled: (() => void)[] = [];
+    listen<{ runId: string; title: string; employeeName: string | null }>(
+      'scheduled-task-started',
+      (event) => { scheduledRunning = event.payload; }
+    ).then((stop) => { if (disposed) stop(); else unlistenScheduled.push(stop); });
+    listen('scheduled-task-finished', () => { scheduledRunning = null; })
+      .then((stop) => { if (disposed) stop(); else unlistenScheduled.push(stop); });
 
     sidebarOpen = window.innerWidth > 760;
     if (firstUsePreview) {
@@ -1213,6 +1242,10 @@
     void loadBootstrap();
     void refreshOwner();
     const interval = window.setInterval(() => void verifySession(), 1000);
+    // Tick global das tarefas programadas (#26/#30): com o app aberto
+    // e a sessão desbloqueada, em qualquer tela. App fechado não
+    // executa; a ocorrência perdida vira `skipped` ao reabrir.
+    const scheduledInterval = window.setInterval(() => void tickScheduledTasks(), 60_000);
     // Relógio da sessão de 24h: atualiza o tempo até arquivar e, ao
     // vencer sem geração em andamento, confere o estado no backend,
     // que arquiva e volta aos cumprimentos ou abre a proativa.
@@ -1246,7 +1279,9 @@
     return () => {
       disposed = true;
       window.clearInterval(interval);
+      window.clearInterval(scheduledInterval);
       window.clearInterval(sessionClock);
+      unlistenScheduled.forEach((stop) => stop());
       window.removeEventListener('keydown', onLockShortcut);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
@@ -1375,6 +1410,12 @@
         <h1 class="topbar-title">{VIEW_TITLES[view]}</h1>
       {/if}
       <div class="topbar-actions">
+        {#if scheduledRunning}
+          <span class="pill scheduled-running" role="status" title={scheduledRunning.title}>
+            <span class="scheduled-dot" aria-hidden="true"></span>
+            Tarefa programada em execução{scheduledRunning.employeeName ? ` · ${scheduledRunning.employeeName}` : ''}
+          </span>
+        {/if}
         <button
           class="history-btn"
           type="button"
@@ -1869,6 +1910,13 @@
     border-radius: var(--tina-radius-pill); background: var(--tina-surface-tint);
     color: var(--tina-text-pink); font-size: .8rem; font-weight: 600; white-space: nowrap;
   }
+  .scheduled-running { display: inline-flex; align-items: center; gap: .45rem; max-width: 16rem; overflow: hidden; text-overflow: ellipsis; }
+  .scheduled-dot {
+    width: .55rem; height: .55rem; border-radius: 50%; flex: none;
+    background: var(--tina-pink-deep); animation: scheduled-pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes scheduled-pulse { 50% { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) { .scheduled-dot { animation: none; } }
   .history-btn {
     position: relative; display: grid; place-items: center;
     width: 2.6rem; height: 2.6rem; padding: 0;

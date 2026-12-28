@@ -149,6 +149,25 @@ fn archive_scope_denial_as_generic(result: Result<()>) -> Result<()> {
     }
 }
 
+/// A geração é uma por vez (cadeado do chat): esse erro não é falha
+/// da tarefa programada, é fila. A ocorrência volta para `queued`.
+fn is_generation_busy(error: &TinaError) -> bool {
+    error.to_string().contains("existe uma gera")
+}
+
+/// ID determinístico da mensagem de uma ocorrência no chat: repetir o
+/// disparo da mesma ocorrência (ex.: depois de voltar para a fila)
+/// nunca duplica a mensagem no histórico.
+fn scheduled_message_id(run_id: &str, role: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("tina-scheduled:{run_id}:{role}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
 impl TinaApp {
     /// Recupera execuções interrompidas por fechamento/crash do
     /// aplicativo (#61): funcionários em `working` ou
@@ -655,6 +674,202 @@ impl TinaApp {
             chrono::Utc::now(),
         )
         .await
+    }
+
+    /// Verificação global com o app aberto (#26/#30): reivindica as
+    /// vencidas e dispara as ocorrências `queued` pelo caminho real
+    /// existente, uma por vez. `on_started` só é chamado depois da
+    /// transição para `running` — é o sinal honesto para o indicador
+    /// na tela. Sessão do proprietário exigida, como no uso manual:
+    /// com a tela bloqueada nada dispara.
+    pub async fn owner_dispatch_due_scheduled_tasks(
+        &self,
+        on_started: impl FnMut(&infra::scheduled_tasks::DispatchJob),
+    ) -> Result<infra::scheduled_tasks::DispatchOutcome> {
+        self.dispatch_due_scheduled_tasks_with(
+            |job| async move { self.execute_scheduled_job(&job).await },
+            on_started,
+        )
+        .await
+    }
+
+    /// Núcleo do disparo com executor injetável para teste ponta a
+    /// ponta em banco descartável. Produção injeta
+    /// `execute_scheduled_job` (chat da Tina / executor do
+    /// funcionário); o restante — claim, revalidação de funcionário
+    /// ativo, transições e histórico — é o mesmo caminho.
+    pub(crate) async fn dispatch_due_scheduled_tasks_with<F, Fut>(
+        &self,
+        mut execute: F,
+        mut on_started: impl FnMut(&infra::scheduled_tasks::DispatchJob),
+    ) -> Result<infra::scheduled_tasks::DispatchOutcome>
+    where
+        F: FnMut(infra::scheduled_tasks::DispatchJob) -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        use infra::scheduled_tasks as scheduled;
+        self.require_owner(Operation::Write)?;
+        let pool = self.database.pool();
+        let installation = self.config.installation_id.clone();
+        // Execução interrompida por fechamento/crash não fica
+        // `running` para sempre fingindo trabalho.
+        let recovered =
+            scheduled::recover_interrupted_dispatches(pool, &installation, chrono::Utc::now(), 30)
+                .await?;
+        let claim =
+            scheduled::claim_due_scheduled_tasks(pool, &installation, chrono::Utc::now()).await?;
+        let mut outcome = scheduled::DispatchOutcome {
+            claimed: claim.claimed,
+            skipped: claim.skipped,
+            dispatched: recovered,
+            deferred: Vec::new(),
+        };
+        // Uma geração por vez (o mesmo cadeado do chat manual):
+        // despacha em sequência, com teto por verificação para o tick
+        // não prender a tela; o restante fica `queued` para a próxima.
+        for _ in 0..5 {
+            let Some(run_id) = scheduled::next_queued_run_id(pool, &installation).await? else {
+                break;
+            };
+            match scheduled::begin_dispatch(pool, &installation, &run_id, chrono::Utc::now())
+                .await?
+            {
+                scheduled::BeginDispatch::AlreadyTaken => continue,
+                scheduled::BeginDispatch::Skipped(run) => outcome.dispatched.push(run),
+                scheduled::BeginDispatch::Started(job) => {
+                    // Só agora o trabalho realmente começou.
+                    on_started(&job);
+                    match execute(job.clone()).await {
+                        Ok(summary) => {
+                            let run = scheduled::finish_dispatch(
+                                pool,
+                                &installation,
+                                &job.run_id,
+                                true,
+                                Some(&summary),
+                                chrono::Utc::now(),
+                            )
+                            .await?;
+                            outcome.dispatched.push(run);
+                        }
+                        Err(error) if is_generation_busy(&error) => {
+                            // Outra conversa em andamento: não é falha
+                            // da tarefa. Volta para a fila e a próxima
+                            // verificação tenta de novo.
+                            let run = scheduled::requeue_dispatch(pool, &installation, &job.run_id)
+                                .await?;
+                            outcome.deferred.push(run);
+                            break;
+                        }
+                        Err(error) => {
+                            let reason = error.ipc_message("tarefa programada");
+                            let run = scheduled::finish_dispatch(
+                                pool,
+                                &installation,
+                                &job.run_id,
+                                false,
+                                Some(&reason),
+                                chrono::Utc::now(),
+                            )
+                            .await?;
+                            outcome.dispatched.push(run);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Executa o trabalho de uma ocorrência pelo caminho real
+    /// existente, sem estrutura paralela e sem ampliar autonomia:
+    /// funcionário designado roda no executor auditado (perfil
+    /// aprovado, permissões e aprovações valem igual) e a resposta
+    /// entra no chat dele; a Tina roda no chat principal, onde
+    /// ferramenta vira proposta/plano aguardando aprovação do
+    /// proprietário, como numa conversa manual. Devolve o resumo
+    /// registrado no histórico.
+    async fn execute_scheduled_job(
+        &self,
+        job: &infra::scheduled_tasks::DispatchJob,
+    ) -> Result<String> {
+        let prompt = format!("[Tarefa programada: {}]\n\n{}", job.title, job.instruction);
+        match &job.employee_id {
+            Some(employee_id) => {
+                let session_id = self.scheduled_employee_session(employee_id, job).await?;
+                self.owner_append_employee_chat_message(
+                    employee_id,
+                    &session_id,
+                    &scheduled_message_id(&job.run_id, "user"),
+                    &prompt,
+                )
+                .await?;
+                let outcome = self
+                    .owner_run_employee_declared(employee_id, &prompt, &[], false)
+                    .await?;
+                match outcome {
+                    infra::employee_runtime::EmployeeRunOutcome::Delivered(run) => {
+                        self.owner_append_employee_chat_reply(
+                            employee_id,
+                            &session_id,
+                            &scheduled_message_id(&job.run_id, "assistant"),
+                            &run.answer,
+                        )
+                        .await?;
+                        Ok(format!(
+                            "Concluída no chat de {}. Resposta registrada na conversa.",
+                            job.employee_name.as_deref().unwrap_or("funcionário")
+                        ))
+                    }
+                    infra::employee_runtime::EmployeeRunOutcome::AwaitingReview { .. } => {
+                        Ok("Resultado aguardando revisão na tela de Supervisão. \
+                         Nada foi entregue sem aprovação."
+                            .into())
+                    }
+                }
+            }
+            None => {
+                let title: String = format!("Tarefa programada: {}", job.title)
+                    .chars()
+                    .take(120)
+                    .collect();
+                let session = self.owner_create_chat(&title).await?;
+                self.owner_append_chat_message(&session.id, &prompt).await?;
+                let (_cancel_tx, cancel_rx) = watch::channel(false);
+                let answer = self
+                    .owner_generate_chat(&session.id, cancel_rx, |_| Ok(()))
+                    .await?;
+                let _ = answer;
+                Ok(format!(
+                    "Concluída na conversa \"{title}\". \
+                     Se houve proposta de ação, ela aguarda sua aprovação no chat."
+                ))
+            }
+        }
+    }
+
+    /// Sessão ativa do funcionário para receber a tarefa, ou uma nova
+    /// nomeada pela tarefa. Nunca arquiva conversa existente.
+    async fn scheduled_employee_session(
+        &self,
+        employee_id: &str,
+        job: &infra::scheduled_tasks::DispatchJob,
+    ) -> Result<String> {
+        let sessions = self.owner_list_employee_chats(employee_id).await?;
+        if let Some(active) = sessions
+            .iter()
+            .find(|session| session.archived_at.is_none())
+        {
+            return Ok(active.id.clone());
+        }
+        let title: String = format!("Tarefa programada: {}", job.title)
+            .chars()
+            .take(120)
+            .collect();
+        Ok(self
+            .owner_create_employee_chat(employee_id, &title)
+            .await?
+            .id)
     }
 
     /// Abre acesso ao banco da instalação somente após autorização do

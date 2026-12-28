@@ -1,4 +1,4 @@
-# Tarefas programadas (issues #26 e #30, etapa núcleo)
+# Tarefas programadas (issues #26 e #30)
 
 ## O que foi entregue
 
@@ -8,10 +8,10 @@ A Tina ganhou uma agenda local persistente de tarefas programadas
 navegação principal), comandos IPC restritos à sessão do proprietário e
 histórico de ocorrências consultável na própria tela.
 
-Esta é a etapa núcleo: persistência, agendamento, reivindicação
-(claim) idempotente das ocorrências vencidas e histórico. As issues
-#26 e #30 seguem abertas (referência, sem fechamento): o disparo para
-o agente é o próximo passo, descrito em "Limite honesto" abaixo.
+Além da persistência e do claim idempotente, a ocorrência vencida é
+disparada pelo caminho real existente (ver "Disparo" abaixo). As
+issues #26 e #30 seguem abertas (referência, sem fechamento) para os
+follow-ups nomeados no fim.
 
 ## Como usar a tela
 
@@ -29,11 +29,11 @@ Na tela "Tarefas programadas":
    partir do momento da retomada (sem recuperar o período pausado).
    "Remover" é remoção lógica: a tarefa some da agenda, mas o
    histórico de ocorrências permanece consultável.
-6. "Verificar vencidas agora" força a verificação das ocorrências
-   vencidas; com a tela aberta ela também roda automaticamente a
-   cada minuto. O "Histórico de execuções" lista cada ocorrência
-   reivindicada ou perdida, com horário previsto e motivo quando
-   houver.
+6. "Verificar vencidas agora" força a verificação e o disparo das
+   ocorrências vencidas. Com o app aberto e a sessão desbloqueada, a
+   verificação também roda sozinha a cada minuto em qualquer tela
+   (tick global). O "Histórico de execuções" lista cada ocorrência
+   com horário previsto, estado e motivo/resumo quando houver.
 
 Somente o proprietário, com a sessão desbloqueada, cria, pausa,
 retoma, remove e verifica tarefas. Tarefa programada não herda
@@ -61,6 +61,39 @@ idempotência única por tarefa + horário previsto, dentro de uma
 transação imediata. Repetir a verificação, ou verificações
 concorrentes, nunca geram duas execuções para o mesmo horário.
 
+## Disparo pelo caminho real
+
+Na mesma verificação, cada ocorrência `queued` (inclusive uma
+reivindicada antes de o app fechar) é despachada uma por vez:
+
+1. **Revalidação no disparo**: tarefa pausada ou removida depois do
+   claim não executa; funcionário designado precisa continuar ativo
+   em toda a cadeia (funcionário, cargo, departamento e empresa, na
+   mesma instalação). Inválido vira `skipped` com motivo, sem
+   executar nada.
+2. **Transição `queued` → `running`** com `started_at`, numa
+   transação imediata. Só depois dessa transição o indicador
+   "Tarefa programada em execução" aparece na barra superior — nunca
+   por agendamento futuro nem antes de o trabalho começar.
+3. **Execução real, sem estrutura paralela**: para funcionário, a
+   instrução entra como mensagem no chat dele e roda no executor
+   auditado (perfil de modelo aprovado, permissões e aprovações
+   valem igual); a resposta é registrada na conversa. Para a Tina, a
+   instrução abre uma conversa nomeada "Tarefa programada: …" no chat
+   principal; se o modelo pedir ferramenta, vira proposta/plano
+   aguardando aprovação do proprietário, como numa conversa manual.
+   Tarefa programada **não amplia autonomia**.
+4. **Desfecho no histórico**: `completed` com resumo de onde o
+   resultado ficou, ou `failed` com motivo sanitizado. Se outra
+   conversa estiver em andamento (a geração é uma por vez), a
+   ocorrência volta para `queued` e a próxima verificação tenta de
+   novo — não é falha da tarefa. Execução interrompida por
+   fechamento do app vira `failed` com motivo na verificação
+   seguinte, sem fingir conclusão.
+
+Com a sessão do proprietário bloqueada nada dispara: o disparo exige
+a mesma sessão do uso manual.
+
 ## Ocorrência perdida vira `skipped`, sem catch-up
 
 Com o app fechado ou o PC desligado, nada executa: não há serviço em
@@ -76,26 +109,20 @@ Tarefa pausada não é reivindicada nem gera registro de perda: o
 horário passa em silêncio. Ao retomar, a próxima ocorrência é
 recalculada a partir do momento da retomada.
 
-## Limite honesto desta etapa
+## Limite honesto
 
-O disparo para o agente ainda não existe. Nesta etapa, a ocorrência
-reivindicada fica `queued`, aguardando disparo: nenhuma conversa ou
-execução do funcionário designado é criada, e nada é simulado como
-concluído. O próximo passo é ligar a ocorrência `queued` ao executor
-existente, respeitando aprovações e revalidando o funcionário
-designado no momento do disparo. Até lá, a agenda serve para
-programar, reivindicar e auditar ocorrências — não para executar o
-trabalho sozinha.
+Não há serviço em segundo plano: app fechado, PC desligado ou sessão
+bloqueada significam nenhuma execução, e a ocorrência perdida além
+da tolerância vira `skipped` ao reabrir. O disparo roda na janela do
+app (tick global a cada minuto); ele não acorda o PC nem roda com a
+Tina fechada.
 
 ## Follow-ups conhecidos
 
-- Tick global de verificação com o app aberto em qualquer tela (hoje
-  a verificação automática roda com a tela de tarefas aberta, além do
-  botão manual); ele acompanha o passo do disparo.
-- Revalidar funcionário ativo no disparo: funcionário desativado após
-  a criação ainda recebe claim `queued` nesta etapa.
 - Rotular o fuso do campo de data/hora da tarefa única, que usa o
   fuso do PC na entrada, enquanto diária/semanal são horário de
   parede de São Paulo.
+- Cancelar uma execução programada em andamento pela tela (hoje ela
+  termina ou falha; o histórico registra o desfecho).
 
 Refs #26, Refs #30.

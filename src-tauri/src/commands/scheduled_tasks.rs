@@ -5,15 +5,16 @@
 //! e histórico acontecem no backend. O frontend envia apenas título,
 //! instrução, funcionário designado e o agendamento escolhido.
 //!
-//! Nada aqui dispara agente nem simula execução: a verificação de
-//! vencidas reivindica ocorrências (`queued`) e registra perdas
-//! (`skipped`). O disparo para a Tina/funcionário pelo executor
-//! existente, respeitando aprovações, é o próximo passo declarado.
+//! A verificação global (`dispatch_due_scheduled_tasks`) reivindica
+//! as vencidas e dispara cada ocorrência pelo caminho real existente
+//! (chat da Tina ou executor auditado do funcionário), respeitando
+//! aprovações. O evento `scheduled-task-started` só sai depois da
+//! transição para `running`: é ele que autoriza o indicador na tela.
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tina::infra::scheduled_tasks::{
-    ClaimOutcome, NewScheduledTask, ScheduleKind, ScheduledTask, ScheduledTaskRun,
+    ClaimOutcome, DispatchOutcome, NewScheduledTask, ScheduleKind, ScheduledTask, ScheduledTaskRun,
 };
 use tina::TinaApp;
 
@@ -69,6 +70,7 @@ pub struct ScheduledTaskRunDto {
     status: String,
     reason: Option<String>,
     claimed_at: Option<String>,
+    started_at: Option<String>,
     finished_at: Option<String>,
     created_at: String,
 }
@@ -83,6 +85,7 @@ impl From<ScheduledTaskRun> for ScheduledTaskRunDto {
             status: run.status,
             reason: run.reason,
             claimed_at: run.claimed_at,
+            started_at: run.started_at,
             finished_at: run.finished_at,
             created_at: run.created_at,
         }
@@ -211,11 +214,68 @@ pub async fn scheduled_task_runs(
 }
 
 /// Verifica vencidas com o app aberto: reivindica as devidas e
-/// registra as perdidas. Não dispara agente nesta etapa.
+/// registra as perdidas, sem disparar (o disparo é a verificação
+/// global `dispatch_due_scheduled_tasks`).
 #[tauri::command]
 pub async fn claim_due_scheduled_tasks(app: State<'_, TinaApp>) -> Result<ClaimDueDto, String> {
     app.owner_claim_due_scheduled_tasks()
         .await
         .map(Into::into)
         .map_err(|error| error.ipc_message("verificação de tarefas"))
+}
+
+/// Resultado da verificação global com disparo.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchDueDto {
+    claimed: Vec<ScheduledTaskRunDto>,
+    skipped: Vec<ScheduledTaskRunDto>,
+    dispatched: Vec<ScheduledTaskRunDto>,
+    deferred: Vec<ScheduledTaskRunDto>,
+}
+
+impl From<DispatchOutcome> for DispatchDueDto {
+    fn from(outcome: DispatchOutcome) -> Self {
+        Self {
+            claimed: outcome.claimed.into_iter().map(Into::into).collect(),
+            skipped: outcome.skipped.into_iter().map(Into::into).collect(),
+            dispatched: outcome.dispatched.into_iter().map(Into::into).collect(),
+            deferred: outcome.deferred.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Aviso de que uma tarefa programada realmente começou a executar.
+/// Só é emitido após a transição para `running` no backend.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduledTaskStarted {
+    run_id: String,
+    title: String,
+    employee_name: Option<String>,
+}
+
+/// Verificação global com o app aberto: reivindica vencidas e
+/// dispara as ocorrências pelo caminho real, uma por vez. Chamada
+/// pelo tick global da tela principal, não só pela tela de tarefas.
+#[tauri::command]
+pub async fn dispatch_due_scheduled_tasks(
+    app: State<'_, TinaApp>,
+    handle: AppHandle,
+) -> Result<DispatchDueDto, String> {
+    let outcome = app
+        .owner_dispatch_due_scheduled_tasks(|job| {
+            let _ = handle.emit(
+                "scheduled-task-started",
+                ScheduledTaskStarted {
+                    run_id: job.run_id.clone(),
+                    title: job.title.clone(),
+                    employee_name: job.employee_name.clone(),
+                },
+            );
+        })
+        .await
+        .map_err(|error| error.ipc_message("verificação de tarefas"))?;
+    let _ = handle.emit("scheduled-task-finished", ());
+    Ok(outcome.into())
 }

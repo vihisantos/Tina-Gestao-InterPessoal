@@ -447,3 +447,236 @@ async fn teto_de_perdas_nao_encerra_recorrente() {
     );
     cleanup(&path);
 }
+
+/// App desbloqueado com funcionário ativo semeado, para os testes de
+/// disparo ponta a ponta com executor injetado.
+async fn app_with_employee(name: &str) -> (crate::TinaApp, String, String, String) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-scheduled-{name}-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+    let installation = format!("{name}-install");
+    let app = crate::TinaApp::initialize_at(&path, &installation, &format!("{name}-owner"))
+        .await
+        .expect("initialize app");
+    // Sessão bloqueada nega o disparo como nega o resto.
+    assert!(app
+        .owner_dispatch_due_scheduled_tasks(|_| {})
+        .await
+        .is_err());
+    app.unlock_owner_for_test().expect("unlock for test");
+    let pool = app
+        .owner_database(crate::core::authorization::Operation::Write)
+        .unwrap()
+        .pool()
+        .clone();
+    let company = format!("{name}-company");
+    let department = format!("{name}-department");
+    let position = format!("{name}-position");
+    let employee = format!("{name}-employee");
+    sqlx::query("INSERT INTO companies (id, installation_id, name) VALUES (?, ?, 'Empresa')")
+        .bind(&company)
+        .bind(&installation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO departments (id, company_id, name, code) VALUES (?, ?, 'Depto', ?)")
+        .bind(&department)
+        .bind(&company)
+        .bind(format!("D-{name}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO positions (id, department_id, name) VALUES (?, ?, 'Cargo')")
+        .bind(&position)
+        .bind(&department)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO employees (id, position_id, name, model_config) VALUES (?, ?, 'Lia', '{}')",
+    )
+    .bind(&employee)
+    .bind(&position)
+    .execute(&pool)
+    .await
+    .unwrap();
+    (app, path_str, installation, employee)
+}
+
+/// Cria tarefa única vencida dentro da tolerância (claim no disparo).
+async fn due_once_task(app: &crate::TinaApp, employee: Option<String>) -> String {
+    let task = app
+        .owner_create_scheduled_task(NewScheduledTask {
+            title: "Resumo programado".into(),
+            instruction: "Resumir as pendências.".into(),
+            employee_id: employee,
+            kind: ScheduleKind::Once,
+            run_at: Some(Utc::now() + Duration::minutes(10)),
+            time_of_day: None,
+            weekday: None,
+        })
+        .await
+        .unwrap();
+    let pool = app
+        .owner_database(crate::core::authorization::Operation::Write)
+        .unwrap()
+        .pool()
+        .clone();
+    let due =
+        (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    sqlx::query("UPDATE scheduled_tasks SET next_run_at = ? WHERE id = ?")
+        .bind(due)
+        .bind(&task.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    task.id
+}
+
+#[tokio::test]
+async fn disparo_completa_registra_e_nao_repete() {
+    let (app, path, _installation, employee) = app_with_employee("dispatch-ok").await;
+    due_once_task(&app, Some(employee.clone())).await;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_exec = seen.clone();
+    let started = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let started_cb = started.clone();
+    let outcome = app
+        .dispatch_due_scheduled_tasks_with(
+            move |job| {
+                let seen = seen_exec.clone();
+                async move {
+                    seen.lock().unwrap().push(job);
+                    Ok("Concluída no chat de Lia.".to_string())
+                }
+            },
+            move |_| *started_cb.lock().unwrap() += 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.claimed.len(), 1);
+    assert_eq!(outcome.dispatched.len(), 1);
+    assert_eq!(outcome.dispatched[0].status, "completed");
+    assert!(outcome.dispatched[0].started_at.is_some());
+    assert!(outcome.dispatched[0].finished_at.is_some());
+    assert_eq!(
+        outcome.dispatched[0].reason.as_deref(),
+        Some("Concluída no chat de Lia.")
+    );
+    assert_eq!(*started.lock().unwrap(), 1);
+    {
+        let jobs = seen.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].employee_id.as_deref(), Some(employee.as_str()));
+        assert_eq!(jobs[0].instruction, "Resumir as pendências.");
+    }
+    // Segunda verificação: nada dispara de novo para o mesmo horário.
+    let seen_again = seen.clone();
+    let outcome = app
+        .dispatch_due_scheduled_tasks_with(
+            move |job| {
+                let seen = seen_again.clone();
+                async move {
+                    seen.lock().unwrap().push(job);
+                    Ok("não deveria rodar".to_string())
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(outcome.dispatched.is_empty());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn funcionario_inativo_no_disparo_vira_skipped_sem_executar() {
+    let (app, path, _installation, employee) = app_with_employee("dispatch-inactive").await;
+    due_once_task(&app, Some(employee.clone())).await;
+    // Funcionário desativado depois da criação (M5 da auditoria #221).
+    let pool = app
+        .owner_database(crate::core::authorization::Operation::Write)
+        .unwrap()
+        .pool()
+        .clone();
+    sqlx::query("UPDATE employees SET is_active = 0 WHERE id = ?")
+        .bind(&employee)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let outcome = app
+        .dispatch_due_scheduled_tasks_with(
+            |_| async { Ok("não deveria rodar".to_string()) },
+            |_| panic!("indicador não pode nascer sem execução"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.dispatched.len(), 1);
+    assert_eq!(outcome.dispatched[0].status, "skipped");
+    assert!(outcome.dispatched[0]
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("não está mais ativo"));
+    assert!(outcome.dispatched[0].started_at.is_none());
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn conversa_ocupada_volta_para_fila_e_depois_completa() {
+    let (app, path, _installation, _employee) = app_with_employee("dispatch-busy").await;
+    due_once_task(&app, None).await;
+    let first = app
+        .dispatch_due_scheduled_tasks_with(
+            |_| async {
+                Err(crate::error::TinaError::Other(
+                    "já existe uma geração ativa".into(),
+                ))
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.deferred.len(), 1);
+    assert_eq!(first.deferred[0].status, "queued");
+    assert!(first.dispatched.is_empty());
+    let second = app
+        .dispatch_due_scheduled_tasks_with(
+            |_| async { Ok("Concluída na conversa da Tina.".to_string()) },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.dispatched.len(), 1);
+    assert_eq!(second.dispatched[0].status, "completed");
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn falha_do_disparo_registra_motivo() {
+    let (app, path, _installation, _employee) = app_with_employee("dispatch-fail").await;
+    due_once_task(&app, None).await;
+    let outcome = app
+        .dispatch_due_scheduled_tasks_with(
+            |_| async {
+                Err(crate::error::TinaError::Validation(
+                    "configure a chave NVIDIA".into(),
+                ))
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.dispatched.len(), 1);
+    assert_eq!(outcome.dispatched[0].status, "failed");
+    assert!(outcome.dispatched[0]
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("chave NVIDIA"));
+    cleanup(&path);
+}

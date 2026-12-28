@@ -50,8 +50,9 @@
       const outcome = await dispatchDueScheduledTasks();
       if (showNotice) {
         const done = outcome.dispatched.length;
-        notice =
-          done || outcome.skipped.length || outcome.deferred.length
+        notice = outcome.alreadyRunning
+          ? 'Já há uma verificação de tarefas em andamento. Ela cobre as vencidas e o resultado entra no histórico, sem disparar em dobro.'
+          : done || outcome.skipped.length || outcome.deferred.length
             ? `${done} ocorrência(s) executada(s) ou encerrada(s), ${outcome.skipped.length} perdida(s) registrada(s)${outcome.deferred.length ? ', e o restante aguarda outra conversa terminar' : ''}.`
             : 'Nenhuma tarefa vencida agora.';
       }
@@ -102,6 +103,10 @@
         claimedAt: null, startedAt: null, finishedAt: '2026-12-28T11:00:00Z', createdAt: '2026-12-28T11:00:00Z'
       }
     ];
+    // Aviso de verificação já em andamento, para conferir o texto
+    // e o layout no screenshot do preview.
+    notice =
+      'Já há uma verificação de tarefas em andamento. Ela cobre as vencidas e o resultado entra no histórico, sem disparar em dobro.';
     loading = false;
   }
 

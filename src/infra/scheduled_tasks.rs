@@ -789,6 +789,11 @@ pub struct DispatchOutcome {
     /// Ocorrências que voltaram para a fila porque outra conversa
     /// estava em andamento; a próxima verificação tenta de novo.
     pub deferred: Vec<ScheduledTaskRun>,
+    /// `true` quando esta chamada não verificou nada porque outra
+    /// verificação (tick global ou botão manual) já estava em
+    /// andamento neste processo. É o aviso honesto para a tela: a
+    /// verificação em curso cobre as vencidas, sem disparo em dobro.
+    pub already_running: bool,
 }
 
 /// Trabalho de disparo de uma ocorrência reivindicada: tudo que o

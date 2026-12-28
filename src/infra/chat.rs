@@ -388,6 +388,158 @@ pub(crate) async fn create_session_with_id(
     Ok(row)
 }
 
+/// Cria (ou reusa) a conversa determinística já com a primeira
+/// mensagem do proprietário, numa transação só.
+///
+/// Existe para o disparo de tarefa programada da Tina: conversa e
+/// instrução nascem juntas ou não nascem. Se a mensagem for inválida
+/// ou a transação falhar, nenhuma conversa vazia fica no histórico
+/// nem a conversa ativa anterior é arquivada à toa. Repetir com os
+/// mesmos IDs devolve a mesma conversa sem duplicar a mensagem
+/// (mesma idempotência de `create_session_with_id` +
+/// `append_message_with_id`).
+pub(crate) async fn create_session_with_message_with_id(
+    pool: &SqlitePool,
+    installation: &str,
+    session_id: &str,
+    title: &str,
+    message_id: &str,
+    content: &str,
+) -> Result<ChatSession> {
+    let title = title.trim();
+    if title.is_empty()
+        || title.chars().count() > 120
+        || Uuid::parse_str(session_id).is_err()
+        || Uuid::parse_str(message_id).is_err()
+        || content.trim().is_empty()
+        || content.len() > MAX_USER_MESSAGE_BYTES
+    {
+        return Err(TinaError::Other("conversa inválida".into()));
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    archive_expired_tina(&mut tx, installation).await?;
+    let existing = fetch_tina_session(&mut tx, installation, session_id).await?;
+    if let Some(existing) = &existing {
+        if existing.title != title {
+            return Err(TinaError::Unauthorized(
+                "identificador de conversa indisponível".into(),
+            ));
+        }
+    } else {
+        // Tina é uma só: começar uma sessão nova arquiva a ativa
+        // anterior, na mesma transação da mensagem.
+        sqlx::query(
+            "UPDATE chat_sessions SET archived_at = COALESCE(archived_at, datetime('now')) \
+             WHERE installation_id = ? AND employee_id IS NULL AND department_id IS NULL \
+               AND archived_at IS NULL",
+        )
+        .bind(installation)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO chat_sessions(id, installation_id, title) VALUES (?, ?, ?)")
+            .bind(session_id)
+            .bind(installation)
+            .bind(title)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // Mensagem do proprietário só entra em sessão ativa; se ela já
+    // existe com o mesmo ID e conteúdo, repetir é idempotente mesmo
+    // que a sessão tenha arquivado depois.
+    sqlx::query(
+        "INSERT INTO chat_messages(id, session_id, installation_id, role, content) \
+         SELECT ?, id, installation_id, 'user', ? FROM chat_sessions \
+         WHERE id = ? AND installation_id = ? \
+           AND employee_id IS NULL AND department_id IS NULL \
+           AND archived_at IS NULL \
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(message_id)
+    .bind(content)
+    .bind(session_id)
+    .bind(installation)
+    .execute(&mut *tx)
+    .await?;
+    let message_present: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM chat_messages \
+         WHERE id = ? AND installation_id = ? AND session_id = ? \
+           AND role = 'user' AND content = ?",
+    )
+    .bind(message_id)
+    .bind(installation)
+    .bind(session_id)
+    .bind(content)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if message_present.is_none() {
+        // Sem commit: a conversa recém-criada nesta transação some
+        // junto, sem conversa vazia órfã.
+        return Err(TinaError::Unauthorized(
+            "identificador de mensagem indisponível".into(),
+        ));
+    }
+    sqlx::query(
+        "UPDATE chat_sessions SET updated_at = datetime('now') \
+         WHERE id = ? AND installation_id = ?",
+    )
+    .bind(session_id)
+    .bind(installation)
+    .execute(&mut *tx)
+    .await?;
+    let row = fetch_tina_session(&mut tx, installation, session_id)
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("identificador de conversa indisponível".into()))?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+/// Remove uma conversa da Tina somente se ela estiver vazia.
+///
+/// Limpeza estreita da conversa determinística de uma ocorrência que
+/// virou `skipped` sem executar (ex.: nasceu vazia numa tentativa
+/// ocupada de versão anterior): só apaga exatamente a sessão pedida,
+/// da instalação autenticada, sem nenhuma mensagem e sem nada
+/// apontando para ela. Com mensagem ou referência, não toca.
+pub(crate) async fn delete_empty_tina_session_with_id(
+    pool: &SqlitePool,
+    installation: &str,
+    session_id: &str,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "DELETE FROM chat_sessions \
+         WHERE id = ? AND installation_id = ? \
+           AND employee_id IS NULL AND department_id IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM chat_messages \
+                           WHERE session_id = chat_sessions.id \
+                             AND installation_id = chat_sessions.installation_id) \
+           AND NOT EXISTS (SELECT 1 FROM chat_sessions continued \
+                           WHERE continued.continued_from_session_id = chat_sessions.id) \
+           AND NOT EXISTS (SELECT 1 FROM chat_department_proposals \
+                           WHERE session_id = chat_sessions.id \
+                             AND installation_id = chat_sessions.installation_id) \
+           AND NOT EXISTS (SELECT 1 FROM chat_organization_proposals \
+                           WHERE session_id = chat_sessions.id \
+                             AND installation_id = chat_sessions.installation_id) \
+           AND NOT EXISTS (SELECT 1 FROM chat_position_proposals \
+                           WHERE session_id = chat_sessions.id \
+                             AND installation_id = chat_sessions.installation_id) \
+           AND NOT EXISTS (SELECT 1 FROM chat_tool_access_proposals \
+                           WHERE session_id = chat_sessions.id \
+                             AND installation_id = chat_sessions.installation_id) \
+           AND NOT EXISTS (SELECT 1 FROM chat_contract_drafts \
+                           WHERE session_id = chat_sessions.id \
+                             AND installation_id = chat_sessions.installation_id) \
+           AND NOT EXISTS (SELECT 1 FROM chat_tool_plans \
+                           WHERE session_id = chat_sessions.id \
+                             AND installation_id = chat_sessions.installation_id)",
+    )
+    .bind(session_id)
+    .bind(installation)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// Estado da sessão da Tina: arquiva a vencida, devolve ativa e histórico.
 ///
 /// Proatividade real: se não houver sessão ativa e houver pendência

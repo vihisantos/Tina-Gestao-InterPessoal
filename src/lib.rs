@@ -726,9 +726,14 @@ impl TinaApp {
         // já cobre as vencidas) — sem isso, a recuperação de
         // interrompidas de uma chamada marcaria `failed` uma
         // execução `running` legítima e longa da outra, e o
-        // `completed` real se perderia no histórico.
+        // `completed` real se perderia no histórico. O retorno marca
+        // `already_running` para a tela avisar o proprietário em vez
+        // de fingir que nada estava vencido.
         let Ok(_dispatch_guard) = self.scheduled_dispatch.try_lock() else {
-            return Ok(infra::scheduled_tasks::DispatchOutcome::default());
+            return Ok(infra::scheduled_tasks::DispatchOutcome {
+                already_running: true,
+                ..Default::default()
+            });
         };
         let pool = self.database.pool();
         let installation = self.config.installation_id.clone();
@@ -744,6 +749,7 @@ impl TinaApp {
             skipped: claim.skipped,
             dispatched: recovered,
             deferred: Vec::new(),
+            already_running: false,
         };
         // Uma geração por vez (o mesmo cadeado do chat manual):
         // despacha em sequência, com teto por verificação para o tick
@@ -756,7 +762,21 @@ impl TinaApp {
                 .await?
             {
                 scheduled::BeginDispatch::AlreadyTaken => continue,
-                scheduled::BeginDispatch::Skipped(run) => outcome.dispatched.push(run),
+                scheduled::BeginDispatch::Skipped(run) => {
+                    // Ocorrência que não executou não deixa conversa
+                    // vazia no histórico: se uma tentativa ocupada
+                    // anterior (versão antiga) criou a conversa
+                    // determinística sem mensagem, ela sai agora —
+                    // só ela, só vazia, só nesta instalação. Com
+                    // mensagem, nada é tocado.
+                    let _ = infra::chat::delete_empty_tina_session_with_id(
+                        pool,
+                        &installation,
+                        &scheduled_message_id(&run.id, "session"),
+                    )
+                    .await;
+                    outcome.dispatched.push(run);
+                }
                 scheduled::BeginDispatch::Started(job) => {
                     // Só agora o trabalho realmente começou.
                     on_started(&job);
@@ -854,25 +874,32 @@ impl TinaApp {
                     .chars()
                     .take(120)
                     .collect();
-                // Conversa e mensagem com IDs determinísticos da
-                // ocorrência: se outra geração estiver ativa, a
-                // ocorrência volta para a fila e a próxima tentativa
-                // reusa a mesma conversa e a mesma mensagem, sem
-                // criar uma conversa órfã duplicada a cada tick.
-                // `owner_append_chat_with_id` pega o cadeado de
-                // geração antes de anexar, então ocupado nem anexa.
-                let session = self
-                    .owner_create_chat_with_id(
+                // O cadeado de geração é pego ANTES de criar a
+                // conversa: Tina ocupada devolve o erro de fila sem
+                // criar conversa nenhuma (nem arquivar a ativa), e
+                // a ocorrência volta para `queued`. Com o cadeado na
+                // mão, conversa e instrução nascem juntas numa
+                // transação só, com IDs determinísticos da
+                // ocorrência — repetir reusa a mesma conversa e a
+                // mesma mensagem, sem duplicar nem deixar conversa
+                // vazia se a ocorrência depois virar `skipped`.
+                self.require_owner(Operation::Write)?;
+                let session = {
+                    let _generation_guard = self
+                        .chat_generation
+                        .try_lock()
+                        .map_err(|_| TinaError::Other("já existe uma geração ativa".into()))?;
+                    self.require_owner(Operation::Write)?;
+                    infra::chat::create_session_with_message_with_id(
+                        self.database.pool(),
+                        &self.config.installation_id,
                         &scheduled_message_id(&job.run_id, "session"),
                         &title,
+                        &scheduled_message_id(&job.run_id, "user"),
+                        &prompt,
                     )
-                    .await?;
-                self.owner_append_chat_with_id(
-                    &session.id,
-                    &scheduled_message_id(&job.run_id, "user"),
-                    &prompt,
-                )
-                .await?;
+                    .await?
+                };
                 let (_cancel_tx, cancel_rx) = watch::channel(false);
                 let answer = self
                     .owner_generate_chat(&session.id, cancel_rx, |_| Ok(()))

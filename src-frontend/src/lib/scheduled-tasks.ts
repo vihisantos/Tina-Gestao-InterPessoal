@@ -104,6 +104,8 @@ export type DispatchDueOutcome = {
   skipped: ScheduledTaskRun[];
   dispatched: ScheduledTaskRun[];
   deferred: ScheduledTaskRun[];
+  /** Outra verificação já estava em andamento; esta não verificou nada. */
+  alreadyRunning: boolean;
 };
 
 /** Verificação global: reivindica vencidas e dispara as ocorrências. */

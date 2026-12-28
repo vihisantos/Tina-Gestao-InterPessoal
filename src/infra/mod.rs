@@ -9,6 +9,8 @@ mod agent_model_profile;
 mod agent_permissions;
 mod assignment;
 pub mod audit;
+/// Backup completo da instalação: exportar, validar e importar (#44).
+pub mod backup;
 /// Reporte de incapacidade e escalonamento ao supervisor (#31/#22).
 pub mod capacity_report;
 pub mod chat;

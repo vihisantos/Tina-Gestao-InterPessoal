@@ -1,0 +1,110 @@
+# Backup completo da instalação (issue #44)
+
+Núcleo backend do backup completo: exportar a instalação inteira, validar um
+arquivo de backup e importar substituindo a instalação de destino. A tela em
+Ajustes > Memória e dados vem depois, sobre este núcleo
+(`src/infra/backup.rs`). Sem migration nova.
+
+## Formato (versão 1)
+
+Arquivo `.tina-backup`, cifrado com senha própria do backup:
+
+```text
+[magic "TINABKP1"][u32 LE: tamanho do cabeçalho][cabeçalho JSON]
+[AES-256-GCM( manifesto + itens )]
+```
+
+- **Cabeçalho em claro**: só parâmetros criptográficos (formato, KDF, cifra,
+  salt, nonce, parâmetros do Argon2). Nenhum dado da instalação. O cabeçalho
+  entra como dado associado (AAD) da cifra, então adulterar qualquer byte do
+  arquivo — cabeçalho ou conteúdo — faz a leitura falhar.
+- **Chave**: Argon2id a partir da senha do backup (12 a 256 caracteres), salt
+  aleatório de 16 bytes, parâmetros padrão gravados no cabeçalho e validados
+  com limites na leitura (cabeçalho forjado não trava a importação pedindo
+  memória absurda). Cifra AES-256-GCM com nonce aleatório de 12 bytes.
+  Mesmas bibliotecas já usadas na recuperação de chave do proprietário.
+- **Manifesto** (dentro da cifra): versão do formato, data/hora da exportação,
+  versão do app, versão de schema (maior migration do banco), identidade da
+  instalação e do proprietário, lista de segredos excluídos e, por item,
+  nome, tamanho e SHA-256.
+- **Itens**: `tina.db` — snapshot consistente via `VACUUM INTO` (WAL já
+  integrado, nunca cópia de banco aberto) — e `config.json` — somente
+  configurações não secretas (NVIDIA sem chave, segurança, funcionalidades),
+  sem caminhos da máquina de origem.
+
+## Segredos: o que fica fora, e por quê
+
+Decisão registrada: **segredo nenhum vai em texto puro, e os segredos do
+cofre do Windows ficam fora do backup** (não cifrados dentro dele):
+
+| Segredo | Onde vive | No backup |
+| --- | --- | --- |
+| Chave NVIDIA | Cofre do Windows (`Tina.NVIDIA`) | Fora. Colar de novo após importar em outro PC |
+| Chave do cofre do proprietário | Cofre do Windows | Fora. Restaurada no login a partir da cópia cifrada `owner_key_recovery` que já existe no banco |
+| Chaves privadas de assinatura dos agentes | Cofre do Windows | Fora. O banco só tem chaves públicas; credenciais podem precisar de reemissão |
+| Senha do proprietário / kit de recuperação | Hash Argon2id e cópia cifrada no banco | Viajam dentro do banco, que viaja cifrado |
+
+Motivo: um arquivo de backup que carrega a chave NVIDIA e a chave do cofre
+viraria a chave de tudo para quem obtiver o arquivo e a senha. Fora do
+backup, o pior caso continua limitado aos dados da instalação, e reconectar
+o provedor após a migração é o comportamento esperado. A senha do backup é
+independente da senha do proprietário; **senha do backup perdida não tem
+recuperação** — o arquivo é ilegível sem ela, sem falsa promessa.
+
+## Exportar
+
+`export_backup(pool, config, destino, senha)`:
+
+1. Valida a senha e recusa destino já existente (nunca sobrescreve).
+2. Gera snapshot consistente, confere integridade e que a identidade da
+   configuração existe no banco (configuração trocada não exporta).
+3. Monta manifesto com SHA-256 por item, cifra e grava sem sobrescrever.
+4. Relê e decifra o arquivo gravado em memória antes de declarar sucesso;
+   se não conferir, remove o arquivo e falha.
+5. Devolve manifesto, tamanho e SHA-256 do arquivo para conferência externa.
+
+## Validar (sem importar)
+
+`validate_backup(arquivo, senha)` confere, sem tocar instalação alguma:
+senha e autenticidade (GCM), checksums dos itens, integridade do SQLite
+(`integrity_check` e `foreign_key_check`) em staging temporário,
+compatibilidade de schema (backup de versão mais nova do app é recusado com
+orientação de atualizar; backup antigo importa e as migrations avançam na
+abertura normal), tabelas esperadas e identidade da instalação batendo entre
+manifesto, configuração e banco. Devolve o manifesto para a tela mostrar o
+que seria importado.
+
+## Importar
+
+`import_backup(arquivo, senha, diretório de destino, confirmação)`:
+
+1. Exige a confirmação explícita digitada `IMPORTAR` antes de qualquer
+   escrita.
+2. Valida tudo (acima) e prepara banco e configuração em staging dentro do
+   destino (mesmo volume, troca final por rename).
+3. **Backup prévio verificado do destino** em `backups/pre-import-*.db`
+   (snapshot `VACUUM INTO` + integridade; se o banco atual estiver ilegível,
+   cópia byte a byte de banco/WAL/SHM conferida por SHA-256, para nunca
+   destruir a única cópia) e cópia do `tina.toml` anterior. Se preservar o
+   destino falhar, nada é importado.
+4. Troca banco e configuração por rename, removendo WAL/SHM do banco antigo,
+   e verifica o banco já no lugar. Falha em qualquer ponto devolve o banco
+   e a configuração anteriores (rollback) e propaga o erro.
+5. A identidade da instalação importada é preservada (organizações,
+   funcionários, conversas e memória continuam dela); os caminhos da
+   configuração passam a ser os do destino.
+
+Quem chama deve garantir que o app não está com o banco do destino aberto
+durante a importação — a tela futura fecha o acesso antes de chamar o núcleo.
+Importar a mesma instalação em dois PCs ao mesmo tempo continua sendo
+responsabilidade do proprietário: as duas cópias divergem a partir daí.
+
+## Limites honestos desta entrega
+
+- Sem tela ainda (Ajustes > Memória e dados depois do modal de Ajustes).
+- Sem recorrência/agendamento de backup e sem nuvem.
+- Arquivo limitado a 2 GiB na leitura; conteúdo é processado em memória.
+- Banco SQLite em repouso continua sem cifra própria (decisão separada);
+  o arquivo de backup, sim, é cifrado.
+- Validação em Windows limpo (instalar, importar, entrar) entra com a tela
+  e o instalador (#187); aqui os testes rodam só em bancos descartáveis.

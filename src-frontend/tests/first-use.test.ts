@@ -4,6 +4,7 @@ import FirstUseGuide from '../src/lib/components/FirstUseGuide.svelte';
 import {
   decideFirstUse,
   firstUseResumeStep,
+  firstUseStepAfterKey,
   firstUseSummary,
   FIRST_USE_MARKER_KEY,
   type FirstUseProbe
@@ -77,6 +78,24 @@ describe('primeiro uso: quem vê e onde retoma', () => {
       show: true,
       step: 'funcionario'
     });
+  });
+
+  it('sair da chave vai para a primeira etapa que falta, sem repetir organização', () => {
+    // Retomada sem chave: pulou a chave, criou organização e
+    // funcionário, fechou e reabriu. Sair da chave não pode cair no
+    // formulário vazio de organização.
+    expect(
+      firstUseStepAfterKey({ hasCompany: false, hasEmployee: false, modelApproved: false })
+    ).toBe('organizacao');
+    expect(
+      firstUseStepAfterKey({ hasCompany: true, hasEmployee: false, modelApproved: false })
+    ).toBe('funcionario');
+    expect(
+      firstUseStepAfterKey({ hasCompany: true, hasEmployee: true, modelApproved: false })
+    ).toBe('modelo');
+    expect(
+      firstUseStepAfterKey({ hasCompany: true, hasEmployee: true, modelApproved: true })
+    ).toBe('pronto');
   });
 
   it('resumo final é honesto sobre o que ficou para depois', () => {
@@ -207,7 +226,11 @@ describe('primeiro uso: fluxo na tela', () => {
     await waitFor(() => expect(view.getByText(/modelo aprovado/)).toBeTruthy());
     expect(invokeMock).toHaveBeenCalledWith(
       'chat_approve_agent_model',
-      expect.objectContaining({ employeeId: 'fun1', nvidiaModelId: 'modelo-x' })
+      expect.objectContaining({
+        employeeId: 'fun1',
+        nvidiaModelId: 'modelo-x',
+        justification: 'Combina com atendimento.'
+      })
     );
     await fireEvent.click(view.getByRole('button', { name: 'Conversar com a Tina' }));
     expect(onDone).toHaveBeenCalledWith(expect.stringContaining('Olá, Tina!'));
@@ -228,5 +251,151 @@ describe('primeiro uso: fluxo na tela', () => {
     await fireEvent.click(view.getByRole('button', { name: 'Conversar com a Tina' }));
     expect(onDone).toHaveBeenCalledWith(undefined);
     expect(window.localStorage.getItem(FIRST_USE_MARKER_KEY)).toBe('concluido');
+  });
+
+  // B1 da auditoria da PR #217: quem pulou a chave, criou organização
+  // e funcionário, fechou o app e reabriu retoma na chave; ao sair
+  // dela vai para o modelo que falta, sem formulário de organização.
+  function resumeWithoutKeyMock() {
+    let hasKey = false;
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'chat_has_key':
+          return hasKey;
+        case 'chat_set_key':
+          hasKey = true;
+          return undefined;
+        case 'list_companies':
+          return [{ id: 'emp1', name: 'Pessoal', kind: 'personal' }];
+        case 'list_employee_directory':
+          return [
+            {
+              id: 'fun1',
+              name: 'Lia',
+              positionId: 'pos1',
+              position: 'Atendimento',
+              departmentId: 'dep1',
+              department: 'Geral',
+              companyId: 'emp1',
+              company: 'Pessoal',
+              active: true
+            }
+          ];
+        case 'chat_list':
+          return [];
+        case 'chat_employee_approved_model':
+          return null;
+        case 'chat_recommend_agent_model':
+          return {
+            recommended_model_id: 'modelo-x',
+            justification: 'Combina com atendimento.',
+            company_id: 'emp1',
+            department_id: 'dep1',
+            position_id: 'pos1'
+          };
+        default:
+          throw new Error(`comando inesperado ${command}`);
+      }
+    });
+  }
+
+  it('retomada sem chave com organização e funcionário: pular a chave vai ao modelo', async () => {
+    window.localStorage.setItem(FIRST_USE_MARKER_KEY, 'em-andamento');
+    resumeWithoutKeyMock();
+    const view = render(FirstUseGuide, { props: { onDone: vi.fn() } });
+    await view.findByLabelText(/Cole sua chave da NVIDIA/);
+    await fireEvent.click(view.getByRole('button', { name: 'Pular por agora' }));
+    await waitFor(() => expect(view.getByText(/modelo-x/)).toBeTruthy());
+    expect(view.queryByText('Agora, a sua organização')).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalledWith('create_company', expect.anything());
+  });
+
+  it('retomada sem chave com organização e funcionário: salvar a chave vai ao modelo', async () => {
+    window.localStorage.setItem(FIRST_USE_MARKER_KEY, 'em-andamento');
+    resumeWithoutKeyMock();
+    const view = render(FirstUseGuide, { props: { onDone: vi.fn() } });
+    const keyInput = await view.findByLabelText(/Cole sua chave da NVIDIA/);
+    await fireEvent.input(keyInput, { target: { value: 'nvapi-exemplo' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Salvar no cofre do Windows' }));
+    await waitFor(() =>
+      expect(
+        (view.getByRole('button', { name: 'Continuar' }) as HTMLButtonElement).disabled
+      ).toBe(false)
+    );
+    await fireEvent.click(view.getByRole('button', { name: 'Continuar' }));
+    await waitFor(() => expect(view.getByText(/modelo-x/)).toBeTruthy());
+    expect(view.queryByText('Agora, a sua organização')).toBeNull();
+  });
+
+  it('retomada sem chave só com organização: sair da chave vai ao funcionário', async () => {
+    window.localStorage.setItem(FIRST_USE_MARKER_KEY, 'em-andamento');
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'chat_has_key') return false;
+      if (command === 'list_companies')
+        return [{ id: 'emp1', name: 'Pessoal', kind: 'personal' }];
+      return [];
+    });
+    const view = render(FirstUseGuide, { props: { onDone: vi.fn() } });
+    await view.findByLabelText(/Cole sua chave da NVIDIA/);
+    await fireEvent.click(view.getByRole('button', { name: 'Pular por agora' }));
+    await view.findByLabelText(/Nome dele/);
+    expect(view.queryByText('Agora, a sua organização')).toBeNull();
+  });
+
+  it('falha no meio da criação do funcionário: nova tentativa não duplica departamento nem cargo', async () => {
+    window.localStorage.setItem(FIRST_USE_MARKER_KEY, 'em-andamento');
+    let departments: { id: string; name: string; code: string }[] = [];
+    let positions: { id: string; name: string }[] = [];
+    let employeeAttempts = 0;
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'chat_has_key':
+          return true;
+        case 'list_companies':
+          return [{ id: 'emp1', name: 'Pessoal', kind: 'personal' }];
+        case 'list_employee_directory':
+        case 'chat_list':
+          return [];
+        case 'list_departments':
+          return departments;
+        case 'create_department':
+          departments = [{ id: 'dep1', name: 'Geral', code: 'GERAL' }];
+          return departments[0];
+        case 'list_positions':
+          return positions;
+        case 'create_position':
+          positions = [{ id: 'pos1', name: 'Atendimento' }];
+          return positions[0];
+        case 'create_employee':
+          employeeAttempts += 1;
+          if (employeeAttempts === 1) throw new Error('falha simulada');
+          return { id: 'fun1', name: 'Lia' };
+        case 'chat_recommend_agent_model':
+          return {
+            recommended_model_id: 'modelo-x',
+            justification: 'Combina com atendimento.',
+            company_id: 'emp1',
+            department_id: 'dep1',
+            position_id: 'pos1'
+          };
+        default:
+          throw new Error(`comando inesperado ${command}`);
+      }
+    });
+    const view = render(FirstUseGuide, { props: { onDone: vi.fn() } });
+    await fireEvent.input(await view.findByLabelText(/Nome dele/), {
+      target: { value: 'Lia' }
+    });
+    await fireEvent.input(view.getByLabelText(/Função/), {
+      target: { value: 'Atendimento' }
+    });
+    await fireEvent.click(view.getByRole('button', { name: 'Criar funcionário' }));
+    await waitFor(() => expect(view.getByText(/falha simulada/)).toBeTruthy());
+    await fireEvent.click(view.getByRole('button', { name: 'Criar funcionário' }));
+    await waitFor(() => expect(view.getByText(/modelo-x/)).toBeTruthy());
+    const calls = invokeMock.mock.calls.map(([command]) => command);
+    expect(calls.filter((command) => command === 'create_department')).toHaveLength(1);
+    expect(calls.filter((command) => command === 'create_position')).toHaveLength(1);
+    expect(calls.filter((command) => command === 'create_employee')).toHaveLength(2);
   });
 });

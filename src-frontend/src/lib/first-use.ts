@@ -37,6 +37,25 @@ export function firstUseResumeStep(probe: FirstUseProbe): FirstUseStep {
   return 'pronto';
 }
 
+/**
+ * Primeira etapa que falta depois da chave, segundo os dados já
+ * conhecidos. Quem pulou a chave, criou organização e funcionário,
+ * fechou o app e reabriu retoma na chave; ao sair dela (salvando ou
+ * pulando de novo) vai para o que falta de verdade, nunca de volta
+ * ao formulário vazio de organização, que duplicaria a organização
+ * ou pularia a aprovação do modelo.
+ */
+export function firstUseStepAfterKey(state: {
+  hasCompany: boolean;
+  hasEmployee: boolean;
+  modelApproved: boolean;
+}): FirstUseStep {
+  if (!state.hasCompany) return 'organizacao';
+  if (!state.hasEmployee) return 'funcionario';
+  if (!state.modelApproved) return 'modelo';
+  return 'pronto';
+}
+
 export function decideFirstUse(marker: FirstUseMarker, probe: FirstUseProbe): FirstUseDecision {
   if (marker === 'concluido') return { show: false, markConcluded: false };
   if (marker === null) {
@@ -94,14 +113,14 @@ export function firstUseSummary(probe: {
   );
   lines.push(
     probe.companyName
-      ? `Organização ${probe.companyName} criada.`
+      ? `Organização ${probe.companyName} está pronta.`
       : 'Nenhuma organização criada por enquanto. Você cria depois na tela Organizações.'
   );
   if (probe.employeeName) {
     lines.push(
       probe.modelApproved
-        ? `${probe.employeeName} entrou na equipe com modelo aprovado.`
-        : `${probe.employeeName} entrou na equipe. O modelo dele você aprova depois na tela Pessoal.`
+        ? `${probe.employeeName} está na equipe com modelo aprovado.`
+        : `${probe.employeeName} está na equipe. O modelo dele você aprova depois na tela Pessoal.`
     );
   } else if (probe.companyName) {
     lines.push('Nenhum funcionário criado por enquanto. Você cria depois na tela Pessoal.');

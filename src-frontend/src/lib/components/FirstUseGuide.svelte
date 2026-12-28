@@ -12,6 +12,7 @@
   import NvidiaKeySettings from './NvidiaKeySettings.svelte';
   import {
     decideFirstUse,
+    firstUseStepAfterKey,
     firstUseStepIndex,
     firstUseSummary,
     readFirstUseMarker,
@@ -173,6 +174,35 @@
     })();
   });
 
+  // Sair da chave (Continuar com chave salva ou Pular) vai para a
+  // primeira etapa que falta segundo os dados já conhecidos: quem
+  // retomou sem chave já tendo organização e funcionário não cai de
+  // novo no formulário vazio de organização.
+  function leaveKeyStep() {
+    step = firstUseStepAfterKey({
+      hasCompany: company !== null,
+      hasEmployee: employee !== null,
+      modelApproved
+    });
+    if (step === 'modelo') void loadRecommendation();
+  }
+
+  // Visto só em etapa feita de verdade: etapa pulada não ganha visto.
+  function isStepDone(id: FirstUseStep): boolean {
+    switch (id) {
+      case 'chave':
+        return hasKey;
+      case 'organizacao':
+        return company !== null;
+      case 'funcionario':
+        return employee !== null;
+      case 'modelo':
+        return modelApproved;
+      case 'pronto':
+        return false;
+    }
+  }
+
   function finish(prefill?: string) {
     if (!preview) writeFirstUseMarker(window.localStorage, 'concluido');
     onDone(prefill);
@@ -291,7 +321,7 @@
         departmentId: recommendation.department_id,
         positionId: recommendation.position_id,
         nvidiaModelId: recommendation.recommended_model_id,
-        justification: 'Modelo recomendado pela Tina no primeiro uso, aceito pelo proprietário.'
+        justification: recommendation.justification
       });
       modelApproved = true;
       step = 'pronto';
@@ -323,12 +353,12 @@
         <ol class="steps" aria-label="Etapas">
           {#each FIRST_USE_STEPS as item, index (item.id)}
             <li
-              class:done={index < stepIndex}
+              class:done={isStepDone(item.id)}
               class:current={index === stepIndex}
               aria-current={index === stepIndex ? 'step' : undefined}
             >
               <span class="step-dot" aria-hidden="true">
-                {#if index < stepIndex}
+                {#if isStepDone(item.id)}
                   <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9.5 18 20 6.5" /></svg>
                 {:else}
                   {index + 1}
@@ -360,11 +390,11 @@
               class="primary"
               type="button"
               disabled={!hasKey || busy}
-              onclick={() => (step = 'organizacao')}
+              onclick={leaveKeyStep}
             >
               Continuar
             </button>
-            <button class="ghost" type="button" disabled={busy} onclick={() => (step = 'organizacao')}>
+            <button class="ghost" type="button" disabled={busy} onclick={leaveKeyStep}>
               Pular por agora
             </button>
           </div>
@@ -418,7 +448,8 @@
           <p>
             Funcionário é um ajudante de IA com nome e função dentro de
             {company ? ` ${company.name}` : ' da sua organização'}. Ele entra no departamento
-            Geral e você organiza a estrutura depois, com calma.
+            Geral ou, se a organização já tiver outro departamento, no primeiro que existir.
+            Você organiza a estrutura depois, com calma.
           </p>
           <form onsubmit={createEmployee}>
             <label class="field">

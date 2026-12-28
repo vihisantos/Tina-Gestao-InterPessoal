@@ -63,8 +63,13 @@ concorrentes, nunca geram duas execuções para o mesmo horário.
 
 ## Disparo pelo caminho real
 
-Na mesma verificação, cada ocorrência `queued` (inclusive uma
-reivindicada antes de o app fechar) é despachada uma por vez:
+Na mesma verificação, cada ocorrência `queued` é despachada uma por
+vez, desde que ainda esteja dentro da tolerância de 30 minutos a
+partir do horário previsto (inclusive uma reivindicada antes de o
+app fechar ou adiada porque outra conversa estava em andamento).
+Além da tolerância, ela vira `skipped` com motivo em vez de executar
+instrução velha muito depois do horário — a mesma política de perda
+vale para ocorrência não reivindicada e para `queued`/`deferred`:
 
 1. **Revalidação no disparo**: tarefa pausada ou removida depois do
    claim não executa; funcionário designado precisa continuar ativo
@@ -92,7 +97,13 @@ reivindicada antes de o app fechar) é despachada uma por vez:
    seguinte, sem fingir conclusão.
 
 Com a sessão do proprietário bloqueada nada dispara: o disparo exige
-a mesma sessão do uso manual.
+a mesma sessão do uso manual. Bloquear a sessão no meio de um disparo
+já começado não o cancela (como numa conversa manual em andamento);
+só as verificações seguintes deixam de disparar. Verificações
+simultâneas (tick global e botão manual) nunca rodam ao mesmo tempo:
+a segunda retorna sem despachar, porque a primeira já cobre as
+vencidas — assim nenhuma verificação marca como interrompida uma
+execução longa ainda em andamento da outra.
 
 ## Ocorrência perdida vira `skipped`, sem catch-up
 
@@ -101,7 +112,11 @@ segundo plano nem execução retroativa. Ao reabrir, cada ocorrência
 vencida há mais de 30 minutos é registrada no histórico como
 `skipped` (perdida), com o motivo, e o agendamento avança para a
 próxima ocorrência futura. Nada é declarado executado sem ter sido,
-e não há catch-up silencioso do trabalho acumulado.
+e não há catch-up silencioso do trabalho acumulado. O mesmo limite
+vale para a ocorrência já reivindicada (`queued`) que aguardou além
+dos 30 minutos, por exemplo adiada por conversa ocupada ou
+reivindicada antes de o app fechar: ela também vira `skipped` com
+motivo, sem executar fora do horário.
 
 ## Tarefa pausada não dispara
 
@@ -124,5 +139,9 @@ Tina fechada.
   parede de São Paulo.
 - Cancelar uma execução programada em andamento pela tela (hoje ela
   termina ou falha; o histórico registra o desfecho).
+- Erro tipado de geração ocupada no lugar do marcador de texto comum
+  aos produtores (chat da Tina e executor do funcionário).
+- Validar na criação se título + instrução cabem no limite do
+  executor do funcionário, em vez de registrar `failed` no disparo.
 
 Refs #26, Refs #30.

@@ -17,9 +17,9 @@ use sqlx::SqlitePool;
 use std::str::FromStr;
 
 use crate::infra::scheduled_tasks::{
-    claim_due_scheduled_tasks, create_scheduled_task, list_scheduled_task_runs,
+    begin_dispatch, claim_due_scheduled_tasks, create_scheduled_task, list_scheduled_task_runs,
     list_scheduled_tasks, pause_scheduled_task, remove_scheduled_task, resume_scheduled_task,
-    NewScheduledTask, ScheduleKind,
+    BeginDispatch, DispatchJob, NewScheduledTask, ScheduleKind,
 };
 
 fn cleanup(path: &str) {
@@ -678,5 +678,299 @@ async fn falha_do_disparo_registra_motivo() {
         .as_deref()
         .unwrap_or_default()
         .contains("chave NVIDIA"));
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn tina_ocupada_nao_duplica_conversa_nem_mensagem() {
+    // B1 da auditoria da PR #224: no caminho real da Tina, tentativa
+    // com outra geração ativa não pode criar uma conversa órfã nova a
+    // cada tick. Conversa e mensagem têm IDs determinísticos da
+    // ocorrência; ocupado nem anexa, e repetir não duplica.
+    let (app, path, _installation, _employee) = app_with_employee("dispatch-tina-busy").await;
+    let job = DispatchJob {
+        run_id: "ocorrencia-tina-ocupada".into(),
+        task_id: "tarefa-tina-ocupada".into(),
+        title: "Resumo programado".into(),
+        instruction: "Resumir as pendências.".into(),
+        employee_id: None,
+        employee_name: None,
+        scheduled_for: "2026-12-28T12:00:00Z".into(),
+    };
+    // Outra geração em andamento segura o cadeado do chat.
+    let guard = app.chat_generation.lock().await;
+    for _ in 0..3 {
+        let error = app.execute_scheduled_job(&job).await.unwrap_err();
+        assert!(
+            error.to_string().contains("existe uma gera"),
+            "ocupado precisa ser reconhecido como fila: {error}"
+        );
+    }
+    let sessions = app.owner_list_chats().await.unwrap();
+    assert_eq!(sessions.len(), 1, "três ticks ocupados, uma conversa só");
+    assert_eq!(sessions[0].title, "Tarefa programada: Resumo programado");
+    let messages = app.owner_chat_messages(&sessions[0].id).await.unwrap();
+    assert!(messages.is_empty(), "ocupado não anexa a instrução");
+    drop(guard);
+    // Liberado o cadeado, a instrução entra uma única vez na mesma
+    // conversa. A geração em si falha neste ambiente sem chave/cofre,
+    // mas repetir a tentativa não duplica sessão nem mensagem.
+    let _ = app.execute_scheduled_job(&job).await;
+    let _ = app.execute_scheduled_job(&job).await;
+    let sessions = app.owner_list_chats().await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    let messages = app.owner_chat_messages(&sessions[0].id).await.unwrap();
+    assert_eq!(messages.len(), 1, "instrução registrada uma única vez");
+    assert!(messages[0].content.contains("Resumir as pendências."));
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn queued_adiada_alem_da_tolerancia_vira_skipped_sem_executar() {
+    // B2 da auditoria da PR #224: a tolerância de perda de 30 min vale
+    // também para ocorrência já reivindicada. Adiada por conversa
+    // ocupada além do limite, ou reivindicada antes de o app fechar e
+    // só vista horas depois, ela vira `skipped` com motivo em vez de
+    // executar instrução velha fora do horário.
+    let (app, path, _installation, _employee) = app_with_employee("dispatch-stale").await;
+    let pool = app
+        .owner_database(crate::core::authorization::Operation::Write)
+        .unwrap()
+        .pool()
+        .clone();
+    let executions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Fase 1: adiada por conversa ocupada e depois envelhecida.
+    due_once_task(&app, None).await;
+    let first = app
+        .dispatch_due_scheduled_tasks_with(
+            |_| async {
+                Err(crate::error::TinaError::Other(
+                    "já existe uma geração ativa".into(),
+                ))
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.deferred.len(), 1);
+    let stale =
+        (Utc::now() - Duration::minutes(31)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    sqlx::query("UPDATE scheduled_task_runs SET scheduled_for = ? WHERE status = 'queued'")
+        .bind(&stale)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let seen = executions.clone();
+    let outcome = app
+        .dispatch_due_scheduled_tasks_with(
+            move |_| {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok("não deveria rodar".to_string())
+                }
+            },
+            |_| panic!("indicador não pode nascer sem execução"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.dispatched.len(), 1);
+    assert_eq!(outcome.dispatched[0].status, "skipped");
+    assert!(outcome.dispatched[0]
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("tolerância de 30 minutos"));
+    assert!(outcome.deferred.is_empty());
+    // Fase 2: reivindicada e só avaliada muito depois (app fechou
+    // entre o claim e o disparo).
+    due_once_task(&app, None).await;
+    let claim = app.owner_claim_due_scheduled_tasks().await.unwrap();
+    assert_eq!(claim.claimed.len(), 1);
+    let stale =
+        (Utc::now() - Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    sqlx::query("UPDATE scheduled_task_runs SET scheduled_for = ? WHERE status = 'queued'")
+        .bind(&stale)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let seen = executions.clone();
+    let outcome = app
+        .dispatch_due_scheduled_tasks_with(
+            move |_| {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok("não deveria rodar".to_string())
+                }
+            },
+            |_| panic!("indicador não pode nascer sem execução"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.dispatched.len(), 1);
+    assert_eq!(outcome.dispatched[0].status, "skipped");
+    assert_eq!(
+        executions.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "ocorrência velha nunca executa"
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn fronteira_da_tolerancia_no_disparo_igual_ao_claim() {
+    // Mesma fronteira do claim: exatamente 30 min depois do horário
+    // ainda dispara; um segundo além vira `skipped`.
+    let (pool, path) = migrated_pool("grace-boundary").await;
+    let (installation, _employee) = seed_chain(&pool, "grace").await;
+    let now = at(2026, 12, 28, 12, 0);
+    let task = create_scheduled_task(&pool, &installation, &daily("Resumo", "09:30"), now)
+        .await
+        .unwrap();
+    let outra = create_scheduled_task(&pool, &installation, &daily("Outra", "09:30"), now)
+        .await
+        .unwrap();
+    for (run_id, key, task) in [("run-no-limite", "a", &task), ("run-alem", "b", &outra)] {
+        sqlx::query(
+            "INSERT INTO scheduled_task_runs \
+             (id, task_id, installation_id, scheduled_for, idempotency_key, \
+              status, claimed_at, created_at) \
+             VALUES (?, ?, ?, '2026-12-28T12:30:00Z', ?, 'queued', \
+                     '2026-12-28T12:30:00Z', '2026-12-28T12:30:00Z')",
+        )
+        .bind(run_id)
+        .bind(&task.id)
+        .bind(&installation)
+        .bind(format!("{}:{key}", task.id))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    match begin_dispatch(
+        &pool,
+        &installation,
+        "run-no-limite",
+        at(2026, 12, 28, 13, 0),
+    )
+    .await
+    .unwrap()
+    {
+        BeginDispatch::Started(job) => assert_eq!(job.run_id, "run-no-limite"),
+        other => panic!("no limite ainda dispara: {other:?}"),
+    }
+    match begin_dispatch(
+        &pool,
+        &installation,
+        "run-alem",
+        at(2026, 12, 28, 13, 0) + Duration::seconds(1),
+    )
+    .await
+    .unwrap()
+    {
+        BeginDispatch::Skipped(run) => {
+            assert_eq!(run.status, "skipped");
+            assert!(run
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("tolerância de 30 minutos"));
+        }
+        other => panic!("além do limite não executa: {other:?}"),
+    }
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn verificacoes_concorrentes_nao_marcam_failed_execucao_longa() {
+    // B3 da auditoria da PR #224: tick e botão manual concorrentes não
+    // podem disputar o disparo. A segunda verificação retorna sem
+    // despachar, não marca `failed` uma execução `running` legítima
+    // longa da primeira e o `completed` real fica preservado.
+    let (app, path, _installation, employee) = app_with_employee("dispatch-concurrent").await;
+    due_once_task(&app, Some(employee)).await;
+    let pool = app
+        .owner_database(crate::core::authorization::Operation::Write)
+        .unwrap()
+        .pool()
+        .clone();
+    let app = std::sync::Arc::new(app);
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let executions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_app = app.clone();
+    let first_started = started.clone();
+    let first_release = release.clone();
+    let first_executions = executions.clone();
+    let first = tokio::spawn(async move {
+        first_app
+            .dispatch_due_scheduled_tasks_with(
+                move |_| {
+                    let started = first_started.clone();
+                    let release = first_release.clone();
+                    let executions = first_executions.clone();
+                    async move {
+                        executions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok("Concluída no chat de Lia.".to_string())
+                    }
+                },
+                |_| {},
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+        .await
+        .expect("primeira verificação começou a executar");
+    // Execução legítima longa: começou há mais de 30 min e segue
+    // rodando neste processo.
+    let long_ago =
+        (Utc::now() - Duration::minutes(31)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    sqlx::query("UPDATE scheduled_task_runs SET started_at = ? WHERE status = 'running'")
+        .bind(&long_ago)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let second_executions = executions.clone();
+    let second = app
+        .dispatch_due_scheduled_tasks_with(
+            move |_| {
+                let executions = second_executions.clone();
+                async move {
+                    executions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok("não deveria rodar em dobro".to_string())
+                }
+            },
+            |_| panic!("segunda verificação não inicia trabalho"),
+        )
+        .await
+        .unwrap();
+    assert!(second.claimed.is_empty());
+    assert!(second.skipped.is_empty());
+    assert!(
+        second.dispatched.is_empty(),
+        "nada de failed por recuperação"
+    );
+    assert!(second.deferred.is_empty());
+    let status: String = sqlx::query_scalar("SELECT status FROM scheduled_task_runs LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "running", "execução longa segue viva");
+    release.notify_one();
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(first.dispatched.len(), 1);
+    assert_eq!(first.dispatched[0].status, "completed");
+    assert_eq!(
+        executions.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "uma execução só, sem disparo em dobro"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM scheduled_task_runs LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "completed", "completed real preservado");
     cleanup(&path);
 }

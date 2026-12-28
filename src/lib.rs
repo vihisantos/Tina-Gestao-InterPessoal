@@ -88,6 +88,9 @@ pub struct TinaApp {
     database: Database,
     owner_access: Arc<OwnerAccess>,
     chat_generation: Arc<tokio::sync::Mutex<()>>,
+    /// Trava de disparo das tarefas programadas: uma verificação por
+    /// vez neste processo, seja o tick global ou o botão manual.
+    scheduled_dispatch: Arc<tokio::sync::Mutex<()>>,
     /// Sinais de cancelamento por plano, compartilhados com os comandos Tauri.
     plan_cancellation: Arc<StdMutex<HashMap<String, watch::Sender<bool>>>>,
     #[cfg(test)]
@@ -151,8 +154,14 @@ fn archive_scope_denial_as_generic(result: Result<()>) -> Result<()> {
 
 /// A geração é uma por vez (cadeado do chat): esse erro não é falha
 /// da tarefa programada, é fila. A ocorrência volta para `queued`.
+/// Marcador ASCII comum aos produtores do erro de geração ocupada
+/// (chat da Tina e executor do funcionário, em módulos distintos).
+/// ASCII de propósito: casa com as variantes acentuadas do texto sem
+/// depender da codificação de cada literal.
+const GENERATION_BUSY_MARKER: &str = "existe uma gera";
+
 fn is_generation_busy(error: &TinaError) -> bool {
-    error.to_string().contains("existe uma gera")
+    error.to_string().contains(GENERATION_BUSY_MARKER)
 }
 
 /// ID determinístico da mensagem de uma ocorrência no chat: repetir o
@@ -224,6 +233,7 @@ impl TinaApp {
             database,
             owner_access: Arc::new(OwnerAccess::default()),
             chat_generation: Arc::new(tokio::sync::Mutex::new(())),
+            scheduled_dispatch: Arc::new(tokio::sync::Mutex::new(())),
             plan_cancellation: Arc::new(StdMutex::new(HashMap::new())),
             #[cfg(test)]
             test_nvidia_key: StdMutex::new(None),
@@ -283,6 +293,7 @@ impl TinaApp {
             database,
             owner_access: Arc::new(OwnerAccess::default()),
             chat_generation: Arc::new(tokio::sync::Mutex::new(())),
+            scheduled_dispatch: Arc::new(tokio::sync::Mutex::new(())),
             plan_cancellation: Arc::new(StdMutex::new(HashMap::new())),
             #[cfg(test)]
             test_nvidia_key: StdMutex::new(None),
@@ -709,6 +720,16 @@ impl TinaApp {
     {
         use infra::scheduled_tasks as scheduled;
         self.require_owner(Operation::Write)?;
+        // Trava de disparo no backend: tick global e botão manual
+        // nunca rodam ao mesmo tempo neste processo. A segunda
+        // chamada retorna sem despachar (a verificação em andamento
+        // já cobre as vencidas) — sem isso, a recuperação de
+        // interrompidas de uma chamada marcaria `failed` uma
+        // execução `running` legítima e longa da outra, e o
+        // `completed` real se perderia no histórico.
+        let Ok(_dispatch_guard) = self.scheduled_dispatch.try_lock() else {
+            return Ok(infra::scheduled_tasks::DispatchOutcome::default());
+        };
         let pool = self.database.pool();
         let installation = self.config.installation_id.clone();
         // Execução interrompida por fechamento/crash não fica
@@ -833,8 +854,25 @@ impl TinaApp {
                     .chars()
                     .take(120)
                     .collect();
-                let session = self.owner_create_chat(&title).await?;
-                self.owner_append_chat_message(&session.id, &prompt).await?;
+                // Conversa e mensagem com IDs determinísticos da
+                // ocorrência: se outra geração estiver ativa, a
+                // ocorrência volta para a fila e a próxima tentativa
+                // reusa a mesma conversa e a mesma mensagem, sem
+                // criar uma conversa órfã duplicada a cada tick.
+                // `owner_append_chat_with_id` pega o cadeado de
+                // geração antes de anexar, então ocupado nem anexa.
+                let session = self
+                    .owner_create_chat_with_id(
+                        &scheduled_message_id(&job.run_id, "session"),
+                        &title,
+                    )
+                    .await?;
+                self.owner_append_chat_with_id(
+                    &session.id,
+                    &scheduled_message_id(&job.run_id, "user"),
+                    &prompt,
+                )
+                .await?;
                 let (_cancel_tx, cancel_rx) = watch::channel(false);
                 let answer = self
                     .owner_generate_chat(&session.id, cancel_rx, |_| Ok(()))

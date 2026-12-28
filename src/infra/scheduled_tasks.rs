@@ -11,7 +11,11 @@
 //! declarar execução que não houve. Ocorrência vencida dentro da
 //! tolerância é reivindicada (`queued`) uma única vez, garantido pela
 //! chave de idempotência `tarefa:horário previsto` e pela transação
-//! `BEGIN IMMEDIATE` do claim.
+//! `BEGIN IMMEDIATE` do claim. A mesma tolerância vale para a
+//! ocorrência já reivindicada: `queued` que aguardou além dela (app
+//! fechado entre o claim e o disparo, ou conversa ocupada adiando)
+//! vira `skipped` com motivo no disparo, em vez de executar instrução
+//! velha muito depois do horário.
 //!
 //! **Fuso:** horários são America/Sao_Paulo (UTC-3 fixo, sem horário de
 //! verão desde 2019). `next_run_at`/`scheduled_for` guardam o instante
@@ -854,8 +858,11 @@ async fn fetch_run(
 
 /// Próxima ocorrência `queued` aguardando disparo, a mais antiga
 /// primeiro. Inclui ocorrências reivindicadas em verificação anterior
-/// (ex.: app fechou entre o claim e o disparo): elas disparam na
-/// próxima verificação com o app aberto, sem novo claim.
+/// (ex.: app fechou entre o claim e o disparo): elas são avaliadas na
+/// próxima verificação com o app aberto, sem novo claim — e só
+/// disparam se ainda estiverem dentro da tolerância de perda
+/// ([`MISSED_GRACE_MINUTES`] a partir do horário previsto); além
+/// dela, `begin_dispatch` as registra como `skipped`.
 pub async fn next_queued_run_id(
     pool: &SqlitePool,
     installation_id: &str,
@@ -874,10 +881,15 @@ pub async fn next_queued_run_id(
 /// Inicia o disparo de uma ocorrência `queued`, atomicamente.
 ///
 /// Revalida no momento do disparo (não só na criação): tarefa pausada
-/// ou removida depois do claim não executa, e funcionário designado
+/// ou removida depois do claim não executa, funcionário designado
 /// precisa continuar ativo em toda a cadeia (funcionário, cargo,
-/// departamento e empresa ativos, mesma instalação). Inválido vira
-/// `skipped` com motivo, sem executar nada. Válido vira `running` com
+/// departamento e empresa ativos, mesma instalação) e a ocorrência
+/// precisa estar dentro da tolerância de perda
+/// ([`MISSED_GRACE_MINUTES`] minutos a partir do horário previsto,
+/// mesma fronteira do claim) — `queued` velha demais, adiada por
+/// conversa ocupada ou reivindicada antes de o app fechar, não
+/// executa instrução fora do horário. Inválido vira `skipped` com
+/// motivo, sem executar nada. Válido vira `running` com
 /// `started_at` — é esse instante que autoriza o indicador na tela.
 pub async fn begin_dispatch(
     pool: &SqlitePool,
@@ -908,7 +920,13 @@ pub async fn begin_dispatch(
     }
     let task_state: String = row.try_get("task_state")?;
     let employee_id: Option<String> = row.try_get("employee_id")?;
-    let skip_reason = if task_state == "removed" {
+    let scheduled_for = parse_utc(&row.try_get::<String, _>("scheduled_for")?)?;
+    let skip_reason = if scheduled_for + Duration::minutes(MISSED_GRACE_MINUTES) < now {
+        Some(
+            "Horário perdido: a ocorrência aguardou além da tolerância \
+             de 30 minutos. Nada foi executado.",
+        )
+    } else if task_state == "removed" {
         Some("Tarefa removida antes do disparo. Nada foi executado.")
     } else if task_state == "paused" {
         Some("Tarefa pausada antes do disparo. Nada foi executado.")

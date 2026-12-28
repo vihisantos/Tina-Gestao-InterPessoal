@@ -4,7 +4,7 @@
   import Badge from './Badge.svelte';
   import Button from './Button.svelte';
   import {
-    claimDueScheduledTasks,
+    dispatchDueScheduledTasks,
     createScheduledTask,
     formatInScheduleTimezone,
     listEmployeesForSchedule,
@@ -47,11 +47,12 @@
 
   async function verifyDue(showNotice = false) {
     try {
-      const outcome = await claimDueScheduledTasks();
+      const outcome = await dispatchDueScheduledTasks();
       if (showNotice) {
+        const done = outcome.dispatched.length;
         notice =
-          outcome.claimed.length || outcome.skipped.length
-            ? `${outcome.claimed.length} ocorrência(s) reivindicada(s) aguardando disparo, ${outcome.skipped.length} perdida(s) registrada(s).`
+          done || outcome.skipped.length || outcome.deferred.length
+            ? `${done} ocorrência(s) executada(s) ou encerrada(s), ${outcome.skipped.length} perdida(s) registrada(s)${outcome.deferred.length ? ', e o restante aguarda outra conversa terminar' : ''}.`
             : 'Nenhuma tarefa vencida agora.';
       }
       await refresh();
@@ -89,14 +90,16 @@
     runs = [
       {
         id: 'run-1', taskId: 'preview-1', taskTitle: 'Resumo das pendências',
-        scheduledFor: '2026-12-28T12:00:00Z', status: 'queued', reason: null,
-        claimedAt: '2026-12-28T12:00:20Z', finishedAt: null, createdAt: '2026-12-28T12:00:20Z'
+        scheduledFor: '2026-12-28T12:00:00Z', status: 'completed',
+        reason: 'Concluída na conversa "Tarefa programada: Resumo das pendências". Se houve proposta de ação, ela aguarda sua aprovação no chat.',
+        claimedAt: '2026-12-28T12:00:20Z', startedAt: '2026-12-28T12:00:21Z',
+        finishedAt: '2026-12-28T12:01:04Z', createdAt: '2026-12-28T12:00:20Z'
       },
       {
         id: 'run-2', taskId: 'preview-1', taskTitle: 'Resumo das pendências',
         scheduledFor: '2026-12-27T12:00:00Z', status: 'skipped',
         reason: 'Horário perdido: a Tina estava fechada ou o PC desligado. Nada foi executado.',
-        claimedAt: null, finishedAt: '2026-12-28T11:00:00Z', createdAt: '2026-12-28T11:00:00Z'
+        claimedAt: null, startedAt: null, finishedAt: '2026-12-28T11:00:00Z', createdAt: '2026-12-28T11:00:00Z'
       }
     ];
     loading = false;
@@ -117,9 +120,10 @@
       } finally {
         loading = false;
       }
-      // Com o app aberto, verifica vencidas a cada minuto. Com o app
-      // fechado nada roda: a ocorrência perdida vira registro honesto.
-      timer = setInterval(() => void verifyDue(), 60_000);
+      // O disparo roda no tick global da tela principal (qualquer
+      // tela, a cada minuto). Aqui só relê o histórico para mostrar
+      // execução em andamento virando concluída/falha.
+      timer = setInterval(() => void refresh().catch(() => {}), 15_000);
     })();
     return () => {
       if (timer) clearInterval(timer);
@@ -174,10 +178,10 @@
     <div>
       <h2>Tarefas programadas</h2>
       <p>
-        Agende trabalhos para a Tina ou para um funcionário. A verificação roda com a Tina
-        aberta: com o app fechado ou o PC desligado nada executa, e o horário perdido fica
-        registrado como perdido no histórico. Nesta etapa a ocorrência vencida é reivindicada
-        e fica aguardando disparo, sem execução simulada.
+        Agende trabalhos para a Tina ou para um funcionário. Com a Tina aberta e você
+        conectado, a tarefa executa no horário em qualquer tela, com as mesmas permissões e
+        aprovações de uma conversa manual. Com o app fechado ou o PC desligado nada executa,
+        e o horário perdido fica registrado como perdido no histórico.
       </p>
     </div>
     <Button variant="secondary" disabled={busy || loading} onclick={() => void verifyDue(true)}>

@@ -11,17 +11,24 @@
 //! declarar execução que não houve. Ocorrência vencida dentro da
 //! tolerância é reivindicada (`queued`) uma única vez, garantido pela
 //! chave de idempotência `tarefa:horário previsto` e pela transação
-//! `BEGIN IMMEDIATE` do claim.
+//! `BEGIN IMMEDIATE` do claim. A mesma tolerância vale para a
+//! ocorrência já reivindicada: `queued` que aguardou além dela (app
+//! fechado entre o claim e o disparo, ou conversa ocupada adiando)
+//! vira `skipped` com motivo no disparo, em vez de executar instrução
+//! velha muito depois do horário.
 //!
 //! **Fuso:** horários são America/Sao_Paulo (UTC-3 fixo, sem horário de
 //! verão desde 2019). `next_run_at`/`scheduled_for` guardam o instante
 //! UTC em RFC 3339; a tela converte de volta para o fuso registrado.
 //!
-//! **Escopo desta etapa:** persistência, claim e histórico. O disparo
-//! para o agente (criar conversa/execução do funcionário designado pelo
-//! executor existente, respeitando aprovações) é o próximo passo e não
-//! é simulado aqui: execução reivindicada fica `queued` aguardando
-//! disparo, nunca `completed` sem trabalho real.
+//! **Disparo:** a ocorrência `queued` é despachada pelo caminho real
+//! existente (chat da Tina ou executor auditado do funcionário, em
+//! `TinaApp::owner_dispatch_due_scheduled_tasks`), respeitando
+//! aprovações e permissões como qualquer conversa manual. Aqui ficam
+//! as transições atômicas do histórico: `queued` → `running` →
+//! `completed`/`failed`, ou `skipped` quando o funcionário designado
+//! não está mais ativo no escopo no momento do disparo. Nada é
+//! declarado `completed` sem trabalho real.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 use sqlx::{Row, SqlitePool};
@@ -142,6 +149,8 @@ pub struct ScheduledTaskRun {
     pub reason: Option<String>,
     /// Quando foi reivindicada (UTC RFC 3339).
     pub claimed_at: Option<String>,
+    /// Quando o disparo realmente começou (UTC RFC 3339).
+    pub started_at: Option<String>,
     /// Quando terminou (UTC RFC 3339).
     pub finished_at: Option<String>,
     /// Registro (UTC RFC 3339).
@@ -504,7 +513,7 @@ pub async fn list_scheduled_task_runs(
     let limit = limit.clamp(1, 200);
     let rows = sqlx::query(
         "SELECT r.id, r.task_id, t.title AS task_title, r.scheduled_for, \
-                r.status, r.reason, r.claimed_at, r.finished_at, r.created_at \
+                r.status, r.reason, r.claimed_at, r.started_at, r.finished_at, r.created_at \
          FROM scheduled_task_runs r \
          JOIN scheduled_tasks t ON t.id = r.task_id \
          WHERE r.installation_id = ? AND (? IS NULL OR r.task_id = ?) \
@@ -526,6 +535,7 @@ pub async fn list_scheduled_task_runs(
                 status: row.try_get("status")?,
                 reason: row.try_get("reason")?,
                 claimed_at: row.try_get("claimed_at")?,
+                started_at: row.try_get("started_at")?,
                 finished_at: row.try_get("finished_at")?,
                 created_at: row.try_get("created_at")?,
             })
@@ -755,6 +765,7 @@ async fn insert_run(
         status: status.to_string(),
         reason: reason.map(str::to_string),
         claimed_at: claimed_at.map(fmt_utc),
+        started_at: None,
         finished_at: if status == "skipped" {
             Some(fmt_utc(now))
         } else {
@@ -762,6 +773,322 @@ async fn insert_run(
         },
         created_at: fmt_utc(now),
     }))
+}
+
+/// Resultado de uma verificação global com disparo (#26/#30).
+#[derive(Debug, Default)]
+pub struct DispatchOutcome {
+    /// Ocorrências reivindicadas nesta verificação.
+    pub claimed: Vec<ScheduledTaskRun>,
+    /// Ocorrências perdidas registradas nesta verificação.
+    pub skipped: Vec<ScheduledTaskRun>,
+    /// Ocorrências despachadas com desfecho final nesta verificação
+    /// (`completed`, `failed` ou `skipped` na revalidação), incluindo
+    /// execuções interrompidas recuperadas.
+    pub dispatched: Vec<ScheduledTaskRun>,
+    /// Ocorrências que voltaram para a fila porque outra conversa
+    /// estava em andamento; a próxima verificação tenta de novo.
+    pub deferred: Vec<ScheduledTaskRun>,
+}
+
+/// Trabalho de disparo de uma ocorrência reivindicada: tudo que o
+/// caminho real de execução precisa, lido da tarefa no momento do
+/// disparo (nunca do frontend).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchJob {
+    /// Execução (`scheduled_task_runs.id`).
+    pub run_id: String,
+    /// Tarefa de origem.
+    pub task_id: String,
+    /// Título da tarefa.
+    pub title: String,
+    /// Instrução a executar.
+    pub instruction: String,
+    /// Funcionário designado; `None` é a Tina.
+    pub employee_id: Option<String>,
+    /// Nome do funcionário designado, quando houver.
+    pub employee_name: Option<String>,
+    /// Horário previsto da ocorrência (UTC RFC 3339).
+    pub scheduled_for: String,
+}
+
+/// Desfecho de tentar iniciar o disparo de uma ocorrência `queued`.
+#[derive(Debug)]
+pub enum BeginDispatch {
+    /// Transição `queued` → `running` feita: executar este trabalho.
+    Started(DispatchJob),
+    /// Ocorrência não será executada (motivo registrado no histórico).
+    Skipped(ScheduledTaskRun),
+    /// Outra verificação já pegou a ocorrência; nada a fazer.
+    AlreadyTaken,
+}
+
+async fn fetch_run(
+    pool: &SqlitePool,
+    installation_id: &str,
+    run_id: &str,
+) -> Result<Option<ScheduledTaskRun>> {
+    let row = sqlx::query(
+        "SELECT r.id, r.task_id, t.title AS task_title, r.scheduled_for, \
+                r.status, r.reason, r.claimed_at, r.started_at, r.finished_at, r.created_at \
+         FROM scheduled_task_runs r \
+         JOIN scheduled_tasks t ON t.id = r.task_id \
+         WHERE r.installation_id = ? AND r.id = ?",
+    )
+    .bind(installation_id)
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|row| {
+        Ok(ScheduledTaskRun {
+            id: row.try_get("id")?,
+            task_id: row.try_get("task_id")?,
+            task_title: row.try_get("task_title")?,
+            scheduled_for: row.try_get("scheduled_for")?,
+            status: row.try_get("status")?,
+            reason: row.try_get("reason")?,
+            claimed_at: row.try_get("claimed_at")?,
+            started_at: row.try_get("started_at")?,
+            finished_at: row.try_get("finished_at")?,
+            created_at: row.try_get("created_at")?,
+        })
+    })
+    .transpose()
+}
+
+/// Próxima ocorrência `queued` aguardando disparo, a mais antiga
+/// primeiro. Inclui ocorrências reivindicadas em verificação anterior
+/// (ex.: app fechou entre o claim e o disparo): elas são avaliadas na
+/// próxima verificação com o app aberto, sem novo claim — e só
+/// disparam se ainda estiverem dentro da tolerância de perda
+/// ([`MISSED_GRACE_MINUTES`] a partir do horário previsto); além
+/// dela, `begin_dispatch` as registra como `skipped`.
+pub async fn next_queued_run_id(
+    pool: &SqlitePool,
+    installation_id: &str,
+) -> Result<Option<String>> {
+    let run_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM scheduled_task_runs \
+         WHERE installation_id = ? AND status = 'queued' \
+         ORDER BY scheduled_for, created_at LIMIT 1",
+    )
+    .bind(installation_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(run_id)
+}
+
+/// Inicia o disparo de uma ocorrência `queued`, atomicamente.
+///
+/// Revalida no momento do disparo (não só na criação): tarefa pausada
+/// ou removida depois do claim não executa, funcionário designado
+/// precisa continuar ativo em toda a cadeia (funcionário, cargo,
+/// departamento e empresa ativos, mesma instalação) e a ocorrência
+/// precisa estar dentro da tolerância de perda
+/// ([`MISSED_GRACE_MINUTES`] minutos a partir do horário previsto,
+/// mesma fronteira do claim) — `queued` velha demais, adiada por
+/// conversa ocupada ou reivindicada antes de o app fechar, não
+/// executa instrução fora do horário. Inválido vira `skipped` com
+/// motivo, sem executar nada. Válido vira `running` com
+/// `started_at` — é esse instante que autoriza o indicador na tela.
+pub async fn begin_dispatch(
+    pool: &SqlitePool,
+    installation_id: &str,
+    run_id: &str,
+    now: DateTime<Utc>,
+) -> Result<BeginDispatch> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query(
+        "SELECT r.task_id, r.scheduled_for, r.status, t.title, t.instruction, \
+                t.employee_id, t.state AS task_state, e.name AS employee_name \
+         FROM scheduled_task_runs r \
+         JOIN scheduled_tasks t ON t.id = r.task_id \
+         LEFT JOIN employees e ON e.id = t.employee_id \
+         WHERE r.installation_id = ? AND r.id = ?",
+    )
+    .bind(installation_id)
+    .bind(run_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.commit().await?;
+        return Ok(BeginDispatch::AlreadyTaken);
+    };
+    if row.try_get::<String, _>("status")? != "queued" {
+        tx.commit().await?;
+        return Ok(BeginDispatch::AlreadyTaken);
+    }
+    let task_state: String = row.try_get("task_state")?;
+    let employee_id: Option<String> = row.try_get("employee_id")?;
+    let scheduled_for = parse_utc(&row.try_get::<String, _>("scheduled_for")?)?;
+    let skip_reason = if scheduled_for + Duration::minutes(MISSED_GRACE_MINUTES) < now {
+        Some(
+            "Horário perdido: a ocorrência aguardou além da tolerância \
+             de 30 minutos. Nada foi executado.",
+        )
+    } else if task_state == "removed" {
+        Some("Tarefa removida antes do disparo. Nada foi executado.")
+    } else if task_state == "paused" {
+        Some("Tarefa pausada antes do disparo. Nada foi executado.")
+    } else if let Some(employee) = &employee_id {
+        let active: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM employees e \
+             JOIN positions p ON p.id = e.position_id \
+             JOIN departments d ON d.id = p.department_id \
+             JOIN companies c ON c.id = d.company_id \
+             WHERE e.id = ? AND e.is_active = 1 AND e.status = 'active' \
+               AND p.status = 'active' AND d.status = 'active' \
+               AND c.status = 'active' AND c.installation_id = ?",
+        )
+        .bind(employee)
+        .bind(installation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active.is_none() {
+            Some(
+                "Funcionário designado não está mais ativo nesta instalação. \
+                 Nada foi executado.",
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(reason) = skip_reason {
+        sqlx::query(
+            "UPDATE scheduled_task_runs \
+             SET status = 'skipped', reason = ?, finished_at = ? \
+             WHERE id = ? AND status = 'queued'",
+        )
+        .bind(reason)
+        .bind(fmt_utc(now))
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let run = fetch_run(pool, installation_id, run_id)
+            .await?
+            .ok_or_else(|| TinaError::Other("execução não encontrada após skip".into()))?;
+        return Ok(BeginDispatch::Skipped(run));
+    }
+    let updated = sqlx::query(
+        "UPDATE scheduled_task_runs \
+         SET status = 'running', started_at = ?, reason = NULL \
+         WHERE id = ? AND status = 'queued'",
+    )
+    .bind(fmt_utc(now))
+    .bind(run_id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(BeginDispatch::AlreadyTaken);
+    }
+    let job = DispatchJob {
+        run_id: run_id.to_string(),
+        task_id: row.try_get("task_id")?,
+        title: row.try_get("title")?,
+        instruction: row.try_get("instruction")?,
+        employee_id,
+        employee_name: row.try_get("employee_name")?,
+        scheduled_for: row.try_get("scheduled_for")?,
+    };
+    tx.commit().await?;
+    Ok(BeginDispatch::Started(job))
+}
+
+/// Encerra uma ocorrência em execução com o desfecho real
+/// (`completed` com resumo do resultado, ou `failed` com o motivo
+/// sanitizado). Só transiciona a partir de `running`.
+pub async fn finish_dispatch(
+    pool: &SqlitePool,
+    installation_id: &str,
+    run_id: &str,
+    completed: bool,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ScheduledTaskRun> {
+    sqlx::query(
+        "UPDATE scheduled_task_runs \
+         SET status = ?, reason = ?, finished_at = ? \
+         WHERE installation_id = ? AND id = ? AND status = 'running'",
+    )
+    .bind(if completed { "completed" } else { "failed" })
+    .bind(reason)
+    .bind(fmt_utc(now))
+    .bind(installation_id)
+    .bind(run_id)
+    .execute(pool)
+    .await?;
+    fetch_run(pool, installation_id, run_id)
+        .await?
+        .ok_or_else(|| TinaError::Other("execução não encontrada ao encerrar".into()))
+}
+
+/// Devolve uma ocorrência `running` para `queued` sem declarar falha:
+/// outra conversa estava em andamento e a geração é uma por vez. A
+/// próxima verificação tenta de novo; o claim continua o mesmo.
+pub async fn requeue_dispatch(
+    pool: &SqlitePool,
+    installation_id: &str,
+    run_id: &str,
+) -> Result<ScheduledTaskRun> {
+    sqlx::query(
+        "UPDATE scheduled_task_runs \
+         SET status = 'queued', started_at = NULL, \
+             reason = 'Aguardando: outra conversa estava em andamento.' \
+         WHERE installation_id = ? AND id = ? AND status = 'running'",
+    )
+    .bind(installation_id)
+    .bind(run_id)
+    .execute(pool)
+    .await?;
+    fetch_run(pool, installation_id, run_id)
+        .await?
+        .ok_or_else(|| TinaError::Other("execução não encontrada ao reenfileirar".into()))
+}
+
+/// Execuções `running` velhas demais são interrupção real (app fechou
+/// ou caiu durante a execução): viram `failed` com motivo, para o
+/// histórico e o indicador nunca fingirem trabalho em andamento.
+pub async fn recover_interrupted_dispatches(
+    pool: &SqlitePool,
+    installation_id: &str,
+    now: DateTime<Utc>,
+    stale_after_minutes: i64,
+) -> Result<Vec<ScheduledTaskRun>> {
+    let stale_before = fmt_utc(now - Duration::minutes(stale_after_minutes));
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM scheduled_task_runs \
+         WHERE installation_id = ? AND status = 'running' \
+           AND (started_at IS NULL OR started_at < ?)",
+    )
+    .bind(installation_id)
+    .bind(&stale_before)
+    .fetch_all(pool)
+    .await?;
+    let mut recovered = Vec::new();
+    for run_id in ids {
+        let updated = sqlx::query(
+            "UPDATE scheduled_task_runs \
+             SET status = 'failed', finished_at = ?, \
+                 reason = 'Execução interrompida: a Tina foi fechada durante o trabalho. \
+                           Nada foi declarado concluído.' \
+             WHERE installation_id = ? AND id = ? AND status = 'running'",
+        )
+        .bind(fmt_utc(now))
+        .bind(installation_id)
+        .bind(&run_id)
+        .execute(pool)
+        .await?;
+        if updated.rows_affected() == 1 {
+            if let Some(run) = fetch_run(pool, installation_id, &run_id).await? {
+                recovered.push(run);
+            }
+        }
+    }
+    Ok(recovered)
 }
 
 /// Dia da semana de uma data (domingo=0..sábado=6), para a tela e testes.

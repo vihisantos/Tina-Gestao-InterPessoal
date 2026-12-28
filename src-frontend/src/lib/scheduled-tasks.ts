@@ -6,9 +6,10 @@
  * backend; aqui só transportamos o pedido do proprietário.
  *
  * Honestidade: nada executa com o app fechado ou o PC desligado. A
- * verificação de vencidas roda com o app aberto, reivindica a
- * ocorrência (`queued`) e registra perdas (`skipped`). O disparo para
- * a Tina/funcionário é o próximo passo e não é simulado nesta etapa.
+ * verificação global roda com o app aberto em qualquer tela,
+ * reivindica a ocorrência e dispara pelo caminho real (chat da Tina
+ * ou executor do funcionário), respeitando aprovações. Perda além da
+ * tolerância vira `skipped` com motivo, sem catch-up.
  */
 import { invoke } from '@tauri-apps/api/core';
 import type { EmployeeDirectoryEntry } from './personnel';
@@ -42,6 +43,7 @@ export type ScheduledTaskRun = {
   status: ScheduledRunStatus;
   reason: string | null;
   claimedAt: string | null;
+  startedAt: string | null;
   finishedAt: string | null;
   createdAt: string;
 };
@@ -95,6 +97,18 @@ export function claimDueScheduledTasks(): Promise<{
   skipped: ScheduledTaskRun[];
 }> {
   return invoke('claim_due_scheduled_tasks');
+}
+
+export type DispatchDueOutcome = {
+  claimed: ScheduledTaskRun[];
+  skipped: ScheduledTaskRun[];
+  dispatched: ScheduledTaskRun[];
+  deferred: ScheduledTaskRun[];
+};
+
+/** Verificação global: reivindica vencidas e dispara as ocorrências. */
+export function dispatchDueScheduledTasks(): Promise<DispatchDueOutcome> {
+  return invoke('dispatch_due_scheduled_tasks');
 }
 
 export function listEmployeesForSchedule(): Promise<EmployeeDirectoryEntry[]> {

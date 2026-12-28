@@ -28,7 +28,13 @@
     type SettingsSectionId
   } from '$lib/settings-modal';
   import { emptyOwnerStatus, type OwnerStatus } from '$lib/owner-gate';
-  import { chatPendingSummary, EMPTY_PENDING_SUMMARY, type ChatPendingSummary } from '$lib/chat/pending';
+  import {
+    chatPendingSummary,
+    pendingCountLabel,
+    pendingTotal,
+    EMPTY_PENDING_SUMMARY,
+    type ChatPendingSummary
+  } from '$lib/chat/pending';
   import { greetingForHour, QUICK_SUGGESTIONS } from '$lib/chat/shell';
   import { buildOrganizationOverview, type OrganizationOverview } from '$lib/command-center';
   import {
@@ -515,6 +521,9 @@
   function goView(next: View) {
     if (next === 'central') openCentral();
     else view = next;
+    // Abrir a Caixa reconfere as filas, pro contador do menu e a tela
+    // não contarem momentos diferentes.
+    if (next === 'inbox') refreshPending();
     closeSidebarOnMobile();
   }
 
@@ -1339,8 +1348,12 @@
         <button type="button" class:active={view === item.id || (item.id === 'chat' && (view === 'group' || view === 'employee'))} aria-current={view === item.id ? 'page' : undefined} onclick={() => goView(item.id)}>
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={item.icon} /></svg>
           <span class="nav-label">{item.label}</span>
-          {#if item.id === 'inbox' && pendingSummary && pendingSummary.total > 0}
-            <span class="nav-count" aria-label="{pendingSummary.total} pendências">{pendingSummary.total}</span>
+          {#if item.id === 'inbox' && pendingSummary && pendingTotal(pendingSummary) > 0}
+            <span
+              class="nav-count"
+              aria-label={pendingCountLabel(pendingSummary)}
+              title={pendingCountLabel(pendingSummary)}>{pendingTotal(pendingSummary)}</span
+            >
           {/if}
         </button>
       {/each}

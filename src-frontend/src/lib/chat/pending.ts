@@ -37,6 +37,9 @@ export const EMPTY_PENDING_SUMMARY: ChatPendingSummary = {
   hiringRequestsPending: 0
 };
 
+/** Agrupamento de apresentação das filas na Caixa de entrada. */
+export type PendingCategory = 'supervision' | 'chat' | 'reviews' | 'memory';
+
 /** Linha do resumo: uma fila com pendências reais. */
 export type PendingItem = {
   /** Identificador estável da fila. */
@@ -49,10 +52,13 @@ export type PendingItem = {
   href: string | null;
   /** Rótulo do link ou explicação de onde decidir. */
   actionLabel: string;
+  /** Filtro da Caixa de entrada onde esta fila aparece. */
+  category: PendingCategory;
 };
 
 type QueueDefinition = {
   key: PendingItem['key'];
+  category: PendingCategory;
   singular: string;
   plural: string;
   href: string | null;
@@ -62,6 +68,7 @@ type QueueDefinition = {
 const QUEUES: QueueDefinition[] = [
   {
     key: 'executionReviewsPending',
+    category: 'supervision',
     singular: 'resultado aguardando sua revisão',
     plural: 'resultados aguardando sua revisão',
     href: '/admin/supervision',
@@ -69,6 +76,7 @@ const QUEUES: QueueDefinition[] = [
   },
   {
     key: 'employeesAwaitingApproval',
+    category: 'supervision',
     singular: 'funcionário aguardando sua aprovação',
     plural: 'funcionários aguardando sua aprovação',
     href: '/admin/supervision',
@@ -76,6 +84,7 @@ const QUEUES: QueueDefinition[] = [
   },
   {
     key: 'employeesSuspended',
+    category: 'supervision',
     singular: 'funcionário suspenso aguardando decisão',
     plural: 'funcionários suspensos aguardando decisão',
     href: '/admin/supervision',
@@ -83,6 +92,7 @@ const QUEUES: QueueDefinition[] = [
   },
   {
     key: 'chatProposalsPending',
+    category: 'chat',
     singular: 'proposta do chat aguardando sua decisão',
     plural: 'propostas do chat aguardando sua decisão',
     href: null,
@@ -90,6 +100,7 @@ const QUEUES: QueueDefinition[] = [
   },
   {
     key: 'chatPlansAwaitingAuthorization',
+    category: 'chat',
     singular: 'plano aguardando sua autorização',
     plural: 'planos aguardando sua autorização',
     href: null,
@@ -97,6 +108,7 @@ const QUEUES: QueueDefinition[] = [
   },
   {
     key: 'performanceDraftsPending',
+    category: 'reviews',
     singular: 'rascunho de avaliação aguardando revisão',
     plural: 'rascunhos de avaliação aguardando revisão',
     href: '/admin/performance',
@@ -104,6 +116,7 @@ const QUEUES: QueueDefinition[] = [
   },
   {
     key: 'hiringRequestsPending',
+    category: 'chat',
     singular: 'contratação proposta aguardando sua decisão',
     plural: 'contratações propostas aguardando sua decisão',
     href: null,
@@ -111,6 +124,7 @@ const QUEUES: QueueDefinition[] = [
   },
   {
     key: 'memoryCandidatesPending',
+    category: 'memory',
     singular: 'memória aguardando revisão',
     plural: 'memórias aguardando revisão',
     href: '/admin/memory',
@@ -127,26 +141,49 @@ export function pendingItems(summary: ChatPendingSummary): PendingItem[] {
       text: `${count} ${count === 1 ? queue.singular : queue.plural}`,
       count,
       href: queue.href,
-      actionLabel: queue.actionLabel
+      actionLabel: queue.actionLabel,
+      category: queue.category
     };
   });
 }
 
+/**
+ * Total exibido ao usuário: a soma de todas as filas listadas acima,
+ * incluindo propostas, planos e contratações que se decidem no chat.
+ * É este número que aparece no menu, na Caixa de entrada e no resumo
+ * do chat. Calculado das filas (e não do campo `total` solto) para o
+ * contador nunca contar algo que a Caixa não lista, nem esconder uma
+ * fila que ela lista.
+ */
+export function pendingTotal(summary: ChatPendingSummary): number {
+  return QUEUES.reduce((total, queue) => total + Math.max(0, summary[queue.key]), 0);
+}
+
+/** Rótulo acessível do contador, dizendo exatamente o que ele conta. */
+export function pendingCountLabel(summary: ChatPendingSummary): string {
+  const total = pendingTotal(summary);
+  return total === 1
+    ? '1 pendência aguardando sua decisão em todas as filas'
+    : `${total} pendências aguardando sua decisão em todas as filas`;
+}
+
 /** Frase principal do resumo, honesta também no estado vazio. */
 export function pendingHeadline(summary: ChatPendingSummary): string {
-  if (summary.total <= 0) {
+  const total = pendingTotal(summary);
+  if (total <= 0) {
     return 'Nenhuma pendência aguardando você agora.';
   }
-  if (summary.total === 1) {
+  if (total === 1) {
     return 'Você tem 1 pendência aguardando sua decisão.';
   }
-  return `Você tem ${summary.total} pendências aguardando sua decisão.`;
+  return `Você tem ${total} pendências aguardando sua decisão.`;
 }
 
 /** Rótulo do selo do cartão de pendências. */
 export function pendingBadgeLabel(summary: ChatPendingSummary): string {
-  if (summary.total <= 0) return 'em dia';
-  return summary.total === 1 ? '1 aguardando' : `${summary.total} aguardando`;
+  const total = pendingTotal(summary);
+  if (total <= 0) return 'em dia';
+  return total === 1 ? '1 aguardando' : `${total} aguardando`;
 }
 
 /** Busca o resumo no backend (sessão e instalação resolvidas lá). */

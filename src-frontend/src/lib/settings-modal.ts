@@ -72,7 +72,7 @@ export const SETTINGS_GROUPS: SettingsGroup[] = [
       {
         id: 'diagnostico',
         label: 'Diagnóstico',
-        keywords: ['ambiente', 'banco local', 'comunicação', 'ponte', 'estado']
+        keywords: ['ambiente', 'banco local', 'comunicação interna', 'teste', 'estado']
       },
       { id: 'sobre', label: 'Sobre', keywords: ['versão', 'local', 'privacidade'] }
     ]

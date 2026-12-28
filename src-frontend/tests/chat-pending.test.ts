@@ -1,12 +1,15 @@
-import { fireEvent, render } from '@testing-library/svelte';
+import { fireEvent, render, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import PendingSummary from '../src/lib/components/PendingSummary.svelte';
+import AttentionInbox from '../src/lib/components/AttentionInbox.svelte';
 import {
   EMPTY_PENDING_SUMMARY,
   chatPendingSummary,
   pendingBadgeLabel,
+  pendingCountLabel,
   pendingHeadline,
   pendingItems,
+  pendingTotal,
   type ChatPendingSummary
 } from '../src/lib/chat/pending';
 
@@ -29,6 +32,7 @@ function summary(overrides: Partial<ChatPendingSummary>): ChatPendingSummary {
       merged.chatProposalsPending +
       merged.chatPlansAwaitingAuthorization +
       merged.performanceDraftsPending +
+      merged.hiringRequestsPending +
       merged.memoryCandidatesPending;
   }
   return merged;
@@ -81,6 +85,56 @@ describe('chat pending summary helpers', () => {
     expect(pendingBadgeLabel(summary({ chatPlansAwaitingAuthorization: 2 }))).toBe(
       '2 aguardando'
     );
+  });
+
+  it('contador soma todas as filas, incluindo contratações do chat', () => {
+    const full = summary({
+      executionReviewsPending: 1,
+      employeesAwaitingApproval: 2,
+      employeesSuspended: 3,
+      chatProposalsPending: 4,
+      chatPlansAwaitingAuthorization: 5,
+      performanceDraftsPending: 6,
+      hiringRequestsPending: 7,
+      memoryCandidatesPending: 8
+    });
+    expect(pendingTotal(full)).toBe(36);
+    expect(pendingItems(full).reduce((sum, item) => sum + item.count, 0)).toBe(36);
+    expect(pendingCountLabel(full)).toBe(
+      '36 pendências aguardando sua decisão em todas as filas'
+    );
+    expect(pendingCountLabel(summary({ hiringRequestsPending: 1 }))).toBe(
+      '1 pendência aguardando sua decisão em todas as filas'
+    );
+    // Campo total divergente não manda no número exibido: vale a soma
+    // das filas que a Caixa lista.
+    expect(pendingTotal({ ...full, total: 999 })).toBe(36);
+    expect(pendingHeadline({ ...full, total: 0 })).toContain('36 pendências');
+  });
+
+  it('toda fila tem filtro na Caixa e contratação fica no filtro do chat', () => {
+    const items = pendingItems(
+      summary({
+        executionReviewsPending: 1,
+        employeesAwaitingApproval: 1,
+        employeesSuspended: 1,
+        chatProposalsPending: 1,
+        chatPlansAwaitingAuthorization: 1,
+        performanceDraftsPending: 1,
+        hiringRequestsPending: 2,
+        memoryCandidatesPending: 1
+      })
+    );
+    expect(items).toHaveLength(8);
+    for (const item of items) {
+      expect(['supervision', 'chat', 'reviews', 'memory']).toContain(item.category);
+    }
+    const chat = items.filter((item) => item.category === 'chat');
+    expect(chat.map((item) => item.key)).toContain('hiringRequestsPending');
+    expect(chat.reduce((sum, item) => sum + item.count, 0)).toBe(4);
+    // Nenhum item fica fora de todos os filtros: as categorias somam o total.
+    const categorized = items.reduce((sum, item) => sum + item.count, 0);
+    expect(categorized).toBe(9);
   });
 
   it('busca o resumo pelo command do backend', async () => {
@@ -146,5 +200,30 @@ describe('PendingSummary', () => {
     });
     expect(view.getByText('1 funcionário aguardando sua aprovação')).toBeTruthy();
     expect(view.getByRole('alert').textContent).toContain('falha temporária');
+  });
+});
+
+describe('AttentionInbox', () => {
+  it('contratação proposta aparece no total e no filtro do chat, sem sumir', async () => {
+    invokeMock.mockResolvedValue(
+      summary({ executionReviewsPending: 2, hiringRequestsPending: 1 })
+    );
+    const view = render(AttentionInbox);
+    await waitFor(() =>
+      expect(view.getByText(/pendências aguardando você, somando todas as filas/)).toBeTruthy()
+    );
+    expect(view.container.querySelector('.summary strong')?.textContent).toBe('3');
+    expect(view.getByText('1 contratação proposta aguardando sua decisão')).toBeTruthy();
+    expect(
+      view.getByText(/incluindo propostas, planos e contratações que você decide no chat/)
+    ).toBeTruthy();
+
+    const select = view.getByLabelText(/Filtrar fila/) as HTMLSelectElement;
+    await fireEvent.change(select, { target: { value: 'chat' } });
+    await waitFor(() =>
+      expect(view.getByText('1 contratação proposta aguardando sua decisão')).toBeTruthy()
+    );
+    expect(view.getByText(/1 item nesta visão, de 3 no total/)).toBeTruthy();
+    expect(view.queryByText(/resultados aguardando sua revisão/)).toBeNull();
   });
 });

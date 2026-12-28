@@ -18,6 +18,8 @@
   import OwnerGate from '$lib/components/OwnerGate.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import NvidiaKeySettings from '$lib/components/NvidiaKeySettings.svelte';
+  import FirstUseGuide from '$lib/components/FirstUseGuide.svelte';
+  import { readFirstUseMarker, type FirstUseStep } from '$lib/first-use';
   import {
     isSettingsSectionId,
     type SettingsNavigateTarget,
@@ -104,6 +106,32 @@
   let chatLimits = $state<ChatLimits>({ maxUserMessageBytes: 4032 });
   let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools'>('chat');
   // Ajustes não é view: é modal sobre a tela atual.
+  // Primeiro uso guiado: quem já concluiu nem passa pela conferência;
+  // os demais casos o guia decide pelos dados reais (ver $lib/first-use).
+  const firstUsePreviewMode = import.meta.env.DEV
+    ? new URLSearchParams(window.location.search).get('primeiro-uso')
+    : null;
+  const firstUsePreview: FirstUseStep | undefined =
+    firstUsePreviewMode === 'chave' ||
+    firstUsePreviewMode === 'organizacao' ||
+    firstUsePreviewMode === 'funcionario' ||
+    firstUsePreviewMode === 'modelo' ||
+    firstUsePreviewMode === 'pronto'
+      ? firstUsePreviewMode
+      : undefined;
+  const otherPreviewMode = import.meta.env.DEV
+    ? new URLSearchParams(window.location.search).has('shell') ||
+      new URLSearchParams(window.location.search).has('gate')
+    : false;
+  let firstUseDone = $state(
+    otherPreviewMode ||
+      (!firstUsePreview && readFirstUseMarker(window.localStorage) === 'concluido')
+  );
+  function finishFirstUse(prefill?: string) {
+    firstUseDone = true;
+    if (prefill && !draft) draft = prefill;
+    refreshPending();
+  }
   let settingsOpen = $state(false);
   let settingsInitialSection = $state<SettingsSectionId | null>(null);
   let sidebarOpen = $state(true);
@@ -531,6 +559,8 @@
     pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
     view = 'chat';
     settingsOpen = false;
+    firstUseDone =
+      !firstUsePreview && readFirstUseMarker(window.localStorage) === 'concluido';
   }
 
   async function verifySession() {
@@ -642,6 +672,20 @@
     });
 
     sidebarOpen = window.innerWidth > 760;
+    if (firstUsePreview) {
+      // Screenshot do primeiro uso guiado (vite dev):
+      // ?primeiro-uso=chave|organizacao|funcionario|modelo|pronto
+      ownerStatus = {
+        ...emptyOwnerStatus(true),
+        unlocked: true,
+        displayName: 'Vitor',
+        recoveryConfigured: true
+      };
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    }
     if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa' || shellPreviewMode === 'plano' || shellPreviewMode === 'ajustes') {
       applyShellPreview();
       if (shellPreviewMode === 'plano') {
@@ -692,6 +736,13 @@
     onAuthenticated={handleAuthenticated}
     entryNotice={ownerError}
     preview={gatePreview}
+  />
+{:else if !firstUseDone}
+  <FirstUseGuide
+    ownerName={ownerStatus.displayName ?? ''}
+    onDone={finishFirstUse}
+    onKeyChanged={(configured) => (hasKey = configured)}
+    preview={firstUsePreview}
   />
 {:else}
 <main class="shell" class:sidebar-open={sidebarOpen}>

@@ -35,6 +35,7 @@
     info,
     readyEvent,
     pingResult,
+    pingFailed = false,
     onCheckBridge,
     onNavigate,
     initialSection = null,
@@ -48,6 +49,8 @@
     info: BootstrapInfo | null;
     readyEvent: boolean;
     pingResult: string | null;
+    /** Último teste de comunicação falhou; manda no cartão. */
+    pingFailed?: boolean;
     onCheckBridge: () => void;
     onNavigate: (target: SettingsNavigateTarget) => void;
     /** Seção inicial (preview dev); com ela, o mobile já abre no detalhe. */
@@ -438,24 +441,38 @@
             <Card title="Banco local">
               {#snippet badge()}
                 <Badge tone={info?.databaseReady ? 'ok' : 'default'}>
-                  {info?.databaseReady ? 'pronto' : 'verificando'}
+                  {!info ? 'verificando' : info.databaseReady ? 'pronto' : 'não pronto'}
                 </Badge>
               {/snippet}
               <p class="value path">{info?.databasePath ?? 'Localizando seus dados neste computador…'}</p>
-              <p class="detail">Seus dados ficam neste computador, sem serviço externo.</p>
+              <p class="detail">
+                {!info
+                  ? 'Ainda lendo onde seus dados ficam neste computador.'
+                  : info.databaseReady
+                    ? 'Seus dados ficam neste computador, sem serviço externo.'
+                    : 'O banco local ainda não está pronto para uso.'}
+              </p>
             </Card>
             <Card title="Comunicação interna">
               {#snippet badge()}
-                <Badge tone={pingResult === 'pong' ? 'ok' : 'default'}>
-                  {pingResult === 'pong' ? 'funcionando' : pingResult ? 'atenção' : 'testar'}
+                <Badge tone={!pingFailed && pingResult === 'pong' ? 'ok' : 'default'}>
+                  {pingFailed
+                    ? 'falhou'
+                    : pingResult === 'pong'
+                      ? 'funcionando'
+                      : pingResult
+                        ? 'atenção'
+                        : 'testar'}
                 </Badge>
               {/snippet}
-              <p class="value">
-                {pingResult === 'pong'
-                  ? 'A tela e o restante do app estão se falando.'
-                  : pingResult
-                    ? `O teste respondeu algo inesperado: ${pingResult}`
-                    : 'Nenhum teste feito ainda.'}
+              <p class="value" role={pingFailed ? 'alert' : undefined}>
+                {pingFailed
+                  ? 'O teste de comunicação falhou. Tente verificar de novo.'
+                  : pingResult === 'pong'
+                    ? 'A tela e o restante do app estão se falando.'
+                    : pingResult
+                      ? `O teste respondeu algo inesperado: ${pingResult}`
+                      : 'Nenhum teste feito ainda.'}
               </p>
               <Button onclick={onCheckBridge}>Verificar comunicação</Button>
             </Card>

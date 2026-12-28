@@ -338,7 +338,11 @@ aparecer em uma segunda tela, ele deve virar componente antes de ser copiado.
   pra lá, fechando o modal. Onde não existe (exportar tudo, aviso do
   Windows, modo escuro), a seção diz isso em texto simples, sem
   interruptor fingindo funcionar. Diagnóstico mora na seção Diagnóstico
-  do modal (Ambiente desktop, Banco local e Comunicação interna).
+  do modal (Ambiente desktop, Banco local e Comunicação interna), com
+  selos honestos: o do banco distingue "verificando" (ainda lendo) de
+  "não pronto" (estado já conhecido) e "pronto"; falha no teste de
+  comunicação aparece no próprio cartão, sem manter um "funcionando"
+  antigo na tela.
 
 ---
 

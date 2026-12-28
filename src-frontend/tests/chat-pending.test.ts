@@ -190,6 +190,23 @@ describe('PendingSummary', () => {
     expect(onRetry).toHaveBeenCalledOnce();
   });
 
+  it('ponto e tom do selo seguem a soma das filas, não o total solto', () => {
+    // Total alto com filas vazias: nada aguardando, ponto apagado.
+    const empty = render(PendingSummary, {
+      props: { summary: { ...EMPTY_PENDING_SUMMARY, total: 999 } }
+    });
+    expect(empty.getByText('em dia').classList.contains('ok')).toBe(false);
+    expect(empty.container.querySelector('.dot')?.classList.contains('active')).toBe(false);
+    empty.unmount();
+
+    // Total zero com fila real: ponto aceso e selo no tom ativo.
+    const view = render(PendingSummary, {
+      props: { summary: { ...EMPTY_PENDING_SUMMARY, total: 0, hiringRequestsPending: 2 } }
+    });
+    expect(view.getByText('2 aguardando').classList.contains('ok')).toBe(true);
+    expect(view.container.querySelector('.dot')?.classList.contains('active')).toBe(true);
+  });
+
   it('mantém o resumo visível quando a atualização falha', () => {
     const view = render(PendingSummary, {
       props: {

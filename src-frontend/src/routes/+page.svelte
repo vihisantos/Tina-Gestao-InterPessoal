@@ -82,6 +82,7 @@
   let info = $state<BootstrapInfo | null>(null);
   let error = $state<string | null>(null);
   let pingResult = $state<string | null>(null);
+  let pingFailed = $state(false);
   let readyEvent = $state(false);
 
   let ownerStatus = $state<OwnerStatus | null>(null);
@@ -1172,12 +1173,18 @@
   async function checkBridge() {
     if (shellPreviewMode) {
       pingResult = 'pong';
+      pingFailed = false;
       return;
     }
     try {
       pingResult = await invoke<string>('ping');
+      pingFailed = false;
       error = null;
     } catch (cause) {
+      // A falha aparece no cartão do Diagnóstico e apaga qualquer
+      // resultado antigo, pra nunca manter um "funcionando" vencido.
+      pingResult = null;
+      pingFailed = true;
       error = String(cause);
     }
   }
@@ -1811,6 +1818,7 @@
   {info}
   {readyEvent}
   {pingResult}
+  {pingFailed}
   onCheckBridge={() => void checkBridge()}
   onNavigate={navigateFromSettings}
   initialSection={settingsInitialSection}

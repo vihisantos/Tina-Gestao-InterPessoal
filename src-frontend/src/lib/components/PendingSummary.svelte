@@ -5,6 +5,7 @@
     pendingBadgeLabel,
     pendingHeadline,
     pendingItems,
+    pendingTotal,
     type ChatPendingSummary
   } from '../chat/pending';
 
@@ -21,11 +22,14 @@
   } = $props();
 
   let items = $derived(summary ? pendingItems(summary) : []);
+  // Ponto e tom seguem a mesma soma das filas que o número do selo
+  // mostra, nunca o campo total solto do resumo.
+  let hasPending = $derived(!!summary && pendingTotal(summary) > 0);
 </script>
 
 <section class="pending-bar" aria-label="Pendências aguardando você">
   <div class="bar-line">
-    <span class="dot" class:active={!!summary && summary.total > 0} aria-hidden="true"></span>
+    <span class="dot" class:active={hasPending} aria-hidden="true"></span>
     {#if loading && !summary}
       <p class="headline" role="status">Verificando suas pendências…</p>
     {:else if error && !summary}
@@ -36,7 +40,7 @@
     {:else if summary}
       <p class="headline">{pendingHeadline(summary)}</p>
       <span class="badge">
-        <Badge tone={summary.total > 0 ? 'ok' : 'default'}>{pendingBadgeLabel(summary)}</Badge>
+        <Badge tone={hasPending ? 'ok' : 'default'}>{pendingBadgeLabel(summary)}</Badge>
       </span>
     {/if}
   </div>

@@ -6,7 +6,17 @@ import { emptyOwnerStatus } from '../src/lib/owner-gate';
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
-function renderDiagnostico(pingResult: string | null) {
+type DiagnosticoOverrides = {
+  info?: {
+    version: string;
+    databasePath: string;
+    databaseReady: boolean;
+    message: string;
+  } | null;
+  pingFailed?: boolean;
+};
+
+function renderDiagnostico(pingResult: string | null, overrides: DiagnosticoOverrides = {}) {
   return render(SettingsModal, {
     props: {
       open: true,
@@ -14,14 +24,18 @@ function renderDiagnostico(pingResult: string | null) {
       ownerStatus: { ...emptyOwnerStatus(true), unlocked: true, displayName: 'Vitor' },
       refreshStatus: vi.fn(async () => {}),
       onLock: vi.fn(async () => {}),
-      info: {
-        version: '0.1.0',
-        databasePath: 'C:\\Users\\Vitor\\AppData\\Roaming\\tina\\tina.db',
-        databaseReady: true,
-        message: 'Tina inicializada localmente'
-      },
+      info:
+        overrides.info === undefined
+          ? {
+              version: '0.1.0',
+              databasePath: 'C:\\Users\\Vitor\\AppData\\Roaming\\tina\\tina.db',
+              databaseReady: true,
+              message: 'Tina inicializada localmente'
+            }
+          : overrides.info,
       readyEvent: true,
       pingResult,
+      pingFailed: overrides.pingFailed ?? false,
       onCheckBridge: vi.fn(),
       onNavigate: vi.fn(),
       initialSection: 'diagnostico' as const
@@ -50,5 +64,40 @@ describe('Diagnóstico em Ajustes sem jargão', () => {
     const view = renderDiagnostico(null);
     expect(view.getByText('Nenhum teste feito ainda.')).toBeTruthy();
     expect(view.getByText('testar')).toBeTruthy();
+  });
+
+  it('banco ainda lendo diz verificando, banco conhecido não pronto diz não pronto', () => {
+    const lendo = renderDiagnostico(null, { info: null });
+    expect(lendo.getByText('verificando')).toBeTruthy();
+    expect(
+      lendo.getByText('Ainda lendo onde seus dados ficam neste computador.')
+    ).toBeTruthy();
+    expect(lendo.queryByText('não pronto')).toBeNull();
+    lendo.unmount();
+
+    const naoPronto = renderDiagnostico(null, {
+      info: {
+        version: '0.1.0',
+        databasePath: 'C:\\Users\\Vitor\\AppData\\Roaming\\tina\\tina.db',
+        databaseReady: false,
+        message: 'Tina inicializada localmente'
+      }
+    });
+    expect(naoPronto.getByText('não pronto')).toBeTruthy();
+    expect(naoPronto.getByText('O banco local ainda não está pronto para uso.')).toBeTruthy();
+    expect(naoPronto.queryByText('verificando')).toBeNull();
+    expect(naoPronto.queryByText('pronto')).toBeNull();
+  });
+
+  it('falha no teste aparece no cartão e não mantém funcionando antigo', () => {
+    // Mesmo com um resultado antigo presente, a falha manda no cartão.
+    const view = renderDiagnostico('pong', { pingFailed: true });
+    expect(view.getByText('falhou')).toBeTruthy();
+    expect(view.getByRole('alert').textContent).toContain(
+      'O teste de comunicação falhou. Tente verificar de novo.'
+    );
+    expect(view.queryByText('funcionando')).toBeNull();
+    expect(view.queryByText('A tela e o restante do app estão se falando.')).toBeNull();
+    expect(view.queryByText('Nenhum teste feito ainda.')).toBeNull();
   });
 });

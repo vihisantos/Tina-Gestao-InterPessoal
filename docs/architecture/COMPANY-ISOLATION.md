@@ -192,3 +192,42 @@ Quando a migration for evoluída:
 - **Proprietário é único e tem acesso total**
 - **employees.company_id ** NÃO existe** — usar cadeia de relações
 - **Eventos precisam de company_id_snapshot para auditoria completa**
+---
+
+## 8. Ferramentas de leitura do funcionário (executor experimental)
+
+As ferramentas executáveis pelo funcionário são somente de leitura,
+cada uma mediante concessão vigente conferida no escopo
+empresa + departamento do próprio funcionário:
+
+| Ferramenta | Escopo da leitura |
+|---|---|
+| `get_company` | Nome e tipo da própria empresa |
+| `list_departments` | Departamentos ativos da própria empresa, marcando o próprio |
+| `list_colleagues` | Colegas ativos do próprio departamento, só nome e cargo |
+| `list_positions` | Cargos ativos do próprio departamento |
+| `list_tasks` | Tarefas de delegação controlada abertas delegadas ao próprio funcionário |
+
+Regras:
+
+- O escopo vem só do contexto autenticado do funcionário; as
+  ferramentas não recebem parâmetros do modelo, então não há como
+  pedir outra empresa ou outro departamento.
+- A concessão é conferida antes da leitura, dentro da própria
+  consulta SQL (instalação + empresa + departamento da concessão,
+  cadeia ativa) e depois da leitura. Revogar a concessão desliga
+  a execução real e a ferramenta deixa de ser oferecida ao modelo.
+- A visibilidade segue a decisão F2 do prontuário (#57): uma
+  terceira empresa nunca enxerga dados da empresa do funcionário;
+  colegas são só do próprio departamento, sem prontuário,
+  descrição ou personalidade.
+- Sem concessão, concessão revogada, ferramenta inexistente e
+  tentativa fora do escopo recebem a mesma recusa sanitizada, sem
+  revelar existência nem detalhe interno; o gateway auditado
+  registra `executed`/`denied`.
+- Sem escrita, arquivo, web ou mensagem externa. Caixa de entrada
+  ainda não é ferramenta executável, porque não há entidade de
+  caixa do funcionário; propor criação de cargo segue sendo só
+  concessão registrada, sem execução. A tela de Tools deriva
+  "executa" ou "somente concessão" do campo `executable` do
+  catálogo do backend.

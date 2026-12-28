@@ -331,8 +331,9 @@
           <div class="glass-card">
             <h4>Ferramentas por funcionário</h4>
             <p class="detail">
-              Atribuir e revogar ferramenta, com confirmação. Hoje só a consulta de cargos
-              executa de verdade, o resto é acesso configurado.
+              Atribuir e revogar ferramenta, com confirmação. Ferramentas de leitura
+              concedidas executam de verdade no escopo do funcionário; o resto é só
+              concessão registrada.
             </p>
             <div class="link-row">
               <p class="row-note">O catálogo e as atribuições moram em Tools.</p>

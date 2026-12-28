@@ -30,6 +30,7 @@ mod performance_draft;
 mod performance_owner;
 mod professional_records;
 mod prontuario_owner;
+mod read_tools;
 mod routing;
 mod scheduled_tasks;
 mod sessao_24h;

@@ -153,14 +153,25 @@ explicitamente a caixa "Delete the application data" (ou passar
 credenciais permanecem após desinstalar. Essa política precisa ser confirmada
 na prática no teste de instalação limpa/upgrade antes do alpha.
 
+**Instalador de validação em CI (Refs #187):** o workflow
+`.github/workflows/installer.yml` gera o instalador NSIS em runner Windows
+(disparo manual, ou PR que mexe no instalador) ativando o bundle só naquela
+execução via `--config`, e publica o resultado **somente como artefato da
+execução** (14 dias), com checksum SHA-256 e as instruções de
+[INSTALADOR-WINDOWS.md](INSTALADOR-WINDOWS.md) — nunca como release. O
+`bundle.active` versionado continua `false` e o instalador não é assinado,
+então o SmartScreen alerta; isso está dito nas instruções. O artefato
+existe para rodar o checklist de instalação limpa/upgrade em Windows real.
+
 **O que segue pendente nesta etapa:** `publisher` e `copyright` não foram
 preenchidos porque o repositório não nomeia um titular (o `LICENSE` reserva
 direitos sem identificar o titular e nenhuma razão social é citada); definir
 esses campos é decisão do proprietário antes do alpha. Também seguem
-pendentes: ativar `bundle.active`, gerar NSIS/MSI em ambiente Windows,
-instalar em máquina/VM limpa, validar primeira execução e persistência,
-testar upgrade com banco de teste e só então publicar o alpha com checksum,
-instruções e limitações. Metadado definido não é instalador validado.
+pendentes: ativar `bundle.active` no arquivo versionado, gerar o MSI,
+instalar em máquina/VM limpa a partir do artefato de CI, validar primeira
+execução e persistência, testar upgrade com banco de teste e só então
+publicar o alpha com checksum, instruções e limitações. Instalador gerado
+em CI não é instalador validado.
 
 **Gate:** bundle compilado não equivale a instalador validado. Se instalação limpa ou upgrade falhar, não publicar release.
 

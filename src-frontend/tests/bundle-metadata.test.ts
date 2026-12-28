@@ -139,6 +139,29 @@ describe('metadados do bundle Windows (tauri.conf.json)', () => {
     expect(windows?.wix?.upgradeCode).toBe('015060bd-cf60-4d5e-9028-1d6bf5105abd');
   });
 
+  it('gera o instalador só como artefato de CI, sem publicar release', () => {
+    // Refs #187: o workflow de validação ativa o bundle via --config
+    // somente naquela execução; o arquivo versionado segue inativo
+    // (teste acima) e nada é publicado como release/alpha.
+    const workflow = readFileSync(
+      join(repoRoot, '.github', 'workflows', 'installer.yml'),
+      'utf8'
+    );
+    expect(workflow).toContain('workflow_dispatch:');
+    expect(workflow).toContain('runs-on: windows-latest');
+    expect(workflow).toContain("--bundles nsis");
+    expect(workflow).toContain('\"active\":true');
+    expect(workflow).toContain('Get-FileHash');
+    expect(workflow).toContain('actions/upload-artifact@');
+    expect(workflow).toContain('permissions:\n  contents: read');
+    expect(workflow).not.toContain('contents: write');
+    expect(workflow).not.toContain('gh release');
+    expect(workflow).not.toContain('action-gh-release');
+    expect(
+      existsSync(join(repoRoot, 'docs', 'INSTALADOR-WINDOWS.md'))
+    ).toBe(true);
+  });
+
   it('tem categoria e descrições preenchidas', () => {
     expect(config.bundle?.category).toBe('Business');
     expect(config.bundle?.shortDescription?.trim()).toBeTruthy();

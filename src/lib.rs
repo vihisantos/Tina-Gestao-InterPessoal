@@ -551,8 +551,6 @@ impl TinaApp {
         }
     }
 
-    /// Abre acesso ao banco da instalaÃƒÂ§ÃƒÂ£o somente apÃƒÂ³s autorizaÃƒÂ§ÃƒÂ£o do
-    /// proprietÃƒÂ¡rio no backend. Os comandos Tauri usam apenas esta API.
     /// Cria tarefa programada do proprietário (#26/#30). Sessão do dono
     /// exigida; tarefa programada não herda privilégio de ninguém.
     pub async fn owner_create_scheduled_task(

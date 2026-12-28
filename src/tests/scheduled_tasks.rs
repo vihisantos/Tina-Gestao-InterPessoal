@@ -369,3 +369,81 @@ async fn sessao_do_proprietario_bloqueada_nega_tudo() {
     assert!(app.owner_list_scheduled_tasks().await.unwrap().is_empty());
     cleanup(&path_str);
 }
+
+#[tokio::test]
+async fn schema_recusa_horario_acima_de_23_59() {
+    let (pool, path) = migrated_pool("schema-time").await;
+    let (installation, _employee) = seed_chain(&pool, "schema-time").await;
+    // Insert direto (sem a validação do app): o CHECK da migration 046
+    // é a defesa em profundidade e precisa recusar 24:00 e 29:59.
+    for (id, time_of_day) in [("bad-24", "24:00"), ("bad-29", "29:59")] {
+        let result = sqlx::query(
+            "INSERT INTO scheduled_tasks \
+             (id, installation_id, title, instruction, schedule_kind, \
+              time_of_day, next_run_at, created_at, updated_at) \
+             VALUES (?, ?, 'X', 'Y', 'daily', ?, \
+                     '2026-12-29T12:30:00Z', '2026-12-28T12:00:00Z', \
+                     '2026-12-28T12:00:00Z')",
+        )
+        .bind(id)
+        .bind(&installation)
+        .bind(time_of_day)
+        .execute(&pool)
+        .await;
+        assert!(result.is_err(), "{time_of_day} deveria ser recusado");
+    }
+    // 23:59 continua válido no schema.
+    sqlx::query(
+        "INSERT INTO scheduled_tasks \
+         (id, installation_id, title, instruction, schedule_kind, \
+          time_of_day, next_run_at, created_at, updated_at) \
+         VALUES ('ok-2359', ?, 'X', 'Y', 'daily', '23:59', \
+                 '2026-12-29T02:59:00Z', '2026-12-28T12:00:00Z', \
+                 '2026-12-28T12:00:00Z')",
+    )
+    .bind(&installation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn teto_de_perdas_nao_encerra_recorrente() {
+    let (pool, path) = migrated_pool("guard").await;
+    let (installation, _employee) = seed_chain(&pool, "guard").await;
+    let now = at(2026, 12, 28, 12, 0);
+    let task = create_scheduled_task(&pool, &installation, &daily("Antiga", "09:30"), now)
+        .await
+        .unwrap();
+    // Simula app fechado por quase 4 anos: mais de 1000 ocorrências
+    // diárias perdidas, acima do teto por verificação.
+    sqlx::query("UPDATE scheduled_tasks SET next_run_at = '2023-01-01T12:30:00Z' WHERE id = ?")
+        .bind(&task.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let first = claim_due_scheduled_tasks(&pool, &installation, now)
+        .await
+        .unwrap();
+    assert_eq!(first.skipped.len(), 1000);
+    let tasks = list_scheduled_tasks(&pool, &installation).await.unwrap();
+    // Recorrente não encerra por guard: segue ativa no ponto alcançado.
+    assert_eq!(tasks[0].state, "active");
+    assert!(tasks[0].next_run_at.as_deref() < Some("2026-12-28T12:00:00Z"));
+
+    // A verificação seguinte continua registrando as perdas restantes
+    // e alcança a próxima ocorrência futura.
+    let second = claim_due_scheduled_tasks(&pool, &installation, now)
+        .await
+        .unwrap();
+    assert!(!second.skipped.is_empty());
+    let tasks = list_scheduled_tasks(&pool, &installation).await.unwrap();
+    assert_eq!(tasks[0].state, "active");
+    assert_eq!(
+        tasks[0].next_run_at.as_deref(),
+        Some("2026-12-28T12:30:00Z")
+    );
+    cleanup(&path);
+}

@@ -668,13 +668,27 @@ pub async fn claim_due_scheduled_tasks(
             .bind(&task_id)
             .execute(&mut *tx)
             .await?;
-        } else {
+        } else if kind == ScheduleKind::Once {
             // Tarefa única perdida além da tolerância: encerra sem
             // declarar execução.
             sqlx::query(
                 "UPDATE scheduled_tasks \
                  SET state = 'completed', next_run_at = NULL, \
                      last_run_at = ?, updated_at = ? \
+                 WHERE id = ? AND state = 'active'",
+            )
+            .bind(fmt_utc(scheduled))
+            .bind(fmt_utc(now))
+            .bind(&task_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            // Recorrente que bateu o teto de perdas por verificação:
+            // continua ativa com `next_run_at` no ponto alcançado,
+            // para a próxima verificação seguir registrando as
+            // perdas. Recorrente nunca encerra por guard.
+            sqlx::query(
+                "UPDATE scheduled_tasks SET next_run_at = ?, updated_at = ? \
                  WHERE id = ? AND state = 'active'",
             )
             .bind(fmt_utc(scheduled))

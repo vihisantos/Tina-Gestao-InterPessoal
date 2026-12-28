@@ -25,7 +25,8 @@ CREATE TABLE scheduled_tasks (
     schedule_kind TEXT NOT NULL CHECK (schedule_kind IN ('once', 'daily', 'weekly')),
     time_of_day TEXT CHECK (
         time_of_day IS NULL
-        OR time_of_day GLOB '[0-2][0-9]:[0-5][0-9]'
+        OR time_of_day GLOB '[0-1][0-9]:[0-5][0-9]'
+        OR time_of_day GLOB '2[0-3]:[0-5][0-9]'
     ),
     weekday INTEGER CHECK (weekday IS NULL OR weekday BETWEEN 0 AND 6),
     timezone TEXT NOT NULL DEFAULT 'America/Sao_Paulo'

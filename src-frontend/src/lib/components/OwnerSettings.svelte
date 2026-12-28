@@ -1,9 +1,10 @@
 <script lang="ts">
-  // Ajustes da conta dentro do app desbloqueado: trocar senha, gerar chave
-  // de recuperação nova e bloquear a sessão.
+  // Ajustes dentro do app desbloqueado: chave da NVIDIA, trocar senha,
+  // gerar chave de recuperação nova e bloquear a sessão.
   import { invoke } from '@tauri-apps/api/core';
   import Button from './Button.svelte';
   import Card from './Card.svelte';
+  import NvidiaKeySettings from './NvidiaKeySettings.svelte';
   import PasswordField from './PasswordField.svelte';
   import RecoveryKeyCard from './RecoveryKeyCard.svelte';
   import {
@@ -16,11 +17,13 @@
   let {
     status,
     refreshStatus,
-    onLock
+    onLock,
+    onNvidiaKeyChanged
   }: {
     status: OwnerStatus;
     refreshStatus: () => Promise<void>;
     onLock: () => Promise<void>;
+    onNvidiaKeyChanged?: (configured: boolean) => void;
   } = $props();
 
   let busy = $state(false);
@@ -76,7 +79,9 @@
   }
 </script>
 
-<section class="settings" aria-label="Ajustes da conta">
+<section class="settings" aria-label="Ajustes">
+  <NvidiaKeySettings onChanged={onNvidiaKeyChanged} />
+
   <Card title="Sua conta">
     <p class="detail">
       Você está dentro como <strong>{status.displayName ?? 'proprietário'}</strong>. A senha é a

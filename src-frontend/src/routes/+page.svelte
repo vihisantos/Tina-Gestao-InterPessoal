@@ -101,7 +101,7 @@
 
   // Estado forçado do shell só em desenvolvimento (vite dev), para
   // screenshot visual conferido com dados de exemplo:
-  // ?shell=inicio|conversa|plano (plano = conversa com plano longo de
+  // ?shell=inicio|conversa|plano|ajustes (plano = conversa com plano longo de
   // exemplo na área de decisão rolável). Nunca entra no build de produção.
   const shellPreviewMode = import.meta.env.DEV
     ? new URLSearchParams(window.location.search).get('shell')
@@ -117,6 +117,7 @@
     hasKey = true;
     pendingSummary = EMPTY_PENDING_SUMMARY;
     pendingLoaded = true;
+    if (shellPreviewMode === 'ajustes') view = 'ajustes';
     chats = [
       { id: 'preview-1', title: 'Organizando minha vida pessoal, contas e compromissos', created_at: '' },
       { id: 'preview-2', title: 'olá tina', created_at: '' },
@@ -604,7 +605,7 @@
     });
 
     sidebarOpen = window.innerWidth > 760;
-    if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa' || shellPreviewMode === 'plano') {
+    if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa' || shellPreviewMode === 'plano' || shellPreviewMode === 'ajustes') {
       applyShellPreview();
       if (shellPreviewMode === 'plano') {
         // Screenshot do plano longo já rolado até os botões de decisão.
@@ -1005,7 +1006,12 @@
         {:else if view === 'tools'}
           <ToolsDirectory />
         {:else if view === 'ajustes'}
-          <OwnerSettings status={ownerStatus} refreshStatus={refreshOwner} onLock={lockOwner} />
+          <OwnerSettings
+            status={ownerStatus}
+            refreshStatus={refreshOwner}
+            onLock={lockOwner}
+            onNvidiaKeyChanged={(configured) => (hasKey = configured)}
+          />
         <section aria-label="Diagnóstico">
           <h2 class="diagnostics-title">Diagnóstico</h2>
   <section class="grid" aria-label="Estado da instalação">

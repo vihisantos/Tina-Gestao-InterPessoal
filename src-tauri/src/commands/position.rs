@@ -102,44 +102,13 @@ pub async fn get_position(
     state: State<'_, TinaApp>,
     position_id: String,
 ) -> Result<PositionDto, String> {
-    let db = state
-        .owner_database(tina::core::authorization::Operation::Read)
-        .map_err(|e| e.ipc_message("cargos"))?;
-    let pos_repo = db.positions();
-    let company_repo = db.companies();
-    let installation_id = get_installation_id(&state);
-
-    let pos = pos_repo
-        .find_by_id(&position_id)
+    // Delegação fina (N1 da #169): o ramo escopado mora em
+    // `TinaApp::owner_get_position`, exercitado por teste permanente.
+    state
+        .owner_get_position(&position_id)
         .await
-        .map_err(|e| e.ipc_message("cargos"))?;
-
-    // Verificar se alguma empresa da instalação tem este cargo (via cadeia)
-    let companies = company_repo
-        .list_by_installation(&installation_id)
-        .await
-        .map_err(|e| e.ipc_message("cargos"))?
-        .into_iter()
-        .map(|c| c.id)
-        .collect::<Vec<_>>();
-
-    let mut found = false;
-    for company_id in companies {
-        if pos_repo
-            .belongs_to_company(&position_id, &company_id)
-            .await
-            .map_err(|e| e.ipc_message("cargos"))?
-        {
-            found = true;
-            break;
-        }
-    }
-
-    if !found {
-        return Err(tina::error::IPC_NOT_FOUND_MESSAGE.to_string());
-    }
-
-    Ok(PositionDto::from(pos))
+        .map(PositionDto::from)
+        .map_err(|e| e.ipc_message("cargos"))
 }
 
 /// Cria um novo cargo (com auditoria de autoria transacional)

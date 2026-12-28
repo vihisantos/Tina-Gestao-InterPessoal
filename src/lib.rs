@@ -2145,6 +2145,104 @@ impl TinaApp {
         }
     }
 
+    /// Leitura pontual de empresa escopada à instalação atual (N1 da
+    /// #169): o ramo que os commands Tauri `get_*` executavam mora
+    /// aqui, no `TinaApp`, para ser exercitado por teste permanente
+    /// sem harness `tauri/test`; o command vira delegação fina.
+    /// Registro inexistente e registro de outra instalação devolvem
+    /// a mesma mensagem única (`IPC_NOT_FOUND_MESSAGE` após
+    /// `ipc_message`), sem virar oráculo de existência.
+    pub async fn owner_get_company(&self, company_id: &str) -> Result<crate::core::Company> {
+        let db = self.owner_database(Operation::Read)?;
+        let repo = db.companies();
+        let company = repo.find_by_id(company_id).await?;
+        if !repo
+            .belongs_to_installation(&company.id, &self.config.installation_id)
+            .await?
+        {
+            return Err(TinaError::Other(
+                crate::error::IPC_NOT_FOUND_MESSAGE.to_string(),
+            ));
+        }
+        Ok(company)
+    }
+
+    /// Leitura pontual de departamento escopada à instalação atual,
+    /// mesma semântica de [`Self::owner_get_company`] (N1 da #169).
+    pub async fn owner_get_department(
+        &self,
+        department_id: &str,
+    ) -> Result<crate::core::Department> {
+        let db = self.owner_database(Operation::Read)?;
+        let dept_repo = db.departments();
+        let dept = dept_repo.find_by_id(department_id).await?;
+        let companies = db
+            .companies()
+            .list_by_installation(&self.config.installation_id)
+            .await?;
+        let mut found = false;
+        for company in companies {
+            if dept_repo
+                .belongs_to_company(department_id, &company.id)
+                .await?
+            {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(TinaError::Other(
+                crate::error::IPC_NOT_FOUND_MESSAGE.to_string(),
+            ));
+        }
+        Ok(dept)
+    }
+
+    /// Leitura pontual de cargo escopada à instalação atual, mesma
+    /// semântica de [`Self::owner_get_company`] (N1 da #169).
+    pub async fn owner_get_position(&self, position_id: &str) -> Result<crate::core::Position> {
+        let db = self.owner_database(Operation::Read)?;
+        let pos_repo = db.positions();
+        let pos = pos_repo.find_by_id(position_id).await?;
+        let companies = db
+            .companies()
+            .list_by_installation(&self.config.installation_id)
+            .await?;
+        let mut found = false;
+        for company in companies {
+            if pos_repo
+                .belongs_to_company(position_id, &company.id)
+                .await?
+            {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(TinaError::Other(
+                crate::error::IPC_NOT_FOUND_MESSAGE.to_string(),
+            ));
+        }
+        Ok(pos)
+    }
+
+    /// Leitura pontual de funcionário escopada à instalação atual,
+    /// mesma semântica de [`Self::owner_get_company`] (N1 da #169).
+    pub async fn owner_get_employee(&self, employee_id: &str) -> Result<crate::core::Employee> {
+        let db = self.owner_database(Operation::Read)?;
+        let repo = db.employees();
+        let employee = repo.find_by_id(employee_id).await?;
+        if !repo
+            .belongs_to_installation(employee_id, &self.config.installation_id)
+            .await?
+        {
+            return Err(TinaError::Other(
+                crate::error::IPC_NOT_FOUND_MESSAGE.to_string(),
+            ));
+        }
+        Ok(employee)
+    }
+
     /// Cria empresa com auditoria de autoria transacional
     pub async fn owner_create_company(&self, name: &str) -> Result<crate::core::Company> {
         self.require_owner_org_write("company", &self.config.installation_id, "created")

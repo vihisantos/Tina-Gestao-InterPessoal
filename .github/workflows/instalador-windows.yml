@@ -81,7 +81,7 @@ jobs:
         shell: pwsh
         run: |
           $installers = @(Get-ChildItem -Path target -Recurse -File -Filter '*.exe' |
-            Where-Object { $_.FullName -match 'bundle[\/]nsis[\/]' })
+            Where-Object { $_.FullName -match 'bundle[\\/]nsis[\\/]' })
           if ($installers.Count -ne 1) {
             throw "esperado exatamente 1 instalador NSIS, encontrados: $($installers.Count)"
           }

@@ -23,8 +23,23 @@
   let {
     employeeId,
     employeeName,
-    active
-  }: { employeeId: string; employeeName: string; active: boolean } = $props();
+    active,
+    position = '',
+    company = '',
+    previewSessions = null,
+    previewMessages = null,
+    historyInitiallyOpen = false
+  }: {
+    employeeId: string;
+    employeeName: string;
+    active: boolean;
+    position?: string;
+    company?: string;
+    /** Só em desenvolvimento, para screenshot conferido. */
+    previewSessions?: EmployeeChatSession[] | null;
+    previewMessages?: ChatMessage[] | null;
+    historyInitiallyOpen?: boolean;
+  } = $props();
 
   let sessions = $state<EmployeeChatSession[]>([]);
   let selectedSessionId = $state('');
@@ -38,6 +53,8 @@
   let editingTitle = $state(false);
   let titleDraft = $state('');
   let epoch = 0;
+  // svelte-ignore state_referenced_locally (só o valor inicial importa)
+  let historyOpen = $state(historyInitiallyOpen);
 
   function friendlyError(cause: unknown) {
     const message = cause instanceof Error ? cause.message : String(cause);
@@ -60,6 +77,13 @@
 
   async function refreshSessions(employee: string) {
     const current = ++epoch;
+    if (previewSessions) {
+      sessions = previewSessions;
+      selectedSessionId = previewSessions[0]?.id ?? '';
+      messages = previewMessages ?? [];
+      loading = false;
+      return;
+    }
     loading = true;
     error = '';
     notice = '';
@@ -168,7 +192,7 @@
 
   async function send() {
     const content = draft.trim();
-    if (!content || !selectedSessionId || busy || loading || !active) return;
+    if (!content || !selectedSessionId || busy || loading || !active || previewSessions) return;
     if (new TextEncoder().encode(content).length > 3000) {
       error = 'A mensagem ficou extensa demais. Reduza o texto e tente novamente.';
       return;
@@ -221,24 +245,64 @@
 </script>
 
 <section class="employee-chat" aria-label={`Chat de ${employeeName}`}>
-  <header class="chat-header">
-    <div><h3>Chat individual</h3><p>Conversa vinculada à identidade permanente de {employeeName}. As respostas usam o modelo aprovado e as permissões atuais.</p></div>
-    <div class="session-actions">
-      <label><span class="sr-only">Sessão</span><select value={selectedSessionId} onchange={(event) => openSession(event.currentTarget.value)} disabled={loading || busy || sessions.length === 0}>
-        {#each sessions as session (session.id)}<option value={session.id}>{session.title}{session.archivedAt ? " · Arquivada" : " · Ativa"}</option>{/each}
-      </select></label>
-      <button type="button" onclick={newSession} disabled={!active || loading || busy}>Novo chat</button>
+  <header class="chat-pill">
+    <span class="avatar" aria-hidden="true">{(employeeName.trim().slice(0, 1) || '?').toUpperCase()}</span>
+    <div class="pill-text">
+      <strong>{employeeName}</strong>
+      {#if position || company}<span>{[position, company].filter(Boolean).join(' · ')}</span>{/if}
     </div>
+    <button class="history-btn" type="button" aria-haspopup="dialog" onclick={() => (historyOpen = true)}>
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5M12 7v5l3 2" /></svg>
+      Histórico
+    </button>
   </header>
-  {#if selectedSessionId}
-    {@const selected = sessions.find((s) => s.id === selectedSessionId)}
-    <div class="session-meta"><span>{selected?.archivedAt ? "Arquivada" : "Ativa"} · Criada: {selected?.createdAt} · Última atividade: {selected?.updatedAt}</span>
-      {#if selected?.continuedFromSessionId}<span>Continuação da sessão {selected.continuedFromSessionId}</span>{/if}
-      <div class="session-tools">
-        {#if editingTitle}<input aria-label="Título da sessão" bind:value={titleDraft} maxlength="120" /><button type="button" onclick={renameSelected}>Salvar</button><button type="button" onclick={() => editingTitle = false}>Cancelar</button>
-        {:else}<button type="button" onclick={() => { titleDraft = selected?.title ?? ""; editingTitle = true; }}>Renomear</button>{/if}
-        {#if selected?.archivedAt}<button type="button" onclick={() => lifecycle("reopen_employee_chat")} disabled={!active}>Reabrir</button><button type="button" onclick={() => lifecycle("continue_employee_chat")} disabled={!active}>Continuar conversa</button>
-        {:else}<button type="button" onclick={() => lifecycle("archive_employee_chat")} disabled={loading || busy}>Arquivar</button>{/if}
+
+  {#if historyOpen}
+    <button class="scrim" type="button" aria-label="Fechar histórico" onclick={() => (historyOpen = false)}></button>
+    <div class="history-panel" role="dialog" aria-modal="true" aria-label={`Histórico de ${employeeName}`}>
+      <header>
+        <div>
+          <h3>Histórico de {employeeName}</h3>
+          <p>Só as conversas suas com ela, separadas do histórico da Tina.</p>
+        </div>
+        <button class="close" type="button" aria-label="Fechar" onclick={() => (historyOpen = false)}>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+      </header>
+      <button class="new-session" type="button" onclick={() => { historyOpen = false; void newSession(); }} disabled={!active || loading || busy || !!previewSessions}>
+        Nova conversa com {employeeName}
+      </button>
+      <div class="session-list">
+        {#each sessions as session (session.id)}
+          <article class="session" class:current={session.id === selectedSessionId}>
+            <p class="session-title">{session.title}</p>
+            <p class="session-meta">
+              {session.archivedAt ? 'Arquivada' : 'Ativa'} · criada em {session.createdAt.slice(0, 10)}
+              {#if session.continuedFromSessionId}· continuação{/if}
+            </p>
+            <div class="session-actions">
+              <button type="button" disabled={loading || busy} onclick={() => { historyOpen = false; void openSession(session.id); }}>
+                {session.archivedAt ? 'Ler' : 'Abrir'}
+              </button>
+              {#if session.id === selectedSessionId}
+                {#if editingTitle}
+                  <input aria-label="Título da sessão" bind:value={titleDraft} maxlength="120" />
+                  <button type="button" onclick={renameSelected}>Salvar</button>
+                  <button type="button" onclick={() => (editingTitle = false)}>Cancelar</button>
+                {:else}
+                  <button type="button" disabled={!!previewSessions} onclick={() => { titleDraft = session.title; editingTitle = true; }}>Renomear</button>
+                {/if}
+                {#if session.archivedAt}
+                  <button type="button" disabled={!active || !!previewSessions} onclick={() => { historyOpen = false; void lifecycle('reopen_employee_chat'); }}>Reabrir</button>
+                  <button type="button" disabled={!active || !!previewSessions} onclick={() => { historyOpen = false; void lifecycle('continue_employee_chat'); }}>Continuar conversa</button>
+                {:else}
+                  <button type="button" disabled={loading || busy || !!previewSessions} onclick={() => void lifecycle('archive_employee_chat')}>Arquivar</button>
+                {/if}
+              {/if}
+            </div>
+          </article>
+        {/each}
+        {#if sessions.length === 0}<p class="empty">Nenhuma conversa registrada ainda.</p>{/if}
       </div>
     </div>
   {/if}
@@ -252,7 +316,7 @@
   {:else}
     <div class="messages" aria-live="polite">
       {#if messages.length === 0}
-        <p class="empty">Esta conversa ainda não tem mensagens. Envie a primeira mensagem diretamente para {employeeName}.</p>
+        <p class="empty">Sem mensagens ainda. Escreva direto para {employeeName} aqui embaixo.</p>
       {:else}
         {#each messages as message (message.id)}
           <article class:owner={message.role === 'user'} class="message">
@@ -282,28 +346,110 @@
 </section>
 
 <style>
-  .employee-chat { display: grid; gap: .8rem; border: 1px solid var(--tina-border); border-radius: var(--tina-radius-lg); padding: 1rem; background: var(--tina-surface); }
-  .chat-header, .session-actions, .composer-footer { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
-  .chat-header h3, .chat-header p { margin: 0; }
-  .chat-header p, .composer-footer span, .inactive { color: var(--tina-text-muted); font-size: .85rem; }
-  .session-actions { flex-wrap: wrap; }
-  .session-meta { display: grid; gap: .5rem; color: var(--tina-text-muted); font-size: .8rem; }
-  .session-tools { display: flex; gap: .4rem; flex-wrap: wrap; }
-  .session-tools button, .session-tools input { font: inherit; padding: .5rem; }
-  .session-actions select { max-width: 14rem; }
-  .messages { display: grid; gap: .7rem; max-height: 26rem; overflow: auto; padding: .25rem; }
-  .message { justify-self: start; max-width: min(90%, 48rem); border: 1px solid var(--tina-border); border-radius: var(--tina-radius-lg); padding: .65rem .8rem; background: var(--tina-surface-raised, var(--tina-surface)); }
-  .message.owner { justify-self: end; border-color: var(--tina-pink); }
-  .message p { margin: .25rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .speaker { font-size: .75rem; font-weight: 700; color: var(--tina-text-muted); }
+  .employee-chat {
+    flex: 1; min-height: 0; width: min(54rem, 100%); margin: 0 auto;
+    display: flex; flex-direction: column; gap: .8rem; padding: .8rem 1.2rem 1rem;
+  }
+  .chat-pill {
+    align-self: center; display: flex; align-items: center; gap: .65rem;
+    max-width: 100%; padding: .45rem .55rem .45rem .5rem;
+    border: 1px solid var(--tina-border-strong); border-radius: var(--tina-radius-pill);
+    background: var(--tina-surface); box-shadow: var(--tina-shadow-card);
+  }
+  .avatar {
+    flex: none; width: 2rem; height: 2rem; display: grid; place-items: center;
+    border-radius: 50%; background: var(--tina-gradient-button);
+    color: var(--tina-text-on-pink); font-weight: 800; font-size: .85rem;
+  }
+  .pill-text { min-width: 0; display: flex; flex-direction: column; line-height: 1.2; }
+  .pill-text strong { color: var(--tina-title); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pill-text span { color: var(--tina-text-muted); font-size: .78rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .history-btn {
+    flex: none; display: inline-flex; align-items: center; gap: .4rem;
+    padding: .45rem .8rem; border: 1px solid var(--tina-border);
+    border-radius: var(--tina-radius-pill); background: var(--tina-surface-tint);
+    color: var(--tina-pink-deep); font: inherit; font-size: .82rem; font-weight: 650; cursor: pointer;
+  }
+  .scrim {
+    position: fixed; inset: 0; z-index: 40; border: 0; padding: 0;
+    background: color-mix(in srgb, var(--tina-pink-soft) 18%, transparent);
+    backdrop-filter: blur(2px); cursor: pointer;
+  }
+  .history-panel {
+    position: fixed; z-index: 41; top: 4.2rem; right: 1rem;
+    width: min(24rem, calc(100vw - 2rem)); max-height: calc(100dvh - 5.5rem); overflow: auto;
+    padding: 1.1rem; border-radius: 1.4rem; border: 1px solid var(--tina-border-strong);
+    background: color-mix(in srgb, var(--tina-surface) 72%, transparent);
+    backdrop-filter: blur(18px) saturate(1.4); box-shadow: var(--tina-shadow-card-hover);
+  }
+  .history-panel header { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; }
+  .history-panel h3 { margin: 0; font-size: 1rem; color: var(--tina-title); }
+  .history-panel header p { margin: .25rem 0 0; color: var(--tina-text-muted); font-size: .82rem; line-height: 1.4; }
+  .close {
+    flex: none; width: 2rem; height: 2rem; display: grid; place-items: center;
+    border: 1px solid var(--tina-border); border-radius: 50%;
+    background: var(--tina-surface); color: var(--tina-text-muted); cursor: pointer;
+  }
+  .new-session {
+    width: 100%; margin-top: .9rem; padding: .55rem .9rem;
+    border: 0; border-radius: var(--tina-radius-pill);
+    background: var(--tina-gradient-button); color: var(--tina-text-on-pink);
+    font: inherit; font-weight: 700; cursor: pointer;
+  }
+  .new-session:disabled { opacity: .55; cursor: default; }
+  .session-list { display: flex; flex-direction: column; gap: .55rem; margin-top: .8rem; }
+  .session {
+    padding: .75rem .85rem; border: 1px solid var(--tina-border);
+    border-radius: var(--tina-radius-lg);
+    background: color-mix(in srgb, var(--tina-surface) 82%, transparent);
+  }
+  .session.current { border-color: var(--tina-pink); }
+  .session-title { margin: 0; font-weight: 700; color: var(--tina-title); overflow-wrap: anywhere; }
+  .session-meta { margin: .3rem 0 0; color: var(--tina-text-soft); font-size: .76rem; }
+  .session-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .55rem; }
+  .session-actions button {
+    padding: .38rem .7rem; border-radius: var(--tina-radius-pill);
+    border: 1px solid var(--tina-border-strong); background: var(--tina-surface);
+    color: var(--tina-pink-deep); font: inherit; font-size: .78rem; font-weight: 650; cursor: pointer;
+  }
+  .session-actions input {
+    font: inherit; padding: .38rem .6rem; border: 1px solid var(--tina-border);
+    border-radius: var(--tina-radius-pill); background: var(--tina-surface); color: var(--tina-text);
+  }
+  .messages {
+    flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column;
+    gap: .8rem; padding: .6rem .2rem 1rem;
+  }
+  .message {
+    align-self: flex-start; max-width: min(88%, 44rem);
+    border: 1px solid var(--tina-border); border-radius: 1.2rem;
+    padding: .7rem 1rem; background: var(--tina-surface);
+  }
+  .message.owner { align-self: flex-end; border-color: var(--tina-border-strong); background: var(--tina-surface-pink); }
+  .message p { margin: .25rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+  .speaker { font-size: .75rem; font-weight: 700; color: var(--tina-pink-deep); }
   .empty { color: var(--tina-text-muted); text-align: center; padding: 1rem; }
-  .working, .notice { color: var(--tina-pink-deep); }
+  .working, .notice { color: var(--tina-pink-deep); margin: 0; }
   form { display: grid; gap: .5rem; }
-  textarea, select, button { font: inherit; color: inherit; background: var(--tina-surface); border: 1px solid var(--tina-border); border-radius: var(--tina-radius-sm); padding: .65rem; }
-  textarea { width: 100%; resize: vertical; box-sizing: border-box; }
-  button { cursor: pointer; }
-  button:disabled { opacity: .55; cursor: not-allowed; }
-  button:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid var(--tina-pink); outline-offset: 2px; }
-  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
-  @media (max-width: 42rem) { .chat-header { align-items: flex-start; flex-direction: column; } .session-actions { width: 100%; } .session-actions label, .session-actions select { flex: 1; min-width: 0; max-width: 100%; } }
+  textarea {
+    width: 100%; box-sizing: border-box; resize: vertical; font: inherit; color: inherit;
+    background: var(--tina-surface); border: 1px solid var(--tina-border-strong);
+    border-radius: 1.4rem; padding: .85rem 1.1rem;
+  }
+  .composer-footer { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+  .composer-footer span, .inactive { color: var(--tina-text-muted); font-size: .82rem; }
+  .composer-footer button {
+    padding: .55rem 1.1rem; border: 0; border-radius: var(--tina-radius-pill);
+    background: var(--tina-gradient-button); color: var(--tina-text-on-pink);
+    font: inherit; font-weight: 700; cursor: pointer;
+  }
+  button:disabled { opacity: .55; cursor: default; }
+  button:focus-visible, textarea:focus-visible, input:focus-visible {
+    outline: 2px solid var(--tina-pink); outline-offset: 2px;
+  }
+  @media (max-width: 760px) {
+    .employee-chat { padding: .6rem .8rem .8rem; }
+    .history-panel { top: auto; bottom: .8rem; right: .8rem; left: .8rem; width: auto; max-height: 78dvh; }
+    .pill-text span { display: none; }
+  }
 </style>

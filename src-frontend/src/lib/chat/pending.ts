@@ -21,6 +21,7 @@ export type ChatPendingSummary = {
   chatPlansAwaitingAuthorization: number;
   performanceDraftsPending: number;
   memoryCandidatesPending: number;
+  hiringRequestsPending: number;
 };
 
 /** Resumo zerado, para estados iniciais e testes. */
@@ -32,7 +33,8 @@ export const EMPTY_PENDING_SUMMARY: ChatPendingSummary = {
   chatProposalsPending: 0,
   chatPlansAwaitingAuthorization: 0,
   performanceDraftsPending: 0,
-  memoryCandidatesPending: 0
+  memoryCandidatesPending: 0,
+  hiringRequestsPending: 0
 };
 
 /** Linha do resumo: uma fila com pendências reais. */
@@ -99,6 +101,13 @@ const QUEUES: QueueDefinition[] = [
     plural: 'rascunhos de avaliação aguardando revisão',
     href: '/admin/performance',
     actionLabel: 'Revisar avaliações'
+  },
+  {
+    key: 'hiringRequestsPending',
+    singular: 'contratação proposta aguardando sua decisão',
+    plural: 'contratações propostas aguardando sua decisão',
+    href: null,
+    actionLabel: 'Decida no cartão de contratação da sessão da Tina'
   },
   {
     key: 'memoryCandidatesPending',

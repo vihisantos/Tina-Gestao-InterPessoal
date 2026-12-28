@@ -122,6 +122,9 @@ A hierarquia é organizacional, não uma barreira de acesso para o proprietário
 - Aplicativo desktop Tauri 2, frontend SvelteKit e núcleo Rust.
 - Bootstrap local, autenticação do proprietário e persistência SQLite com migrations.
 - Chat principal com NVIDIA NIM, streaming, histórico persistido, cancelamento e gestão da credencial.
+- Tina uma só no centro: sessão única de 24h que arquiva sozinha e volta aos cumprimentos, histórico só dela no ícone do topo direito (arquivada em leitura ou continuação em sessão nova vinculada) e abertura proativa quando há pendência real e nenhuma sessão ativa, com a primeira mensagem montada só das contagens reais das filas.
+- Empresas e setores reais na sidebar esquerda, em grupos com nome derivado do setor real, estado e membros reais; clicar num setor abre a conversa persistida do grupo, com respostas dos funcionários ativos pelo runtime existente e autoria real, e tocar num nome abre direto na conversa da pessoa, sem tela de boas-vindas e com histórico próprio.
+- Contratação proposta aparece como cartão na sessão da Tina e só cria funcionário após aprovação do proprietário, pelo fluxo de requisição existente.
 - Perfis de modelo NVIDIA aprovados por funcionário/cargo, conforme a decisão de produto da issue [#22](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/22).
 - Fundação de organizações, departamentos, funcionários, competências e autorização no backend.
 - Diretórios de organizações, pessoal e ferramentas, além de áreas de chat e Comando Central.

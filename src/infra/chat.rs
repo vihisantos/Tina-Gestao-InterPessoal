@@ -20,15 +20,71 @@ pub const MESSAGE_OVERHEAD_BYTES: usize = 64;
 pub const MAX_USER_MESSAGE_BYTES: usize =
     CHAT_CONTEXT_BYTES - SYSTEM_PROMPT_RESERVE_BYTES - MESSAGE_OVERHEAD_BYTES;
 
-/// Conversa persistida, pertencente a uma instalação.
+/// Sessão da Tina central (employee_id e department_id nulos).
+///
+/// Tina é uma só: existe no máximo uma sessão central ativa por
+/// instalação, ela vive 24h a partir da criação e arquiva sozinha ao
+/// vencer. Arquivadas seguem consultáveis no histórico do topo.
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct ChatSession {
-    /// Identificador da conversa.
+    /// Identificador da sessão.
     pub id: String,
-    /// Título da conversa.
+    /// Título da sessão.
     pub title: String,
-    /// Data de criação.
+    /// Data de criação (UTC, formato do SQLite).
     pub created_at: String,
+    /// Última atividade real persistida.
+    pub updated_at: String,
+    /// Momento do arquivamento; nulo significa sessão ativa.
+    pub archived_at: Option<String>,
+    /// Quando a sessão ativa arquiva sozinha (criação + 24h, UTC).
+    pub expires_at: String,
+    /// Sessão arquivada da qual esta é continuação explícita.
+    pub continued_from_session_id: Option<String>,
+    /// Quantidade real de mensagens persistidas.
+    pub message_count: i64,
+    /// Resumo real para o histórico: última mensagem visível, cortada.
+    pub preview: Option<String>,
+}
+
+/// Estado da sessão da Tina para a tela: ativa (se houver) e histórico.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TinaSessionState {
+    /// Sessão ativa dentro das 24h, se existir.
+    pub active: Option<ChatSession>,
+    /// Sessões arquivadas, mais recentes primeiro.
+    pub archived: Vec<ChatSession>,
+    /// Verdadeiro quando esta chamada criou a sessão proativa.
+    pub proactive_started: bool,
+}
+
+const TINA_SESSION_COLUMNS: &str = "s.id, s.title, s.created_at, s.updated_at, s.archived_at,     datetime(s.created_at, '+24 hours') AS expires_at, s.continued_from_session_id,     (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id        AND m.installation_id = s.installation_id AND m.role IN ('user','assistant')) AS message_count,     (SELECT substr(m.content, 1, 160) FROM chat_messages m        WHERE m.session_id = s.id AND m.installation_id = s.installation_id          AND m.role IN ('user','assistant')        ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS preview";
+
+/// Arquiva a sessão central vencida (24h da criação). Idempotente.
+async fn archive_expired_tina(conn: &mut sqlx::SqliteConnection, installation: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE chat_sessions SET archived_at = COALESCE(archived_at, datetime('now'))          WHERE installation_id = ? AND employee_id IS NULL AND department_id IS NULL            AND archived_at IS NULL AND created_at <= datetime('now', '-24 hours')",
+    )
+    .bind(installation)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn fetch_tina_session(
+    conn: &mut sqlx::SqliteConnection,
+    installation: &str,
+    session: &str,
+) -> Result<Option<ChatSession>> {
+    let sql = format!(
+        "SELECT {TINA_SESSION_COLUMNS} FROM chat_sessions s          WHERE s.id = ? AND s.installation_id = ?            AND s.employee_id IS NULL AND s.department_id IS NULL"
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(session)
+        .bind(installation)
+        .fetch_optional(&mut *conn)
+        .await?)
 }
 
 /// Limites de chat expostos para UI/comandos, derivados das constantes do backend.
@@ -76,6 +132,9 @@ pub struct ChatPendingSummary {
     /// Memórias profissionais candidatas aguardando revisão
     /// supervisionada, visíveis na fila de revisão da memória.
     pub memory_candidates_pending: i64,
+    /// Requisições de contratação aguardando decisão do proprietário
+    /// (`pending_owner`), decididas no cartão da sessão da Tina.
+    pub hiring_requests_pending: i64,
 }
 
 impl ChatPendingSummary {
@@ -89,6 +148,7 @@ impl ChatPendingSummary {
         chat_plans_awaiting_authorization: i64,
         performance_drafts_pending: i64,
         memory_candidates_pending: i64,
+        hiring_requests_pending: i64,
     ) -> Self {
         let total = execution_reviews_pending
             + employees_awaiting_approval
@@ -96,7 +156,8 @@ impl ChatPendingSummary {
             + chat_proposals_pending
             + chat_plans_awaiting_authorization
             + performance_drafts_pending
-            + memory_candidates_pending;
+            + memory_candidates_pending
+            + hiring_requests_pending;
         Self {
             total,
             execution_reviews_pending,
@@ -106,6 +167,7 @@ impl ChatPendingSummary {
             chat_plans_awaiting_authorization,
             performance_drafts_pending,
             memory_candidates_pending,
+            hiring_requests_pending,
         }
     }
 }
@@ -235,6 +297,14 @@ pub(crate) async fn pending_summary(
     .fetch_one(&mut *tx)
     .await?;
 
+    let hiring_requests_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hiring_requests \
+         WHERE installation_id = ? AND status = 'pending_owner'",
+    )
+    .bind(installation)
+    .fetch_one(&mut *tx)
+    .await?;
+
     tx.commit().await?;
     Ok(ChatPendingSummary::from_counts(
         execution_reviews_pending,
@@ -244,6 +314,7 @@ pub(crate) async fn pending_summary(
         chat_plans_awaiting_authorization,
         performance_drafts_pending,
         memory_candidates_pending,
+        hiring_requests_pending,
     ))
 }
 
@@ -282,26 +353,249 @@ pub(crate) async fn create_session_with_id(
     if title.is_empty() || title.chars().count() > 120 || Uuid::parse_str(id).is_err() {
         return Err(TinaError::Other("conversa inválida".into()));
     }
+    let mut tx = pool.begin().await?;
+    archive_expired_tina(&mut tx, installation).await?;
+    // Tentativa idempotente: o mesmo identificador com o mesmo título
+    // devolve a sessão já criada, sem arquivar nem duplicar.
+    if let Some(existing) = fetch_tina_session(&mut tx, installation, id).await? {
+        if existing.title == title {
+            tx.commit().await?;
+            return Ok(existing);
+        }
+        return Err(TinaError::Unauthorized(
+            "identificador de conversa indisponível".into(),
+        ));
+    }
+    // Tina é uma só: começar uma sessão nova arquiva a ativa anterior.
     sqlx::query(
-        "INSERT INTO chat_sessions(id, installation_id, title) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+        "UPDATE chat_sessions SET archived_at = COALESCE(archived_at, datetime('now')) \
+         WHERE installation_id = ? AND employee_id IS NULL AND department_id IS NULL \
+           AND archived_at IS NULL",
     )
-    .bind(id)
     .bind(installation)
-    .bind(title)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    sqlx::query_as(
-        "SELECT id, title, created_at FROM chat_sessions WHERE id = ? AND installation_id = ? AND title = ?",
-    )
-    .bind(id)
-    .bind(installation)
-    .bind(title)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| TinaError::Unauthorized("identificador de conversa indisponível".into()))
+    sqlx::query("INSERT INTO chat_sessions(id, installation_id, title) VALUES (?, ?, ?)")
+        .bind(id)
+        .bind(installation)
+        .bind(title)
+        .execute(&mut *tx)
+        .await?;
+    let row = fetch_tina_session(&mut tx, installation, id)
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("identificador de conversa indisponível".into()))?;
+    tx.commit().await?;
+    Ok(row)
 }
 
-/// Renomeia uma conversa somente dentro da instalação autenticada.
+/// Estado da sessão da Tina: arquiva a vencida, devolve ativa e histórico.
+///
+/// Proatividade real: se não houver sessão ativa e houver pendência
+/// real nas filas existentes, a Tina inicia a nova sessão com a
+/// primeira mensagem dela, montada só das contagens reais. Sem
+/// pendência, nenhuma sessão nasce e a tela volta aos cumprimentos.
+/// A sessão ativa existente impede duplicar a cada abertura.
+pub(crate) async fn tina_session_state(
+    pool: &SqlitePool,
+    installation: &str,
+) -> Result<TinaSessionState> {
+    let mut tx = pool.begin().await?;
+    archive_expired_tina(&mut tx, installation).await?;
+    let active_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM chat_sessions WHERE installation_id = ? \
+           AND employee_id IS NULL AND department_id IS NULL AND archived_at IS NULL \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(installation)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut proactive_started = false;
+    let active_id = match active_id {
+        Some(id) => Some(id),
+        None => {
+            let pending = pending_summary(pool, installation).await?;
+            if pending.total <= 0 {
+                None
+            } else {
+                let session_id = Uuid::new_v4().to_string();
+                let message_id = Uuid::new_v4().to_string();
+                let content = proactive_message(&pending);
+                let mut tx = pool.begin().await?;
+                archive_expired_tina(&mut tx, installation).await?;
+                // Outra abertura pode ter criado a sessão entre a
+                // leitura e esta escrita: o índice único de sessão
+                // ativa e esta conferência evitam duplicar.
+                let raced: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM chat_sessions WHERE installation_id = ? \
+                       AND employee_id IS NULL AND department_id IS NULL \
+                       AND archived_at IS NULL LIMIT 1",
+                )
+                .bind(installation)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(id) = raced {
+                    tx.commit().await?;
+                    Some(id)
+                } else {
+                    sqlx::query(
+                        "INSERT INTO chat_sessions(id, installation_id, title) VALUES (?, ?, ?)",
+                    )
+                    .bind(&session_id)
+                    .bind(installation)
+                    .bind("Pendências que preparei para você")
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO chat_messages(id, session_id, installation_id, role, content) \
+                         VALUES (?, ?, ?, 'assistant', ?)",
+                    )
+                    .bind(&message_id)
+                    .bind(&session_id)
+                    .bind(installation)
+                    .bind(&content)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    proactive_started = true;
+                    Some(session_id)
+                }
+            }
+        }
+    };
+
+    let mut conn = pool.acquire().await?;
+    let active = match &active_id {
+        Some(id) => fetch_tina_session(&mut conn, installation, id).await?,
+        None => None,
+    };
+    let sql = format!(
+        "SELECT {TINA_SESSION_COLUMNS} FROM chat_sessions s \
+         WHERE s.installation_id = ? AND s.employee_id IS NULL \
+           AND s.department_id IS NULL AND s.archived_at IS NOT NULL \
+         ORDER BY s.created_at DESC, s.id DESC LIMIT 100"
+    );
+    let archived: Vec<ChatSession> = sqlx::query_as(&sql)
+        .bind(installation)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(TinaSessionState {
+        active,
+        archived,
+        proactive_started,
+    })
+}
+
+/// Primeira mensagem proativa da Tina, só com contagens reais das
+/// filas existentes. Nenhum conteúdo retido atravessa aqui.
+fn proactive_message(pending: &ChatPendingSummary) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push = |count: i64, singular: &str, plural: &str| {
+        if count > 0 {
+            parts.push(format!(
+                "{count} {}",
+                if count == 1 { singular } else { plural }
+            ));
+        }
+    };
+    push(
+        pending.execution_reviews_pending,
+        "resultado aguardando sua revisão na supervisão",
+        "resultados aguardando sua revisão na supervisão",
+    );
+    push(
+        pending.employees_awaiting_approval,
+        "funcionário aguardando sua decisão operacional",
+        "funcionários aguardando sua decisão operacional",
+    );
+    push(
+        pending.employees_suspended,
+        "funcionário suspenso aguardando decisão",
+        "funcionários suspensos aguardando decisão",
+    );
+    push(
+        pending.chat_proposals_pending,
+        "proposta aguardando sua decisão",
+        "propostas aguardando sua decisão",
+    );
+    push(
+        pending.chat_plans_awaiting_authorization,
+        "plano aguardando sua autorização",
+        "planos aguardando sua autorização",
+    );
+    push(
+        pending.performance_drafts_pending,
+        "rascunho de avaliação aguardando sua revisão",
+        "rascunhos de avaliação aguardando sua revisão",
+    );
+    push(
+        pending.hiring_requests_pending,
+        "contratação proposta aguardando sua decisão",
+        "contratações propostas aguardando sua decisão",
+    );
+    push(
+        pending.memory_candidates_pending,
+        "memória candidata aguardando revisão",
+        "memórias candidatas aguardando revisão",
+    );
+    format!(
+        "Comecei esta sessão porque há pendência real esperando você: {}. \
+         Quer que eu detalhe alguma delas primeiro, ou prefere começar por outra coisa?",
+        parts.join(", ")
+    )
+}
+
+/// Continua uma sessão arquivada da Tina numa sessão nova vinculada.
+///
+/// Desenho seguro: a arquivada nunca volta a aceitar mensagem (o
+/// histórico fica intacto e em leitura); continuar cria a sessão ativa
+/// de 24h apontando para a origem, arquivando a ativa anterior.
+pub(crate) async fn continue_tina_session(
+    pool: &SqlitePool,
+    installation: &str,
+    source: &str,
+) -> Result<ChatSession> {
+    let mut tx = pool.begin().await?;
+    archive_expired_tina(&mut tx, installation).await?;
+    let source_row = fetch_tina_session(&mut tx, installation, source)
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("sessão não encontrada".into()))?;
+    if source_row.archived_at.is_none() {
+        tx.commit().await?;
+        return Ok(source_row);
+    }
+    sqlx::query(
+        "UPDATE chat_sessions SET archived_at = COALESCE(archived_at, datetime('now')) \
+         WHERE installation_id = ? AND employee_id IS NULL AND department_id IS NULL \
+           AND archived_at IS NULL",
+    )
+    .bind(installation)
+    .execute(&mut *tx)
+    .await?;
+    let id = Uuid::new_v4().to_string();
+    let title = format!(
+        "Continuação: {}",
+        source_row.title.chars().take(105).collect::<String>()
+    );
+    sqlx::query(
+        "INSERT INTO chat_sessions(id, installation_id, title, continued_from_session_id) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(installation)
+    .bind(&title)
+    .bind(source)
+    .execute(&mut *tx)
+    .await?;
+    let row = fetch_tina_session(&mut tx, installation, &id)
+        .await?
+        .ok_or_else(|| TinaError::Unauthorized("sessão não encontrada".into()))?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+/// Renomeia uma sessão da Tina somente dentro da instalação autenticada.
 pub(crate) async fn rename_session(
     pool: &SqlitePool,
     installation: &str,
@@ -312,34 +606,49 @@ pub(crate) async fn rename_session(
     if title.is_empty() || title.chars().count() > 120 {
         return Err(TinaError::Other("título inválido".into()));
     }
+    let mut tx = pool.begin().await?;
     let result = sqlx::query(
-        "UPDATE chat_sessions SET title = ?, updated_at = datetime('now') WHERE id = ? AND installation_id = ?",
+        "UPDATE chat_sessions SET title = ?, updated_at = datetime('now') \
+         WHERE id = ? AND installation_id = ? \
+           AND employee_id IS NULL AND department_id IS NULL",
     )
     .bind(title)
     .bind(session)
     .bind(installation)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if result.rows_affected() != 1 {
         return Err(TinaError::Unauthorized(
             "conversa fora da instalação ou inexistente".into(),
         ));
     }
-    Ok(sqlx::query_as(
-        "SELECT id, title, created_at FROM chat_sessions WHERE id = ? AND installation_id = ?",
-    )
-    .bind(session)
-    .bind(installation)
-    .fetch_one(pool)
-    .await?)
+    let row = fetch_tina_session(&mut tx, installation, session)
+        .await?
+        .ok_or_else(|| {
+            TinaError::Unauthorized("conversa fora da instalação ou inexistente".into())
+        })?;
+    tx.commit().await?;
+    Ok(row)
 }
 
+/// Lista sessões da Tina (ativa primeiro), arquivando a vencida antes.
 pub(crate) async fn list_sessions(
     pool: &SqlitePool,
     installation: &str,
 ) -> Result<Vec<ChatSession>> {
-    Ok(sqlx::query_as("SELECT id, title, created_at FROM chat_sessions WHERE installation_id = ? ORDER BY updated_at DESC, id DESC LIMIT 100")
-        .bind(installation).fetch_all(pool).await?)
+    let mut tx = pool.begin().await?;
+    archive_expired_tina(&mut tx, installation).await?;
+    let sql = format!(
+        "SELECT {TINA_SESSION_COLUMNS} FROM chat_sessions s \
+         WHERE s.installation_id = ? AND s.employee_id IS NULL AND s.department_id IS NULL \
+         ORDER BY (s.archived_at IS NULL) DESC, s.created_at DESC, s.id DESC LIMIT 100"
+    );
+    let rows: Vec<ChatSession> = sqlx::query_as(&sql)
+        .bind(installation)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 pub(crate) async fn append_message(
@@ -383,16 +692,24 @@ pub(crate) async fn append_message_with_id(
         ));
     }
     let mut tx = pool.begin().await?;
+    archive_expired_tina(&mut tx, installation).await?;
+    // Só sessão da Tina central. Mensagem do proprietário nunca entra
+    // em sessão arquivada ou vencida; resposta da Tina pode concluir
+    // numa sessão que arquivou durante a geração, sem ressuscitá-la.
     let result = sqlx::query(
         "INSERT INTO chat_messages(id, session_id, installation_id, role, content)
          SELECT ?, id, installation_id, ?, ? FROM chat_sessions
-         WHERE id = ? AND installation_id = ? ON CONFLICT(id) DO NOTHING",
+         WHERE id = ? AND installation_id = ?
+           AND employee_id IS NULL AND department_id IS NULL
+           AND (archived_at IS NULL OR ? = 'assistant')
+         ON CONFLICT(id) DO NOTHING",
     )
     .bind(id)
     .bind(role)
     .bind(content)
     .bind(session)
     .bind(installation)
+    .bind(role)
     .execute(&mut *tx)
     .await?;
     let message = sqlx::query_as(
@@ -426,6 +743,7 @@ pub(crate) async fn list_messages(
              FROM chat_messages m
              JOIN chat_sessions s ON s.id = m.session_id AND s.installation_id = m.installation_id
              WHERE s.id = ? AND s.installation_id = ?
+               AND s.employee_id IS NULL AND s.department_id IS NULL
              ORDER BY m.created_at DESC, m.rowid DESC LIMIT 500
          ) ORDER BY created_at ASC, message_order ASC",
     )
@@ -515,19 +833,20 @@ mod pending_summary_tests {
 
     #[test]
     fn total_is_the_sum_of_disjoint_queues_and_zero_stays_zero() {
-        let empty = ChatPendingSummary::from_counts(0, 0, 0, 0, 0, 0, 0);
+        let empty = ChatPendingSummary::from_counts(0, 0, 0, 0, 0, 0, 0, 0);
         assert_eq!(empty.total, 0);
         assert_eq!(empty, ChatPendingSummary::default());
 
-        let summary = ChatPendingSummary::from_counts(2, 1, 3, 4, 1, 5, 6);
-        assert_eq!(summary.total, 22);
+        let summary = ChatPendingSummary::from_counts(2, 1, 3, 4, 1, 5, 6, 7);
+        assert_eq!(summary.total, 29);
         assert_eq!(summary.execution_reviews_pending, 2);
         assert_eq!(summary.memory_candidates_pending, 6);
+        assert_eq!(summary.hiring_requests_pending, 7);
 
         // O payload IPC carrega só contagens: nenhum campo de conteúdo.
         let payload = serde_json::to_value(&summary).unwrap();
         let object = payload.as_object().unwrap();
-        assert_eq!(object.len(), 8);
+        assert_eq!(object.len(), 9);
         assert!(object.values().all(|value| value.is_i64()));
     }
 }

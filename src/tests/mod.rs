@@ -6,6 +6,7 @@ mod agent_execution;
 mod agent_model_profiles;
 mod assignment;
 mod audit;
+mod backup;
 mod capacity_report;
 mod capacity_runtime;
 mod chat;

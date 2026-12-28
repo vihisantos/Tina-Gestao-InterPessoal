@@ -20,8 +20,8 @@ Arquivo `.tina-backup`, cifrado com senha própria do backup:
   arquivo — cabeçalho ou conteúdo — faz a leitura falhar.
 - **Chave**: Argon2id a partir da senha do backup (12 a 256 caracteres), salt
   aleatório de 16 bytes, parâmetros padrão gravados no cabeçalho e validados
-  com limites na leitura (cabeçalho forjado não trava a importação pedindo
-  memória absurda). Cifra AES-256-GCM com nonce aleatório de 12 bytes.
+  com limites na leitura, teto de tamanho do cabeçalho e teto do trabalho
+  combinado memória x passagens (cabeçalho forjado não trava a importação). Cifra AES-256-GCM com nonce aleatório de 12 bytes.
   Mesmas bibliotecas já usadas na recuperação de chave do proprietário.
 - **Manifesto** (dentro da cifra): versão do formato, data/hora da exportação,
   versão do app, versão de schema (maior migration do banco), identidade da
@@ -42,6 +42,7 @@ cofre do Windows ficam fora do backup** (não cifrados dentro dele):
 | Chave NVIDIA | Cofre do Windows (`Tina.NVIDIA`) | Fora. Colar de novo após importar em outro PC |
 | Chave do cofre do proprietário | Cofre do Windows | Fora. Restaurada no login a partir da cópia cifrada `owner_key_recovery` que já existe no banco |
 | Chaves privadas de assinatura dos agentes | Cofre do Windows | Fora. O banco só tem chaves públicas; credenciais podem precisar de reemissão |
+| Âncora externa da cadeia de auditoria | Cofre do Windows | Fora. A ausência é tratada na abertura; a âncora do PC novo nasce do uso local |
 | Senha do proprietário / kit de recuperação | Hash Argon2id e cópia cifrada no banco | Viajam dentro do banco, que viaja cifrado |
 
 Motivo: um arquivo de backup que carrega a chave NVIDIA e a chave do cofre
@@ -56,8 +57,9 @@ recuperação** — o arquivo é ilegível sem ela, sem falsa promessa.
 `export_backup(pool, config, destino, senha)`:
 
 1. Valida a senha e recusa destino já existente (nunca sobrescreve).
-2. Gera snapshot consistente, confere integridade e que a identidade da
-   configuração existe no banco (configuração trocada não exporta).
+2. Gera snapshot consistente dentro do diretório de dados, confere
+   integridade e que a identidade completa da configuração (instalação e
+   proprietário) bate com o banco (configuração trocada não exporta).
 3. Monta manifesto com SHA-256 por item, cifra e grava sem sobrescrever.
 4. Relê e decifra o arquivo gravado em memória antes de declarar sucesso;
    se não conferir, remove o arquivo e falha.
@@ -70,8 +72,9 @@ senha e autenticidade (GCM), checksums dos itens, integridade do SQLite
 (`integrity_check` e `foreign_key_check`) em staging temporário,
 compatibilidade de schema (backup de versão mais nova do app é recusado com
 orientação de atualizar; backup antigo importa e as migrations avançam na
-abertura normal), tabelas esperadas e identidade da instalação batendo entre
-manifesto, configuração e banco. Devolve o manifesto para a tela mostrar o
+abertura normal), tabelas esperadas e identidade completa (instalação e
+proprietário) batendo entre manifesto, configuração e banco — manifesto e
+configuração coerentes entre si mas divergentes do banco são recusados. Devolve o manifesto para a tela mostrar o
 que seria importado.
 
 ## Importar
@@ -80,16 +83,21 @@ que seria importado.
 
 1. Exige a confirmação explícita digitada `IMPORTAR` antes de qualquer
    escrita.
-2. Valida tudo (acima) e prepara banco e configuração em staging dentro do
-   destino (mesmo volume, troca final por rename).
+2. Valida tudo (acima, numa leitura só do arquivo) e prepara banco e
+   configuração em staging dentro do destino (mesmo volume, troca final
+   por rename), conferindo de novo a identidade completa no staging.
 3. **Backup prévio verificado do destino** em `backups/pre-import-*.db`
    (snapshot `VACUUM INTO` + integridade; se o banco atual estiver ilegível,
    cópia byte a byte de banco/WAL/SHM conferida por SHA-256, para nunca
    destruir a única cópia) e cópia do `tina.toml` anterior. Se preservar o
    destino falhar, nada é importado.
-4. Troca banco e configuração por rename, removendo WAL/SHM do banco antigo,
-   e verifica o banco já no lugar. Falha em qualquer ponto devolve o banco
-   e a configuração anteriores (rollback) e propaga o erro.
+4. Troca banco e configuração por rename e verifica o banco já no lugar
+   (identidade completa incluída). Banco, WAL e SHM anteriores são movidos
+   para o staging, nunca apagados antes da verificação: falha em qualquer
+   ponto devolve banco, WAL, SHM e configuração anteriores byte a byte
+   (rollback) e propaga o erro. Se não havia `tina.toml` anterior, a
+   configuração importada é removida no rollback, para não sobrar
+   identidade importada sobre o banco antigo.
 5. A identidade da instalação importada é preservada (organizações,
    funcionários, conversas e memória continuam dela); os caminhos da
    configuração passam a ser os do destino.
@@ -108,3 +116,13 @@ responsabilidade do proprietário: as duas cópias divergem a partir daí.
   o arquivo de backup, sim, é cifrado.
 - Validação em Windows limpo (instalar, importar, entrar) entra com a tela
   e o instalador (#187); aqui os testes rodam só em bancos descartáveis.
+- A validação grava o banco candidato em staging no diretório temporário
+  do sistema e o remove ao fim; um crash no meio pode deixar essa cópia em
+  texto puro fora do diretório de dados (mover para dentro dele é
+  follow-up, junto da tela que conhece o diretório de destino).
+- `installations.root_path` dentro do banco mantém o caminho da máquina de
+  origem após importar (a configuração é reescrita para o destino, o banco
+  não); hoje é só exibição, sem uso funcional.
+- Crash exatamente entre mover o banco antigo e renomear o novo deixa o
+  destino sem `tina.db` (antigo no staging, backup prévio íntegro em
+  `backups/`); recuperável à mão, sem recuperação automática nesta entrega.

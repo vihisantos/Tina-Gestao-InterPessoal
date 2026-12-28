@@ -228,6 +228,26 @@ async fn export_refuses_weak_password_existing_destination_and_mismatched_identi
             .is_err()
     );
     assert!(!other_path.exists());
+
+    // Proprietário da configuração divergente do banco também não exporta
+    // (identidade conferida contra installations.owner_uuid).
+    let mut wrong_owner = config.clone();
+    wrong_owner.owner_uuid = "proprietario-que-nao-esta-no-banco".to_string();
+    let owner_path = source_dir.join("proprietario.tina-backup");
+    assert!(
+        export_backup(database.pool(), &wrong_owner, &owner_path, SENHA_BACKUP)
+            .await
+            .is_err()
+    );
+    assert!(!owner_path.exists());
+    // Nenhum snapshot em texto puro sobra no diretório de dados.
+    assert!(std::fs::read_dir(&source_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .all(|entry| !entry
+            .file_name()
+            .to_string_lossy()
+            .contains("tina-backup-snapshot")));
 }
 
 #[tokio::test]

@@ -19,7 +19,8 @@
 //!   configurações não secretas).
 //! - Segredos nunca vão em texto puro: a chave NVIDIA, a chave do cofre do
 //!   Windows e as chaves privadas de assinatura dos agentes vivem no cofre
-//!   do Windows e ficam **fora** do backup. Depois de importar em outro PC é
+//!   do Windows e a âncora externa da cadeia de auditoria ficam **fora**
+//!   do backup. Depois de importar em outro PC é
 //!   preciso colar a chave NVIDIA de novo; a chave do cofre é restaurada no
 //!   login do proprietário a partir da cópia cifrada que já existe no banco
 //!   (`owner_key_recovery`), e credenciais de agente podem precisar de
@@ -59,7 +60,12 @@ const CONFIG_ENTRY: &str = "config.json";
 /// Teto de leitura do arquivo de backup (proteção contra arquivo absurdo).
 const MAX_BACKUP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Segredos que deliberadamente ficam fora do backup (ver doc do módulo).
-const SECRETS_EXCLUDED: [&str; 3] = ["nvidia_api_key", "vault_database_key", "agent_signing_keys"];
+const SECRETS_EXCLUDED: [&str; 4] = [
+    "nvidia_api_key",
+    "vault_database_key",
+    "agent_signing_keys",
+    "audit_chain_anchor",
+];
 
 /// Item do manifesto: nome, tamanho e SHA-256 do conteúdo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,16 +237,24 @@ async fn open_pool(path: &Path, create_if_missing: bool, read_only: bool) -> Res
 /// Valida um arquivo SQLite candidato: integridade, chaves estrangeiras,
 /// journal de migrations compatível e identidade da instalação.
 /// Devolve a maior versão de migration presente no banco.
-async fn validate_database_file(path: &Path, expected_installation_id: &str) -> Result<i64> {
+async fn validate_database_file(
+    path: &Path,
+    expected_installation_id: &str,
+    expected_owner_uuid: &str,
+) -> Result<i64> {
     let pool = open_pool(path, false, true).await.map_err(|_| {
         validation("o banco dentro do backup não pôde ser aberto; nada foi importado")
     })?;
-    let result = validate_database_pool(&pool, expected_installation_id).await;
+    let result = validate_database_pool(&pool, expected_installation_id, expected_owner_uuid).await;
     pool.close().await;
     result
 }
 
-async fn validate_database_pool(pool: &SqlitePool, expected_installation_id: &str) -> Result<i64> {
+async fn validate_database_pool(
+    pool: &SqlitePool,
+    expected_installation_id: &str,
+    expected_owner_uuid: &str,
+) -> Result<i64> {
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(pool)
         .await
@@ -283,15 +297,21 @@ async fn validate_database_pool(pool: &SqlitePool, expected_installation_id: &st
         ));
     }
     let schema_version = versions.iter().copied().max().unwrap_or(0);
-    let installation: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installations WHERE id = ?")
-        .bind(expected_installation_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|_| validation("o banco do backup não é um banco da Tina"))?;
-    if installation != 1 {
-        return Err(validation(
-            "a identidade da instalação do backup não confere com o banco",
-        ));
+    // Identidade completa contra o banco: id E proprietário. Manifesto e
+    // configuração coerentes entre si não bastam se divergirem do banco.
+    let owner_uuid: Option<String> =
+        sqlx::query_scalar("SELECT owner_uuid FROM installations WHERE id = ?")
+            .bind(expected_installation_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| validation("o banco do backup não é um banco da Tina"))?;
+    match owner_uuid {
+        Some(owner) if owner == expected_owner_uuid => {}
+        _ => {
+            return Err(validation(
+                "a identidade da instalação do backup não confere com o banco",
+            ));
+        }
     }
     Ok(schema_version)
 }
@@ -315,6 +335,65 @@ async fn vacuum_into(pool: &SqlitePool, snapshot_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Monta os bytes do arquivo de backup (cabeçalho + manifesto e itens
+/// cifrados) a partir do manifesto e dos itens já conferidos.
+fn encrypt_backup_bytes(
+    manifest: &BackupManifest,
+    db_bytes: &[u8],
+    config_bytes: &[u8],
+    password: &str,
+) -> Result<Vec<u8>> {
+    let manifest_bytes = serde_json::to_vec(manifest)
+        .map_err(|_| validation("não foi possível preparar o manifesto do backup"))?;
+    let mut payload =
+        Vec::with_capacity(4 + manifest_bytes.len() + db_bytes.len() + config_bytes.len());
+    payload.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&manifest_bytes);
+    payload.extend_from_slice(db_bytes);
+    payload.extend_from_slice(config_bytes);
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut nonce);
+    let header = BackupHeader {
+        format_version: BACKUP_FORMAT_VERSION,
+        kdf: "argon2id".to_string(),
+        cipher: "aes-256-gcm".to_string(),
+        salt_hex: to_hex(&salt),
+        nonce_hex: to_hex(&nonce),
+        argon2_m_cost_kib: Params::DEFAULT_M_COST,
+        argon2_t_cost: Params::DEFAULT_T_COST,
+        argon2_p_cost: Params::DEFAULT_P_COST,
+    };
+    let header_bytes = serde_json::to_vec(&header)
+        .map_err(|_| validation("não foi possível preparar o cabeçalho do backup"))?;
+    let mut prefix = Vec::with_capacity(MAGIC.len() + 4 + header_bytes.len());
+    prefix.extend_from_slice(MAGIC);
+    prefix.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    prefix.extend_from_slice(&header_bytes);
+    let mut key = derive_key(
+        password,
+        &salt,
+        header.argon2_m_cost_kib,
+        header.argon2_t_cost,
+        header.argon2_p_cost,
+    )?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| validation("não foi possível cifrar o backup"))?;
+    let ciphertext = cipher.encrypt(
+        Nonce::from_slice(&nonce),
+        Payload {
+            msg: &payload,
+            aad: &prefix,
+        },
+    );
+    key.fill(0);
+    let ciphertext = ciphertext.map_err(|_| validation("não foi possível cifrar o backup"))?;
+    let mut file_bytes = prefix;
+    file_bytes.extend_from_slice(&ciphertext);
+    Ok(file_bytes)
+}
+
 /// Exporta a instalação inteira (banco + configurações não secretas) para
 /// `destination`, cifrada com `password`. O destino não pode existir.
 /// O arquivo criado é relido e decifrado em memória antes de retornar.
@@ -336,13 +415,19 @@ pub async fn export_backup(
         }
     }
 
-    // Snapshot consistente em arquivo temporário, validado antes de cifrar.
-    let snapshot_path =
-        std::env::temp_dir().join(format!("tina-backup-snapshot-{}.db", uuid::Uuid::new_v4()));
+    // Snapshot consistente dentro do diretório de dados (onde o banco já
+    // vive), nunca no temporário do sistema; validado antes de cifrar.
+    if !config.data_dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(&config.data_dir)?;
+    }
+    let snapshot_path = config
+        .data_dir
+        .join(format!(".tina-backup-snapshot-{}.db", uuid::Uuid::new_v4()));
     let snapshot_result = async {
         vacuum_into(pool, &snapshot_path).await?;
         let schema_version =
-            validate_database_file(&snapshot_path, &config.installation_id).await?;
+            validate_database_file(&snapshot_path, &config.installation_id, &config.owner_uuid)
+                .await?;
         let db_bytes = std::fs::read(&snapshot_path)?;
         Ok::<(i64, Vec<u8>), TinaError>((schema_version, db_bytes))
     }
@@ -381,86 +466,44 @@ pub async fn export_backup(
         ],
         secrets_excluded: SECRETS_EXCLUDED.iter().map(|s| s.to_string()).collect(),
     };
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|_| validation("não foi possível preparar o manifesto do backup"))?;
-
-    let mut payload =
-        Vec::with_capacity(4 + manifest_bytes.len() + db_bytes.len() + config_bytes.len());
-    payload.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&manifest_bytes);
-    payload.extend_from_slice(&db_bytes);
-    payload.extend_from_slice(&config_bytes);
-
-    let defaults = Params::DEFAULT_M_COST;
-    let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 12];
-    OsRng.fill_bytes(&mut salt);
-    OsRng.fill_bytes(&mut nonce);
-    let header = BackupHeader {
-        format_version: BACKUP_FORMAT_VERSION,
-        kdf: "argon2id".to_string(),
-        cipher: "aes-256-gcm".to_string(),
-        salt_hex: to_hex(&salt),
-        nonce_hex: to_hex(&nonce),
-        argon2_m_cost_kib: defaults,
-        argon2_t_cost: Params::DEFAULT_T_COST,
-        argon2_p_cost: Params::DEFAULT_P_COST,
-    };
-    let header_bytes = serde_json::to_vec(&header)
-        .map_err(|_| validation("não foi possível preparar o cabeçalho do backup"))?;
-    let mut prefix = Vec::with_capacity(MAGIC.len() + 4 + header_bytes.len());
-    prefix.extend_from_slice(MAGIC);
-    prefix.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
-    prefix.extend_from_slice(&header_bytes);
-
-    let mut key = derive_key(
-        password,
-        &salt,
-        header.argon2_m_cost_kib,
-        header.argon2_t_cost,
-        header.argon2_p_cost,
-    )?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|_| validation("não foi possível cifrar o backup"))?;
-    let ciphertext = cipher.encrypt(
-        Nonce::from_slice(&nonce),
-        Payload {
-            msg: &payload,
-            aad: &prefix,
-        },
-    );
-    key.fill(0);
-    let ciphertext = ciphertext.map_err(|_| validation("não foi possível cifrar o backup"))?;
-
-    let mut file_bytes = prefix;
-    file_bytes.extend_from_slice(&ciphertext);
+    let file_bytes = encrypt_backup_bytes(&manifest, &db_bytes, &config_bytes, password)?;
 
     // Escrita sem sobrescrever: create_new falha se o destino apareceu.
+    // Em erro, só remove o destino se foi esta exportação que o criou
+    // (nunca apaga arquivo criado por outro processo numa corrida).
+    let mut created = false;
     let write_result = (|| -> Result<()> {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(destination)?;
+        created = true;
         file.write_all(&file_bytes)?;
         file.sync_all()?;
         Ok(())
     })();
     if let Err(error) = write_result {
-        let _ = std::fs::remove_file(destination);
+        if created {
+            let _ = std::fs::remove_file(destination);
+        }
         return Err(error);
     }
 
-    // Autoverificação: relê e decifra o arquivo gravado antes de declarar
-    // sucesso. Se não conferir, o arquivo é removido.
-    match decrypt_backup_bytes(&file_bytes, password) {
-        Ok((read_manifest, _)) if read_manifest == manifest => {}
-        _ => {
-            let _ = std::fs::remove_file(destination);
-            return Err(validation(
-                "o backup gravado não passou na autoverificação e foi removido",
-            ));
-        }
+    // Autoverificação: relê do disco e decifra o arquivo gravado antes de
+    // declarar sucesso. Se não conferir, o arquivo é removido.
+    let verified = std::fs::read(destination).ok().filter(|reread| {
+        reread == &file_bytes
+            && matches!(
+                decrypt_backup_bytes(reread, password),
+                Ok((read_manifest, _)) if read_manifest == manifest
+            )
+    });
+    if verified.is_none() {
+        let _ = std::fs::remove_file(destination);
+        return Err(validation(
+            "o backup gravado não passou na autoverificação e foi removido",
+        ));
     }
 
     Ok(BackupExportOutcome {
@@ -481,11 +524,17 @@ fn decrypt_backup_bytes(
     if file_bytes.len() < MAGIC.len() + 4 || &file_bytes[..MAGIC.len()] != MAGIC {
         return Err(validation("este arquivo não é um backup da Tina"));
     }
+    // Teto do cabeçalho antes de qualquer autenticação: ele só carrega
+    // parâmetros criptográficos, nunca precisa de mais que alguns KiB.
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
     let header_len = u32::from_le_bytes(
         file_bytes[MAGIC.len()..MAGIC.len() + 4]
             .try_into()
             .map_err(|_| invalid())?,
     ) as usize;
+    if header_len > MAX_HEADER_BYTES {
+        return Err(invalid());
+    }
     let header_start = MAGIC.len() + 4;
     let header_end = header_start
         .checked_add(header_len)
@@ -503,9 +552,13 @@ fn decrypt_backup_bytes(
     }
     // Limites dos parâmetros do KDF: um cabeçalho forjado não pode travar a
     // importação pedindo memória/tempo absurdos.
+    // Além dos tetos individuais, teto do trabalho combinado (memória x
+    // passagens): 256 MiB x t=10 num cabeçalho forjado travaria a leitura.
+    let argon2_work_kib = u64::from(header.argon2_m_cost_kib) * u64::from(header.argon2_t_cost);
     if !(8 * 1024..=256 * 1024).contains(&header.argon2_m_cost_kib)
         || !(1..=10).contains(&header.argon2_t_cost)
         || !(1..=8).contains(&header.argon2_p_cost)
+        || argon2_work_kib > 512 * 1024
     {
         return Err(invalid());
     }
@@ -589,6 +642,16 @@ fn read_backup_file(path: &Path) -> Result<Vec<u8>> {
 /// checksums, integridade do banco, compatibilidade e identidade.
 /// Devolve o manifesto para a tela mostrar o que seria importado.
 pub async fn validate_backup(path: &Path, password: &str) -> Result<BackupManifest> {
+    Ok(validate_backup_items(path, password).await?.0)
+}
+
+/// Validação completa devolvendo também os itens decifrados da mesma
+/// leitura, para a importação não reler o arquivo (janela de troca entre
+/// validar e importar).
+async fn validate_backup_items(
+    path: &Path,
+    password: &str,
+) -> Result<(BackupManifest, Vec<(String, Vec<u8>)>)> {
     let file_bytes = read_backup_file(path)?;
     let (manifest, items) = decrypt_backup_bytes(&file_bytes, password)?;
     let (_, db_bytes) = items
@@ -614,7 +677,9 @@ pub async fn validate_backup(path: &Path, password: &str) -> Result<BackupManife
         std::env::temp_dir().join(format!("tina-backup-validate-{}.db", uuid::Uuid::new_v4()));
     let write = std::fs::write(&staging, db_bytes);
     let result = match write {
-        Ok(()) => validate_database_file(&staging, &manifest.installation_id).await,
+        Ok(()) => {
+            validate_database_file(&staging, &manifest.installation_id, &manifest.owner_uuid).await
+        }
         Err(error) => Err(error.into()),
     };
     let _ = std::fs::remove_file(&staging);
@@ -624,7 +689,7 @@ pub async fn validate_backup(path: &Path, password: &str) -> Result<BackupManife
             "a versão de schema do manifesto não confere com o banco do backup",
         ));
     }
-    Ok(manifest)
+    Ok((manifest, items))
 }
 
 /// Backup prévio verificado do banco atual do destino em `backups/`.
@@ -699,10 +764,9 @@ pub async fn import_backup(
             "Digite IMPORTAR para confirmar a substituição da instalação atual.",
         ));
     }
-    // Validação completa antes de qualquer escrita no destino.
-    let manifest = validate_backup(path, password).await?;
-    let file_bytes = read_backup_file(path)?;
-    let (_, items) = decrypt_backup_bytes(&file_bytes, password)?;
+    // Validação completa antes de qualquer escrita no destino, reusando
+    // os itens decifrados dessa mesma leitura.
+    let (manifest, items) = validate_backup_items(path, password).await?;
     let item = |name: &str| -> Result<Vec<u8>> {
         items
             .iter()
@@ -733,7 +797,7 @@ async fn import_staged(
     // Staging dentro do destino (mesmo volume: a troca final é rename).
     let staged_db = staging_dir.join(DB_ENTRY);
     std::fs::write(&staged_db, db_bytes)?;
-    validate_database_file(&staged_db, &manifest.installation_id).await?;
+    validate_database_file(&staged_db, &manifest.installation_id, &manifest.owner_uuid).await?;
 
     let config = AppConfig {
         data_dir: target_dir.to_path_buf(),
@@ -771,41 +835,27 @@ async fn import_staged(
         None
     };
 
-    // Troca com caminho de volta: o banco atual sai para um nome temporário
-    // (o backup prévio já existe), o novo entra por rename, e só depois de
-    // verificar o resultado o temporário é apagado.
-    let current_db = target_dir.join(DB_ENTRY);
-    let moved_db = staging_dir.join("tina.db.anterior");
-    let had_db = current_db.is_file();
-    let swap = async {
-        if had_db {
-            std::fs::rename(&current_db, &moved_db)?;
-        }
-        // WAL/SHM do banco antigo não podem acompanhar o banco novo.
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(target_dir.join(format!("{DB_ENTRY}{suffix}")));
-        }
-        std::fs::rename(&staged_db, &current_db)?;
-        std::fs::rename(&staged_config, &current_config)?;
-        validate_database_file(&current_db, &manifest.installation_id).await?;
-        Ok::<(), TinaError>(())
-    }
-    .await;
-
-    if let Err(error) = swap {
-        // Rollback: remove o que entrou e devolve o banco anterior.
-        let _ = std::fs::remove_file(&current_db);
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(target_dir.join(format!("{DB_ENTRY}{suffix}")));
-        }
-        if had_db && moved_db.is_file() {
-            let _ = std::fs::rename(&moved_db, &current_db);
-        }
-        if let Some(previous_config) = &pre_backup_config {
-            let _ = std::fs::copy(previous_config, &current_config);
-        }
-        return Err(error);
-    }
+    // Troca com caminho de volta (ver swap_imported_files): banco, WAL/SHM
+    // e configuração anteriores só somem depois da verificação no lugar.
+    let installation_id = manifest.installation_id.clone();
+    let owner_uuid = manifest.owner_uuid.clone();
+    swap_imported_files(
+        target_dir,
+        staging_dir,
+        &staged_db,
+        &staged_config,
+        pre_backup_config.as_deref(),
+        move |db_path| {
+            let installation_id = installation_id.clone();
+            let owner_uuid = owner_uuid.clone();
+            async move {
+                validate_database_file(&db_path, &installation_id, &owner_uuid)
+                    .await
+                    .map(|_| ())
+            }
+        },
+    )
+    .await?;
 
     Ok(BackupImportOutcome {
         manifest: manifest.clone(),
@@ -813,4 +863,323 @@ async fn import_staged(
         pre_backup_db,
         pre_backup_config,
     })
+}
+
+/// Troca banco e configuração do destino pelos arquivos em staging e
+/// verifica o banco já no lugar (`verify`), com rollback completo em
+/// qualquer falha:
+///
+/// - banco, WAL e SHM atuais são **movidos** para o staging (nunca
+///   apagados antes da verificação) e devolvidos byte a byte no rollback,
+///   para transações ainda só no WAL não sumirem do banco restaurado;
+/// - se havia `tina.toml` anterior, a cópia prévia volta por cima; se não
+///   havia, a configuração importada é removida, para não sobrar
+///   identidade da instalação importada sobre o banco antigo.
+///
+/// No sucesso, banco/WAL/SHM anteriores ficam no staging e somem com a
+/// limpeza dele pelo chamador (o backup prévio verificado já existe).
+async fn swap_imported_files<F, Fut>(
+    target_dir: &Path,
+    staging_dir: &Path,
+    staged_db: &Path,
+    staged_config: &Path,
+    pre_backup_config: Option<&Path>,
+    verify: F,
+) -> Result<()>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let current_db = target_dir.join(DB_ENTRY);
+    let current_config = target_dir.join("tina.toml");
+    let moved_db = staging_dir.join("tina.db.anterior");
+    let had_db = current_db.is_file();
+    // (arquivo movido no staging, caminho original no destino)
+    let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    let swap = async {
+        if had_db {
+            std::fs::rename(&current_db, &moved_db)?;
+        }
+        // WAL/SHM do banco antigo não acompanham o novo, mas vão para o
+        // staging em vez de serem apagados: o rollback os devolve.
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = target_dir.join(format!("{DB_ENTRY}{suffix}"));
+            if sidecar.is_file() {
+                let moved = staging_dir.join(format!("{DB_ENTRY}{suffix}.anterior"));
+                std::fs::rename(&sidecar, &moved)?;
+                moved_sidecars.push((moved, sidecar));
+            }
+        }
+        std::fs::rename(staged_db, &current_db)?;
+        std::fs::rename(staged_config, &current_config)?;
+        verify(current_db.clone()).await
+    }
+    .await;
+
+    if let Err(error) = swap {
+        // Rollback: remove o que entrou (banco novo, sidecars que a
+        // verificação possa ter criado e configuração importada) e
+        // devolve banco, WAL/SHM e configuração anteriores.
+        let _ = std::fs::remove_file(&current_db);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(target_dir.join(format!("{DB_ENTRY}{suffix}")));
+        }
+        if had_db && moved_db.is_file() {
+            let _ = std::fs::rename(&moved_db, &current_db);
+        }
+        for (moved, original) in &moved_sidecars {
+            if moved.is_file() {
+                let _ = std::fs::rename(moved, original);
+            }
+        }
+        match pre_backup_config {
+            Some(previous_config) => {
+                let _ = std::fs::copy(previous_config, &current_config);
+            }
+            None => {
+                // Não havia configuração anterior: a importada não pode
+                // sobrar apontando para o banco antigo restaurado.
+                let _ = std::fs::remove_file(&current_config);
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::Database;
+
+    const SENHA: &str = "senha-do-backup-de-teste-2026";
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tina-backup-unit-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Bytes de um banco descartável com a instalação/proprietário dados.
+    async fn seeded_db_bytes(dir: &Path, installation_id: &str, owner_uuid: &str) -> Vec<u8> {
+        let database = Database::open(&dir.join("origem.db")).await.unwrap();
+        sqlx::query(
+            "INSERT INTO installations (id, name, root_path, version, owner_uuid) \
+             VALUES (?, 'Tina', ?, '0.1.0', ?)",
+        )
+        .bind(installation_id)
+        .bind(dir.to_string_lossy().as_ref())
+        .bind(owner_uuid)
+        .execute(database.pool())
+        .await
+        .unwrap();
+        let snapshot = dir.join("snapshot.db");
+        vacuum_into(database.pool(), &snapshot).await.unwrap();
+        std::fs::read(&snapshot).unwrap()
+    }
+
+    /// Backup montado à mão: manifesto e configuração coerentes entre si
+    /// com `manifest_owner`, sobre os bytes de banco dados.
+    fn crafted_backup(
+        dir: &Path,
+        db_bytes: &[u8],
+        installation_id: &str,
+        manifest_owner: &str,
+        schema_version: i64,
+    ) -> PathBuf {
+        let defaults = AppConfig::default();
+        let exported = ExportedConfig {
+            installation_id: installation_id.to_string(),
+            owner_uuid: manifest_owner.to_string(),
+            nvidia: defaults.nvidia,
+            security: defaults.security,
+            features: defaults.features,
+        };
+        let config_bytes = serde_json::to_vec(&exported).unwrap();
+        let manifest = BackupManifest {
+            format_version: BACKUP_FORMAT_VERSION,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            app_version: crate::VERSION.to_string(),
+            schema_version,
+            installation_id: installation_id.to_string(),
+            owner_uuid: manifest_owner.to_string(),
+            entries: vec![
+                BackupEntry {
+                    name: DB_ENTRY.to_string(),
+                    size_bytes: db_bytes.len() as u64,
+                    sha256: sha256_hex(db_bytes),
+                },
+                BackupEntry {
+                    name: CONFIG_ENTRY.to_string(),
+                    size_bytes: config_bytes.len() as u64,
+                    sha256: sha256_hex(&config_bytes),
+                },
+            ],
+            secrets_excluded: Vec::new(),
+        };
+        let bytes = encrypt_backup_bytes(&manifest, db_bytes, &config_bytes, SENHA).unwrap();
+        let path = dir.join("montado.tina-backup");
+        std::fs::write(&path, &bytes).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn owner_diverging_from_database_is_rejected_without_touching_target() {
+        // B1: manifesto e config.json coerentes entre si, mas o
+        // proprietário não é o do banco dentro do backup.
+        let dir = temp_dir("owner-divergente");
+        let installation_id = format!("backup-installation-{}", uuid::Uuid::new_v4());
+        let db_bytes = seeded_db_bytes(&dir, &installation_id, "proprietario-do-banco").await;
+        let backup = crafted_backup(
+            &dir,
+            &db_bytes,
+            &installation_id,
+            "proprietario-que-nao-esta-no-banco",
+            current_schema_version(),
+        );
+
+        assert!(validate_backup(&backup, SENHA).await.is_err());
+
+        let target = temp_dir("owner-divergente-target");
+        std::fs::write(target.join("tina.db"), b"banco-anterior").unwrap();
+        std::fs::write(target.join("tina.toml"), b"config-anterior").unwrap();
+        assert!(import_backup(&backup, SENHA, &target, IMPORT_CONFIRMATION)
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read(target.join("tina.db")).unwrap(),
+            b"banco-anterior"
+        );
+        assert_eq!(
+            std::fs::read(target.join("tina.toml")).unwrap(),
+            b"config-anterior"
+        );
+        assert!(!target.join("backups").exists());
+    }
+
+    #[tokio::test]
+    async fn newer_schema_manifest_is_rejected() {
+        let dir = temp_dir("schema-novo");
+        let installation_id = format!("backup-installation-{}", uuid::Uuid::new_v4());
+        let db_bytes = seeded_db_bytes(&dir, &installation_id, "proprietario-do-banco").await;
+        let backup = crafted_backup(
+            &dir,
+            &db_bytes,
+            &installation_id,
+            "proprietario-do-banco",
+            current_schema_version() + 1,
+        );
+        assert!(validate_backup(&backup, SENHA).await.is_err());
+    }
+
+    #[test]
+    fn forged_header_limits_are_rejected_before_kdf() {
+        // header_len absurdo: recusado sem tentar ler/autenticar.
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&1_000_000u32.to_le_bytes());
+        bytes.push(0);
+        assert!(decrypt_backup_bytes(&bytes, SENHA).is_err());
+
+        // Trabalho Argon2 combinado absurdo (256 MiB x t=10): recusado
+        // antes de derivar a chave.
+        let header = format!(
+            "{{\"format_version\":1,\"kdf\":\"argon2id\",\"cipher\":\"aes-256-gcm\",\
+             \"salt_hex\":\"{}\",\"nonce_hex\":\"{}\",\"argon2_m_cost_kib\":262144,\
+             \"argon2_t_cost\":10,\"argon2_p_cost\":1}}",
+            "00".repeat(16),
+            "00".repeat(12)
+        );
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.push(0);
+        assert!(decrypt_backup_bytes(&bytes, SENHA).is_err());
+    }
+
+    fn swap_fixture(name: &str, with_previous_config: bool) -> (PathBuf, PathBuf, Option<PathBuf>) {
+        let target = temp_dir(name);
+        let staging = target.join(".tina-import-teste");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(target.join("tina.db"), b"banco-anterior").unwrap();
+        std::fs::write(target.join("tina.db-wal"), b"wal-anterior").unwrap();
+        std::fs::write(target.join("tina.db-shm"), b"shm-anterior").unwrap();
+        std::fs::write(staging.join("tina.db"), b"banco-importado").unwrap();
+        std::fs::write(staging.join("tina.toml"), b"config-importada").unwrap();
+        let pre_backup_config = if with_previous_config {
+            std::fs::write(target.join("tina.toml"), b"config-anterior").unwrap();
+            let backups = target.join("backups");
+            std::fs::create_dir_all(&backups).unwrap();
+            let copy = backups.join("pre-import.toml");
+            std::fs::write(&copy, b"config-anterior").unwrap();
+            Some(copy)
+        } else {
+            None
+        };
+        (target, staging, pre_backup_config)
+    }
+
+    #[tokio::test]
+    async fn swap_rollback_restores_db_wal_shm_and_removes_imported_config() {
+        // B2: sem tina.toml anterior e falha pós-troca, o destino volta
+        // byte a byte (banco + WAL + SHM) e sem a configuração importada.
+        let (target, staging, pre_backup_config) = swap_fixture("rollback-sem-config", false);
+        let result = swap_imported_files(
+            &target,
+            &staging,
+            &staging.join("tina.db"),
+            &staging.join("tina.toml"),
+            pre_backup_config.as_deref(),
+            |_| async { Err(validation("falha forçada pós-troca")) },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(target.join("tina.db")).unwrap(),
+            b"banco-anterior"
+        );
+        assert_eq!(
+            std::fs::read(target.join("tina.db-wal")).unwrap(),
+            b"wal-anterior"
+        );
+        assert_eq!(
+            std::fs::read(target.join("tina.db-shm")).unwrap(),
+            b"shm-anterior"
+        );
+        assert!(!target.join("tina.toml").exists());
+    }
+
+    #[tokio::test]
+    async fn swap_rollback_restores_previous_config() {
+        // B2: com tina.toml anterior e falha pós-troca, banco, WAL, SHM e
+        // configuração anteriores voltam byte a byte.
+        let (target, staging, pre_backup_config) = swap_fixture("rollback-com-config", true);
+        let result = swap_imported_files(
+            &target,
+            &staging,
+            &staging.join("tina.db"),
+            &staging.join("tina.toml"),
+            pre_backup_config.as_deref(),
+            |_| async { Err(validation("falha forçada pós-troca")) },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(target.join("tina.db")).unwrap(),
+            b"banco-anterior"
+        );
+        assert_eq!(
+            std::fs::read(target.join("tina.db-wal")).unwrap(),
+            b"wal-anterior"
+        );
+        assert_eq!(
+            std::fs::read(target.join("tina.db-shm")).unwrap(),
+            b"shm-anterior"
+        );
+        assert_eq!(
+            std::fs::read(target.join("tina.toml")).unwrap(),
+            b"config-anterior"
+        );
+    }
 }

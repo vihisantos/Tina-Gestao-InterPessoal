@@ -20,6 +20,27 @@
   import NvidiaKeySettings from '$lib/components/NvidiaKeySettings.svelte';
   import FirstUseGuide from '$lib/components/FirstUseGuide.svelte';
   import { readFirstUseMarker, type FirstUseStep } from '$lib/first-use';
+  import {
+    isSettingsSectionId,
+    type SettingsNavigateTarget,
+    type SettingsSectionId
+  } from '$lib/settings-modal';
+  import { emptyOwnerStatus, type OwnerStatus } from '$lib/owner-gate';
+  import { chatPendingSummary, EMPTY_PENDING_SUMMARY, type ChatPendingSummary } from '$lib/chat/pending';
+  import { greetingForHour, QUICK_SUGGESTIONS } from '$lib/chat/shell';
+  import { buildOrganizationOverview, type OrganizationOverview } from '$lib/command-center';
+  import {
+    OUTCOME_LABELS,
+    performanceCentralMetrics,
+    type PerformanceCentralMetrics
+  } from '$lib/performance';
+  import {
+    STATE_LABELS,
+    formatInstant,
+    supervisionCentralMetrics,
+    supervisionCentralSummary,
+    type SupervisionCentralMetrics
+  } from '$lib/supervision';
   import TinaHistoryPanel from '$lib/components/TinaHistoryPanel.svelte';
   import CompaniesSidebar from '$lib/components/CompaniesSidebar.svelte';
   import GroupChat from '$lib/components/GroupChat.svelte';
@@ -42,27 +63,6 @@
     type SidebarGroup,
     type TinaSession
   } from '$lib/session-24h';
-  import {
-    isSettingsSectionId,
-    type SettingsNavigateTarget,
-    type SettingsSectionId
-  } from '$lib/settings-modal';
-  import { emptyOwnerStatus, type OwnerStatus } from '$lib/owner-gate';
-  import { chatPendingSummary, EMPTY_PENDING_SUMMARY, type ChatPendingSummary } from '$lib/chat/pending';
-  import { greetingForHour, QUICK_SUGGESTIONS } from '$lib/chat/shell';
-  import { buildOrganizationOverview, type OrganizationOverview } from '$lib/command-center';
-  import {
-    OUTCOME_LABELS,
-    performanceCentralMetrics,
-    type PerformanceCentralMetrics
-  } from '$lib/performance';
-  import {
-    STATE_LABELS,
-    formatInstant,
-    supervisionCentralMetrics,
-    supervisionCentralSummary,
-    type SupervisionCentralMetrics
-  } from '$lib/supervision';
 
   type BootstrapInfo = {
     version: string;
@@ -1045,11 +1045,11 @@
     centralMetrics = null; centralLoading = false; centralError = '';
     supervisionMetrics = null; supervisionError = '';
     pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
-    view = 'chat';
-    settingsOpen = false;
     archivedSessions = []; historyOpen = false; readingArchived = null; confirmNewChat = false;
     sidebarCompanies = []; sidebarError = '';
     selectedGroup = null; selectedEmployee = null;
+    view = 'chat';
+    settingsOpen = false;
     firstUseDone =
       !firstUsePreview && readFirstUseMarker(window.localStorage) === 'concluido';
   }
@@ -1177,7 +1177,7 @@
         unlisten?.();
       };
     }
-    if (shellPreviewMode) {
+    if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa' || shellPreviewMode === 'plano' || shellPreviewMode === 'ajustes') {
       applyShellPreview();
       if (shellPreviewMode === 'plano') {
         // Screenshot do plano longo já rolado até os botões de decisão.
@@ -1186,6 +1186,15 @@
           if (area) area.scrollTop = area.scrollHeight;
         });
       }
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    }
+    if (shellPreviewMode) {
+      // Cenas da sessão de 24h e das empresas (vite dev):
+      // ?shell=grupo|funcionario|funcionario-historico|lista|proativo|criar|nova-conversa
+      applyShellPreview();
       return () => {
         disposed = true;
         unlisten?.();

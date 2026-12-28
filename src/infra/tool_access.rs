@@ -18,16 +18,56 @@ pub struct ToolEntry {
     app: &'static str,
     label: &'static str,
     assignable: bool,
+    /// `true` somente quando o executor experimental executa a
+    /// ferramenta de verdade mediante concessão vigente. A tela de
+    /// Tools deriva o rótulo deste campo, nunca de texto fixo:
+    /// concessão sem execução nunca se apresenta como executável.
+    executable: bool,
 }
 
 /// Catálogo derivado dos handlers internos, sem comandos arbitrários.
 pub fn catalog() -> Vec<ToolEntry> {
     [
-        ("create_position", "rh", "Propor criação de cargo", true),
+        (
+            "create_position",
+            "rh",
+            "Propor criação de cargo",
+            true,
+            false,
+        ),
         (
             "list_positions",
             "rh",
             "Consultar cargos do próprio departamento",
+            true,
+            true,
+        ),
+        (
+            "get_company",
+            "leitura",
+            "Consultar a própria empresa",
+            true,
+            true,
+        ),
+        (
+            "list_departments",
+            "leitura",
+            "Consultar departamentos da própria empresa",
+            true,
+            true,
+        ),
+        (
+            "list_colleagues",
+            "leitura",
+            "Consultar colegas do próprio departamento",
+            true,
+            true,
+        ),
+        (
+            "list_tasks",
+            "leitura",
+            "Consultar tarefas delegadas a você",
+            true,
             true,
         ),
         (
@@ -35,11 +75,13 @@ pub fn catalog() -> Vec<ToolEntry> {
             "rh",
             "Preparar minuta de contrato",
             false,
+            false,
         ),
         (
             "create_organization",
             "organization",
             "Propor organização",
+            false,
             false,
         ),
         (
@@ -47,25 +89,56 @@ pub fn catalog() -> Vec<ToolEntry> {
             "organization",
             "Propor departamento",
             false,
+            false,
         ),
         (
             "assign_tool",
             "administration",
             "Atribuir ferramenta",
             false,
+            false,
         ),
-        ("revoke_tool", "administration", "Revogar ferramenta", false),
-        ("assign_app", "administration", "Atribuir aplicativo", false),
-        ("revoke_app", "administration", "Revogar aplicativo", false),
+        (
+            "revoke_tool",
+            "administration",
+            "Revogar ferramenta",
+            false,
+            false,
+        ),
+        (
+            "assign_app",
+            "administration",
+            "Atribuir aplicativo",
+            false,
+            false,
+        ),
+        (
+            "revoke_app",
+            "administration",
+            "Revogar aplicativo",
+            false,
+            false,
+        ),
     ]
     .into_iter()
-    .map(|(key, app, label, assignable)| ToolEntry {
+    .map(|(key, app, label, assignable, executable)| ToolEntry {
         key,
         app,
         label,
         assignable,
+        executable,
     })
     .collect()
+}
+
+/// Indica se a chave é executada de verdade pelo executor
+/// experimental mediante concessão vigente. É a fonte única da
+/// verdade entre catálogo, tela de Tools e runtime: ferramenta
+/// delegável fora deste conjunto é só concessão registrada.
+pub(crate) fn is_executable_tool(key: &str) -> bool {
+    catalog()
+        .iter()
+        .any(|entry| entry.executable && entry.key == key)
 }
 
 /// Indica se a chave é uma ferramenta real e delegável do catálogo.
@@ -119,7 +192,7 @@ pub(super) fn definition(action: &str) -> Value {
                     "company_name":{"type":"string"},
                     "department_name":{"type":"string"},
                     "employee_name":{"type":"string"},
-                    "key":{"type":"string","description":"Para app: rh. Para ferramenta: create_position."},
+                    "key":{"type":"string","description":"Para app: rh ou leitura. Para ferramenta: chave delegável do catálogo, por exemplo get_company."},
                     "reason":{"type":"string","maxLength":500}
                 },
                 "required":["company_name","department_name","employee_name","key","reason"]
@@ -376,7 +449,7 @@ pub(super) async fn decide(
         .map_err(|_| TinaError::Validation("proposta inválida".into()))?;
     apply(&mut tx, installation, owner, &t, &p.action, &keys, approved).await?;
     let content = if approved {
-        format!("Ferramentas {} para {}: {}. A configuração está registrada; nesta etapa somente list_positions pode ser executada pelo funcionário.", if assigning(&p.action) {"atribuídas"} else {"revogadas"}, t.employee_name, keys.join(", "))
+        format!("Ferramentas {} para {}: {}. A configuração está registrada; ferramentas de leitura concedidas executam no executor experimental só no escopo do funcionário, e propor criação de cargo segue só concessão, sem execução.", if assigning(&p.action) {"atribuídas"} else {"revogadas"}, t.employee_name, keys.join(", "))
     } else {
         "Alteração recusada. Nenhum acesso foi modificado.".to_owned()
     };
@@ -403,6 +476,29 @@ mod tests {
             expand("assign_app", "rh").unwrap(),
             vec!["create_position", "list_positions"]
         );
+        assert_eq!(
+            expand("assign_app", "leitura").unwrap(),
+            vec![
+                "get_company",
+                "list_departments",
+                "list_colleagues",
+                "list_tasks"
+            ]
+        );
+        // Verdade do catálogo: leitura executa, escrita proposta não.
+        for key in [
+            "get_company",
+            "list_departments",
+            "list_colleagues",
+            "list_tasks",
+            "list_positions",
+        ] {
+            assert!(is_executable_tool(key), "{key} deveria executar");
+            assert!(is_assignable_tool(key), "{key} deveria ser delegável");
+        }
+        assert!(!is_executable_tool("create_position"));
+        assert!(!is_executable_tool("list_inbox"));
+        assert!(!is_assignable_tool("list_inbox"));
         assert!(expand("assign_app", "administration").is_err());
         assert!(expand("assign_tool", "assign_tool").is_err());
         assert!(expand("assign_tool", "hire_employee").is_err());

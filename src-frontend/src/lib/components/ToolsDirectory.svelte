@@ -3,14 +3,14 @@
   import { invoke } from '@tauri-apps/api/core';
   import Card from './Card.svelte';
   import type { EmployeeDirectoryEntry } from '../personnel';
-  type Tool = { key: string; app: string; label: string; assignable: boolean };
+  type Tool = { key: string; app: string; label: string; assignable: boolean; executable: boolean };
   type Grant = { employee_id: string; company_id: string; department_id: string; tool_key: string };
-  const apps = [{ key: 'rh', name: 'RH' }, { key: 'organization', name: 'Estrutura organizacional' }, { key: 'administration', name: 'Administração de acessos' }];
+  const apps = [{ key: 'leitura', name: 'Leitura segura' }, { key: 'rh', name: 'RH' }, { key: 'organization', name: 'Estrutura organizacional' }, { key: 'administration', name: 'Administração de acessos' }];
   let tools = $state<Tool[]>([]);
   let employees = $state<EmployeeDirectoryEntry[]>([]);
   let grants = $state<Grant[]>([]);
   let employeeId = $state('');
-  let selectedApp = $state('rh');
+  let selectedApp = $state('leitura');
   let busy = $state(false);
   let loading = $state(true);
   let error = $state('');
@@ -50,7 +50,7 @@
   onMount(() => { void refresh(); return () => { epoch++; }; });
 </script>
 <Card title="Tools — aplicativos">
-  <p>Aplicativos agrupam ferramentas. Atribua ou revogue cada ferramenta ou pacote. Acesso configurado não significa execução automática. No executor experimental, somente a consulta de cargos está habilitada.</p>
+  <p>Aplicativos agrupam ferramentas. Atribua ou revogue cada ferramenta ou pacote. Ferramenta de leitura atribuída executa de verdade no executor experimental, só no escopo do funcionário. Ferramenta marcada como somente concessão não executa nesta etapa.</p>
   <div class="apps" aria-label="Aplicativos">
     {#each apps as app}
       <button type="button" aria-pressed={selectedApp === app.key} onclick={() => selectedApp = app.key} disabled={busy}>{app.name}</button>
@@ -76,12 +76,14 @@
       <div class="tool">
         <strong>{tool.label}</strong><small>{tool.key}</small>
         {#if tool.assignable}
+          <span>{tool.executable ? 'Executa no executor experimental' : 'Somente concessão, sem execução'}</span>
           <span>{assigned(tool.key) ? 'Atribuída' : 'Não atribuída'}</span>
           <button type="button" disabled={!chosen || busy || (!assigned(tool.key) && !chosen.active)} onclick={() => change(assigned(tool.key) ? 'revoke_tool' : 'assign_tool', tool.key)}>{assigned(tool.key) ? 'Revogar' : 'Atribuir'}</button>
         {:else}<span>Exclusiva da administração central</span>{/if}
       </div>
     {/each}
-    {#if selectedApp === 'rh'}<p>Minuta de contrato disponível na Tina Central. Avaliação sintética NVIDIA no backend; contratação ainda não disponível. A consulta de cargos pode ser executada experimentalmente por funcionário.</p>{/if}
+    {#if selectedApp === 'leitura'}<p>Leitura presa ao escopo do funcionário: própria empresa, departamentos dela, colegas e cargos do próprio departamento e tarefas delegadas a ele. Sem escrita, arquivo, web ou mensagem externa. Caixa de entrada ainda não é ferramenta executável.</p>{/if}
+    {#if selectedApp === 'rh'}<p>Minuta de contrato disponível na Tina Central. Avaliação sintética NVIDIA no backend; contratação ainda não disponível. A consulta de cargos executa experimentalmente por funcionário com concessão; propor criação de cargo é só concessão registrada.</p>{/if}
   {/if}
   <button type="button" disabled={busy || loading} onclick={refresh}>Atualizar</button>
 </Card>

@@ -1,5 +1,12 @@
 //! Execução experimental de um funcionário, iniciada diretamente pelo proprietário.
-//! A única ferramenta executável nesta etapa é leitura de cargos do próprio departamento.
+//! As ferramentas executáveis são somente de leitura, cada uma
+//! mediante concessão vigente conferida no escopo empresa +
+//! departamento do funcionário: cargos e colegas do próprio
+//! departamento, a própria empresa, os departamentos da própria
+//! empresa e as tarefas delegadas ao próprio funcionário. Nenhuma
+//! escrita, arquivo, web ou mensagem externa é executável aqui;
+//! caixa de entrada ainda não é ferramenta (não há entidade de
+//! caixa do funcionário) e não é simulada.
 //!
 //! Toda execução passa pelo gateway auditado
 //! ([`super::agent_execution`]): gate de estado operacional (#61),
@@ -53,7 +60,37 @@ use crate::error::{Result, TinaError};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-const LIST: &str = "list_positions";
+/// Ferramentas de leitura executáveis, com a descrição exibida ao
+/// modelo. O conjunto precisa coincidir com o catálogo delegável
+/// executável de `tool_access` (teste permanente confere): o
+/// runtime nunca oferece ferramenta fora do catálogo, e o
+/// catálogo nunca marca como executável o que o runtime não roda.
+const READ_TOOLS: &[(&str, &str)] = &[
+    (
+        "list_positions",
+        "Consulta até 50 cargos ativos do próprio departamento.",
+    ),
+    (
+        "get_company",
+        "Consulta nome e tipo da própria empresa do funcionário.",
+    ),
+    (
+        "list_departments",
+        "Consulta até 50 departamentos ativos da própria empresa, marcando o próprio departamento.",
+    ),
+    (
+        "list_colleagues",
+        "Consulta até 50 colegas ativos do próprio departamento, só nome e cargo.",
+    ),
+    (
+        "list_tasks",
+        "Consulta até 50 tarefas de delegação controlada abertas delegadas ao próprio funcionário.",
+    ),
+];
+
+fn is_read_tool(key: &str) -> bool {
+    READ_TOOLS.iter().any(|(name, _)| *name == key)
+}
 
 /// Sinal de falha detectado durante o trabalho, lido pelo núcleo
 /// após o gateway encerrar a execução. Só a primeira detecção
@@ -179,21 +216,59 @@ fn context(installation: &str, employee: &str, scope: &Scope) -> ActorContext {
     )
 }
 
-async fn read_positions(
+/// Condição de concessão vigente embutida na própria consulta que
+/// lê os dados: instalação + empresa + departamento da concessão
+/// precisam coincidir com o escopo conferido, com a cadeia do
+/// funcionário ativa e o cargo no departamento concedido.
+/// Parâmetros, na ordem: empresa, departamento, funcionário,
+/// ferramenta. Revogação entre a habilitação e a leitura esvazia
+/// o resultado em vez de vazar dado fora do escopo.
+const GRANT_EXISTS: &str = "EXISTS(SELECT 1 FROM employee_tool_grants g \
+    JOIN employees ge ON ge.id=g.employee_id \
+    JOIN positions gp ON gp.id=ge.position_id \
+    JOIN departments gd ON gd.id=gp.department_id \
+    JOIN companies gc ON gc.id=gd.company_id \
+    WHERE g.installation_id=? AND g.company_id=? AND g.department_id=? \
+      AND g.employee_id=? AND g.tool_key=? \
+      AND gc.installation_id=g.installation_id AND gc.id=g.company_id \
+      AND gd.id=g.department_id AND ge.status='active' \
+      AND gp.status='active' AND gd.status='active' AND gc.status='active' \
+      AND gp.department_id=g.department_id)";
+
+/// Executa uma ferramenta de leitura concedida, presa ao escopo.
+///
+/// Sem parâmetros do modelo: o escopo vem só do contexto
+/// autenticado do funcionário, nunca de argumentos, então não há
+/// como pedir outra empresa ou outro departamento. A concessão é
+/// conferida antes, dentro da consulta (via [`GRANT_EXISTS`]) e
+/// depois da leitura. Resultado vazio por concessão revogada no
+/// meio do caminho vira a mesma recusa sanitizada de ferramenta
+/// não concedida: existência fora do escopo não vaza e nenhum
+/// detalhe interno aparece no erro. A visibilidade segue a F2 do
+/// prontuário (#57): uma terceira empresa nunca enxerga dados da
+/// empresa do funcionário, e colegas são só do próprio
+/// departamento, só nome e cargo, sem prontuário nem descrição.
+async fn execute_read_tool(
     pool: &SqlitePool,
     actor: &ActorContext,
     scope: &Scope,
+    tool: &str,
     args: &Value,
     signal: &FailureSignal,
 ) -> Result<Value> {
-    if args != &json!({}) {
-        return Err(TinaError::ToolError(
-            "list_positions não recebe parâmetros".into(),
+    if !is_read_tool(tool) || !super::tool_access::is_executable_tool(tool) {
+        return Err(TinaError::PermissionDenied(
+            "ferramenta não habilitada".into(),
         ));
+    }
+    if args != &json!({}) {
+        return Err(TinaError::ToolError(format!(
+            "{tool} não recebe parâmetros"
+        )));
     }
     // Concessão revogada entre a habilitação e a leitura é falta
     // real da ferramenta requerida, detectada no backend.
-    check_tool_or_signal(pool, actor, scope, LIST, signal).await?;
+    check_tool_or_signal(pool, actor, scope, tool, signal).await?;
     if let Err(error) = AuthorizationPolicy::authorize(
         actor,
         Operation::Read,
@@ -205,21 +280,157 @@ async fn read_positions(
         record_failure_signal(
             signal,
             ExecutionFailureKind::PolicyDenied,
-            "A política de autorização negou a leitura de cargos do departamento; \
+            "A política de autorização negou a leitura no escopo do funcionário; \
              a tarefa foi preservada sem a leitura."
                 .into(),
-            vec![format!("operação de leitura negada para: {LIST}")],
+            vec![format!("operação de leitura negada para: {tool}")],
         );
         return Err(error);
     }
-    // Escopo e concessão são conferidos novamente na consulta que lê os dados.
     let Actor::Employee { employee_id, .. } = actor.actor() else {
         return Err(TinaError::Unauthorized("funcionário necessário".into()));
     };
-    let rows: Vec<String> = sqlx::query_scalar("SELECT p.name FROM positions p JOIN departments d ON d.id=p.department_id JOIN companies c ON c.id=d.company_id WHERE c.installation_id=? AND c.id=? AND d.id=? AND c.status='active' AND d.status='active' AND p.status='active' AND EXISTS(SELECT 1 FROM employee_tool_grants g JOIN employees e ON e.id=g.employee_id JOIN positions ep ON ep.id=e.position_id WHERE g.installation_id=c.installation_id AND g.company_id=c.id AND g.department_id=d.id AND g.employee_id=? AND g.tool_key='list_positions' AND e.status='active' AND ep.status='active' AND ep.department_id=d.id) ORDER BY p.name LIMIT 50")
-        .bind(actor.installation_id()).bind(&scope.company_id).bind(&scope.department_id).bind(employee_id).fetch_all(pool).await?;
-    check_tool_or_signal(pool, actor, scope, LIST, signal).await?;
-    Ok(json!({"positions":rows,"limit":50}))
+    let installation = actor.installation_id();
+    let denied = || TinaError::PermissionDenied("ferramenta não concedida neste escopo".into());
+    let result = match tool {
+        "list_positions" => {
+            let rows: Vec<String> = sqlx::query_scalar(&format!(
+                "SELECT p.name FROM positions p \
+                 JOIN departments d ON d.id=p.department_id \
+                 JOIN companies c ON c.id=d.company_id \
+                 WHERE c.installation_id=? AND c.id=? AND d.id=? \
+                   AND c.status='active' AND d.status='active' AND p.status='active' \
+                   AND {GRANT_EXISTS} ORDER BY p.name LIMIT 50"
+            ))
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(&scope.department_id)
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(&scope.department_id)
+            .bind(employee_id)
+            .bind(tool)
+            .fetch_all(pool)
+            .await?;
+            if rows.is_empty() {
+                return Err(denied());
+            }
+            json!({"positions": rows, "limit": 50})
+        }
+        "get_company" => {
+            let row: Option<(String, String)> = sqlx::query_as(&format!(
+                "SELECT c.name, c.kind FROM companies c \
+                 WHERE c.installation_id=? AND c.id=? AND c.status='active' \
+                   AND {GRANT_EXISTS}"
+            ))
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(&scope.department_id)
+            .bind(employee_id)
+            .bind(tool)
+            .fetch_optional(pool)
+            .await?;
+            let (name, kind) = row.ok_or_else(denied)?;
+            json!({"company": {"name": name, "kind": kind}})
+        }
+        "list_departments" => {
+            let rows: Vec<(String, String, bool)> = sqlx::query_as(&format!(
+                "SELECT d.name, d.code, (d.id=?) FROM departments d \
+                 JOIN companies c ON c.id=d.company_id \
+                 WHERE c.installation_id=? AND c.id=? \
+                   AND c.status='active' AND d.status='active' \
+                   AND {GRANT_EXISTS} ORDER BY d.name LIMIT 50"
+            ))
+            .bind(&scope.department_id)
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(&scope.department_id)
+            .bind(employee_id)
+            .bind(tool)
+            .fetch_all(pool)
+            .await?;
+            if rows.is_empty() {
+                return Err(denied());
+            }
+            let departments: Vec<Value> = rows
+                .into_iter()
+                .map(|(name, code, own)| json!({"name": name, "code": code, "own_department": own}))
+                .collect();
+            json!({"departments": departments, "limit": 50})
+        }
+        "list_colleagues" => {
+            let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+                "SELECT e.name, p.name FROM employees e \
+                 JOIN positions p ON p.id=e.position_id \
+                 JOIN departments d ON d.id=p.department_id \
+                 JOIN companies c ON c.id=d.company_id \
+                 WHERE c.installation_id=? AND c.id=? AND d.id=? AND e.id<>? \
+                   AND c.status='active' AND d.status='active' \
+                   AND p.status='active' AND e.status='active' \
+                   AND {GRANT_EXISTS} ORDER BY e.name LIMIT 50"
+            ))
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(&scope.department_id)
+            .bind(employee_id)
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(&scope.department_id)
+            .bind(employee_id)
+            .bind(tool)
+            .fetch_all(pool)
+            .await?;
+            // Departamento sem colegas é resultado legítimo, não
+            // negação: a concessão já foi conferida antes e volta
+            // a ser conferida depois da leitura.
+            let colleagues: Vec<Value> = rows
+                .into_iter()
+                .map(|(name, position)| json!({"name": name, "position": position}))
+                .collect();
+            json!({"colleagues": colleagues, "limit": 50})
+        }
+        "list_tasks" => {
+            let rows: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(&format!(
+                "SELECT dg.task_description, dg.controlled_state, dg.priority, dg.due_at \
+                     FROM delegations dg \
+                     WHERE dg.installation_id=? AND dg.company_id=? AND dg.delegado_id=? \
+                       AND dg.controlled_state IN \
+                         ('proposed','awaiting_approval','executing','awaiting') \
+                       AND {GRANT_EXISTS} \
+                     ORDER BY dg.due_at IS NULL, dg.due_at, dg.created_at LIMIT 50"
+            ))
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(employee_id)
+            .bind(installation)
+            .bind(&scope.company_id)
+            .bind(&scope.department_id)
+            .bind(employee_id)
+            .bind(tool)
+            .fetch_all(pool)
+            .await?;
+            // Sem tarefas abertas também é resultado legítimo.
+            let tasks: Vec<Value> = rows
+                .into_iter()
+                .map(|(description, state, priority, due_at)| {
+                    json!({
+                        "description": description.chars().take(500).collect::<String>(),
+                        "state": state,
+                        "priority": priority,
+                        "due_at": due_at,
+                    })
+                })
+                .collect();
+            json!({"tasks": tasks, "limit": 50})
+        }
+        _ => return Err(denied()),
+    };
+    check_tool_or_signal(pool, actor, scope, tool, signal).await?;
+    Ok(result)
 }
 
 /// Resposta real de uma execução experimental individual.
@@ -567,8 +778,8 @@ where
     }
 }
 
-/// Trabalho da execução experimental: inferência NIM e a ferramenta
-/// de leitura de cargos, com as revalidações de escopo, sessão e
+/// Trabalho da execução experimental: inferência NIM e as
+/// ferramentas de leitura concedidas, com as revalidações de escopo, sessão e
 /// perfil do caminho original. Só roda dentro do gateway auditado:
 /// o futuro é preguiçoso e nenhum efeito acontece antes do gate.
 #[allow(clippy::too_many_arguments)]
@@ -650,19 +861,25 @@ where
     let memory_refs: Vec<super::employee_memory::MemoryRef> = memory_context.displayed.clone();
     let memories_truncated = memory_context.truncated;
     let memories_total = memory_context.total;
-    let can_read = match super::tool_access::check_employee_tool(
-        pool,
-        &actor,
-        &initial.company_id,
-        &initial.department_id,
-        LIST,
-    )
-    .await
-    {
-        Ok(()) => true,
-        Err(TinaError::PermissionDenied(_)) => false,
-        Err(error) => return Err(error),
-    };
+    // Só ferramentas de leitura com concessão vigente neste
+    // escopo são oferecidas ao modelo, uma a uma: concessão de
+    // uma não habilita outra, e revogar desliga a execução real.
+    let mut enabled_tools: Vec<(&str, &str)> = Vec::new();
+    for (name, description) in READ_TOOLS {
+        match super::tool_access::check_employee_tool(
+            pool,
+            &actor,
+            &initial.company_id,
+            &initial.department_id,
+            name,
+        )
+        .await
+        {
+            Ok(()) => enabled_tools.push((name, description)),
+            Err(TinaError::PermissionDenied(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
     // As habilidades entram como orientação de procedimento no
     // contexto — nunca como autorização (o próprio bloco declara
     // isso ao modelo; as concessões seguem sendo conferidas no
@@ -686,8 +903,15 @@ where
     ];
     let mut payload =
         json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false});
-    if can_read {
-        payload["tools"] = json!([{"type":"function","function":{"name":LIST,"description":"Consulta até 50 cargos ativos do próprio departamento.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}]);
+    if !enabled_tools.is_empty() {
+        payload["tools"] = Value::Array(
+            enabled_tools
+                .iter()
+                .map(|(name, description)| {
+                    json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":{},"additionalProperties":false}}})
+                })
+                .collect(),
+        );
         payload["tool_choice"] = json!("auto");
     }
     check_session()?;
@@ -721,14 +945,21 @@ where
             .pointer("/choices/0/message/tool_calls")
             .and_then(Value::as_array)
             .ok_or_else(|| TinaError::ToolError("chamada inválida".into()))?;
-        if !can_read
-            || calls.len() != 1
-            || calls[0].pointer("/function/name").and_then(Value::as_str) != Some(LIST)
-        {
+        // Nome fora do conjunto habilitado — inexistente, sem
+        // concessão ou de outro escopo — recebe a mesma recusa
+        // sanitizada, sem revelar o que existe fora do escopo.
+        let tool = calls
+            .first()
+            .and_then(|call| call.pointer("/function/name"))
+            .and_then(Value::as_str)
+            .filter(|name| enabled_tools.iter().any(|(enabled, _)| enabled == name))
+            .map(str::to_owned);
+        if calls.len() != 1 || tool.is_none() {
             return Err(TinaError::PermissionDenied(
                 "ferramenta não habilitada".into(),
             ));
         }
+        let tool = tool.expect("ferramenta habilitada conferida");
         let id = calls[0]["id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 256)
@@ -739,15 +970,15 @@ where
             .filter(|s| s.len() <= 128)
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
             .ok_or_else(|| TinaError::ToolError("argumentos inválidos".into()))?;
-        let result = read_positions(pool, &actor, &initial, &args, signal).await?;
+        let result = execute_read_tool(pool, &actor, &initial, &tool, &args, signal).await?;
         check_session()?;
-        sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'tool',?,'list_positions','success','employee',?,?)")
+        sqlx::query("INSERT INTO organizational_audit_events(id,installation_id,company_id,entity_type,entity_id,action,outcome,actor_type,actor_id,metadata_json) VALUES (?,?,?,'tool',?,?,'success','employee',?,?)")
             .bind(uuid::Uuid::new_v4().to_string()).bind(installation).bind(&initial.company_id)
-            .bind(employee).bind(employee).bind(json!({"initiated_by":app.config.owner_uuid,"arguments":args,"result":result}).to_string())
+            .bind(employee).bind(&tool).bind(employee).bind(json!({"initiated_by":app.config.owner_uuid,"arguments":args,"result":result}).to_string())
             .execute(pool).await?;
-        messages.push(json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":LIST,"arguments":"{}"}}]}));
+        messages.push(json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":tool,"arguments":"{}"}}]}));
         messages.push(json!({"role":"tool","tool_call_id":id,"content":result.to_string()}));
-        check_tool_or_signal(pool, &actor, &initial, LIST, signal).await?;
+        check_tool_or_signal(pool, &actor, &initial, &tool, signal).await?;
         check_session()?;
         ensure_profile(app.approved_agent_model_for_employee(employee).await?)?;
         ensure_skills_current(
@@ -771,7 +1002,7 @@ where
         .await?;
         output = final_output;
         inference_ms = inference_ms.saturating_add(elapsed);
-        used = Some(LIST.to_owned());
+        used = Some(tool);
     }
     check_session()?;
     if scope(pool, installation, employee).await? != initial {
@@ -798,8 +1029,8 @@ where
     )
     .await?;
     ensure_memories_current(pool, installation, &initial.company_id, employee, &memories).await?;
-    if used.is_some() {
-        check_tool_or_signal(pool, &actor, &initial, LIST, signal).await?;
+    if let Some(tool) = &used {
+        check_tool_or_signal(pool, &actor, &initial, tool, signal).await?;
     }
     let finish_reason = output
         .pointer("/choices/0/finish_reason")
@@ -845,7 +1076,7 @@ where
     // da decisão — o evento é gravado na decisão (sucesso na
     // aprovação, negado na recusa) a partir do conteúdo retido,
     // e a retenção já deixa o seu rastro pelo trigger da
-    // migration 037. O evento da ferramenta `list_positions`
+    // migration 037. O evento da ferramenta de leitura
     // acima permanece: a ferramenta de leitura de fato executou,
     // com ou sem revisão do resultado final.
     if !require_review {

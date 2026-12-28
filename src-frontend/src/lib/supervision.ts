@@ -391,7 +391,11 @@ export function currentDelegationLink(
  */
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
   experimental_run: 'Execução experimental',
-  list_positions: 'Consultar cargos'
+  list_positions: 'Consultar cargos',
+  get_company: 'Consultar a própria empresa',
+  list_departments: 'Consultar departamentos',
+  list_colleagues: 'Consultar colegas',
+  list_tasks: 'Consultar tarefas delegadas'
 };
 
 /** Rótulo da ação de um evento de auditoria. */

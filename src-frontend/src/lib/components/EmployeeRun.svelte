@@ -296,7 +296,7 @@
 </section>
 <section aria-label="Execução experimental">
   <h3>Executar tarefa experimental</h3>
-  <p>Utiliza exclusivamente o perfil NVIDIA aprovado no escopo autenticado; sem aprovação a execução é negada. Ainda não representa contratação validada. A única ferramenta disponível é consulta de cargos, se concedida. A tarefa será enviada à NVIDIA.</p>
+  <p>Utiliza exclusivamente o perfil NVIDIA aprovado no escopo autenticado; sem aprovação a execução é negada. Ainda não representa contratação validada. Ferramentas de leitura concedidas podem ser usadas no escopo do funcionário, sem escrita nem ações externas. A tarefa será enviada à NVIDIA.</p>
   <label>Instrução<textarea bind:value={task} maxlength={2000} disabled={busy} rows={4}></textarea></label>
   {#if requiredSkills.length}
     <fieldset class="required-skills">

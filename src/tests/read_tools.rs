@@ -438,6 +438,45 @@ async fn sem_concessao_revogada_e_inexistente_negam_igual() {
     let outcomes = fixture.audit_outcomes().await;
     assert_eq!(outcomes.iter().filter(|o| *o == "denied").count(), 3);
     assert_eq!(outcomes.iter().filter(|o| *o == "executed").count(), 1);
+
+    // M3 da auditoria da PR #223: revogação no meio da execução,
+    // depois de a ferramenta já ter sido oferecida ao modelo,
+    // recebe exatamente a mesma recusa da inexistente. A
+    // inferência roteirizada revoga a concessão de get_company
+    // ao responder, antes de o runtime executar a chamada.
+    let pool = fixture.app.database().pool().clone();
+    let employee = fixture.employee.clone();
+    let revoking = move |_payload: Value| {
+        let pool = pool.clone();
+        let employee = employee.clone();
+        Box::pin(async move {
+            sqlx::query(
+                "DELETE FROM employee_tool_grants \
+                 WHERE employee_id = ? AND tool_key = 'get_company'",
+            )
+            .bind(&employee)
+            .execute(&pool)
+            .await
+            .expect("revogar no meio da execução");
+            tool_call_response("get_company")
+        }) as Pin<Box<dyn Future<Output = Result<(Value, u64)>> + Send>>
+    };
+    let error = fixture
+        .app
+        .run_employee_with(
+            &fixture.employee,
+            "Consulte a empresa.",
+            &fixture.recorder,
+            revoking,
+        )
+        .await
+        .expect_err("revogada no meio da execução não executa");
+    assert_eq!(
+        error.to_string(),
+        messages[0],
+        "revogação no meio da execução deve negar igual à inexistente"
+    );
+    assert_no_foreign_data(&error.to_string());
     fixture.cleanup().await;
 }
 
@@ -463,6 +502,11 @@ async fn parametro_de_outro_escopo_nao_executa_nem_vaza() {
         .expect_err("parâmetro de escopo não executa");
     assert!(matches!(error, TinaError::ToolError(_)));
     assert_no_foreign_data(&error.to_string());
+    // M3: o erro de parâmetro não nomeia a ferramenta.
+    assert!(
+        !error.to_string().contains("get_company"),
+        "erro de parâmetro nomeou a ferramenta: {error}"
+    );
     // Argumento inválido do modelo é falha de execução no
     // gateway, nunca execução entregue nem leitura realizada.
     let outcomes = fixture.audit_outcomes().await;

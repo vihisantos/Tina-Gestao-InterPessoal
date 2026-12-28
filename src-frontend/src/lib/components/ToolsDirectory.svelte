@@ -92,5 +92,7 @@
   .tool { display: grid; gap: .35rem; padding: .75rem 0; border-bottom: 1px solid var(--tina-border); }
   button,select { font: inherit; padding: .65rem; border: 1px solid var(--tina-border-strong); border-radius: var(--tina-radius-sm); background: var(--tina-surface); color: inherit; }
   button[aria-pressed="true"] { background: var(--tina-surface-tint); color: var(--tina-pink-deep); }
+  button:not(:disabled) { cursor: pointer; }
+  button:disabled, select:disabled { opacity: .45; cursor: not-allowed; color: var(--tina-text-muted); border-color: var(--tina-border); background: var(--tina-surface-tint); }
   button:focus-visible,select:focus-visible { outline: 2px solid var(--tina-pink); }
 </style>

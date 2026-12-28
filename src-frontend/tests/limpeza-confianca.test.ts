@@ -14,6 +14,9 @@ type DiagnosticoOverrides = {
     message: string;
   } | null;
   pingFailed?: boolean;
+  infoFailed?: boolean;
+  readyEvent?: boolean;
+  onRetryInfo?: () => void;
 };
 
 function renderDiagnostico(pingResult: string | null, overrides: DiagnosticoOverrides = {}) {
@@ -33,7 +36,9 @@ function renderDiagnostico(pingResult: string | null, overrides: DiagnosticoOver
               message: 'Tina inicializada localmente'
             }
           : overrides.info,
-      readyEvent: true,
+      infoFailed: overrides.infoFailed ?? false,
+      onRetryInfo: overrides.onRetryInfo,
+      readyEvent: overrides.readyEvent ?? true,
       pingResult,
       pingFailed: overrides.pingFailed ?? false,
       onCheckBridge: vi.fn(),
@@ -87,6 +92,53 @@ describe('Diagnóstico em Ajustes sem jargão', () => {
     expect(naoPronto.getByText('O banco local ainda não está pronto para uso.')).toBeTruthy();
     expect(naoPronto.queryByText('verificando')).toBeNull();
     expect(naoPronto.queryByText('pronto')).toBeNull();
+  });
+
+  it('falha de leitura do estado diz não leu, sem verificando eterno, e tenta de novo', async () => {
+    const onRetryInfo = vi.fn();
+    const view = renderDiagnostico(null, {
+      info: null,
+      infoFailed: true,
+      readyEvent: false,
+      onRetryInfo
+    });
+    expect(view.getByText('não leu')).toBeTruthy();
+    expect(view.getByRole('alert').textContent).toContain(
+      'Não consegui localizar seus dados neste computador.'
+    );
+    expect(view.queryByText('verificando')).toBeNull();
+    expect(
+      view.queryByText('Ainda lendo onde seus dados ficam neste computador.')
+    ).toBeNull();
+    // Sem o evento de abertura e com a leitura falhando, o cartão do
+    // app também não fica preso em "abrindo".
+    expect(view.getByText('atenção')).toBeTruthy();
+    expect(view.queryByText('abrindo')).toBeNull();
+    view.getByRole('button', { name: 'Tentar ler de novo' }).click();
+    expect(onRetryInfo).toHaveBeenCalledTimes(1);
+  });
+
+  it('estado lido encerra o abrindo mesmo sem o evento de abertura', () => {
+    const view = renderDiagnostico(null, { readyEvent: false });
+    expect(view.getByText('aberto')).toBeTruthy();
+    expect(view.queryByText('abrindo')).toBeNull();
+    expect(view.getByText('A tela já abriu por completo.')).toBeTruthy();
+  });
+
+  it('caminho do banco quebra nas pastas sem partir o nome do arquivo', () => {
+    const view = renderDiagnostico(null);
+    const path = view.container.querySelector('.path');
+    expect(path?.textContent).toBe(
+      'C:\\Users\\Vitor\\AppData\\Roaming\\tina\\tina.db'
+    );
+    // Uma oportunidade de quebra após cada separador de pasta, e o
+    // nome do arquivo inteiro como último trecho.
+    expect(path?.querySelectorAll('wbr')).toHaveLength(6);
+    const trechos = [...(path?.childNodes ?? [])]
+      .filter((node) => node.nodeType === 3)
+      .map((node) => node.textContent?.trim())
+      .filter(Boolean);
+    expect(trechos.at(-1)).toBe('tina.db');
   });
 
   it('falha no teste aparece no cartão e não mantém funcionando antigo', () => {

@@ -149,6 +149,15 @@ describe('backup em Ajustes', () => {
     });
     expect(view.container.textContent).toContain('pre-import.db');
 
+    // Banco fechado até reiniciar: o resto da tela trava, só reiniciar vale.
+    for (const name of ['Escolher onde salvar', 'Exportar backup', 'Escolher arquivo de backup']) {
+      expect((view.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+    }
+    expect(password.disabled).toBe(true);
+    expect(
+      (view.getByRole('button', { name: 'Reiniciar a Tina agora' }) as HTMLButtonElement).disabled
+    ).toBe(false);
+
     await fireEvent.click(view.getByRole('button', { name: 'Reiniciar a Tina agora' }));
     expect(invokeMock).toHaveBeenCalledWith('backup_restart_app');
   });

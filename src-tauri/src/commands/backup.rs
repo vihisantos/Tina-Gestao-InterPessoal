@@ -85,7 +85,7 @@ fn require_owner_write(app: &TinaApp) -> Result<(), String> {
 /// Diálogo nativo de salvar para escolher onde o backup vai ficar.
 /// `None` quando o proprietário cancela.
 #[tauri::command]
-async fn backup_pick_export_path(
+pub async fn backup_pick_export_path(
     app: State<'_, TinaApp>,
     handle: AppHandle,
 ) -> Result<Option<String>, String> {
@@ -110,7 +110,7 @@ async fn backup_pick_export_path(
 /// Diálogo nativo de abrir para escolher o arquivo de backup.
 /// `None` quando o proprietário cancela.
 #[tauri::command]
-async fn backup_pick_import_path(
+pub async fn backup_pick_import_path(
     app: State<'_, TinaApp>,
     handle: AppHandle,
 ) -> Result<Option<String>, String> {
@@ -154,7 +154,7 @@ fn chrono_today() -> String {
 
 /// Exporta o backup completo cifrado para o destino escolhido.
 #[tauri::command]
-async fn backup_export(
+pub async fn backup_export(
     app: State<'_, TinaApp>,
     destination: String,
     password: String,
@@ -174,7 +174,7 @@ async fn backup_export(
 /// Valida o arquivo escolhido sem importar nada e devolve o manifesto
 /// resumido para a tela mostrar o que seria importado.
 #[tauri::command]
-async fn backup_validate(
+pub async fn backup_validate(
     app: State<'_, TinaApp>,
     path: String,
     password: String,
@@ -190,7 +190,7 @@ async fn backup_validate(
 /// confirmação digitada; ver `TinaApp::owner_import_backup` para o
 /// fechamento do banco e a necessidade de reiniciar.
 #[tauri::command]
-async fn backup_import(
+pub async fn backup_import(
     app: State<'_, TinaApp>,
     path: String,
     password: String,
@@ -215,7 +215,7 @@ async fn backup_import(
 /// memória continua válida mesmo com o banco fechado; sem sessão,
 /// nada reinicia.
 #[tauri::command]
-fn backup_restart_app(app: State<'_, TinaApp>, handle: AppHandle) -> Result<(), String> {
+pub fn backup_restart_app(app: State<'_, TinaApp>, handle: AppHandle) -> Result<(), String> {
     require_owner_write(&app)?;
     handle.restart();
 }

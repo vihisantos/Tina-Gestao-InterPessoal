@@ -537,8 +537,9 @@ impl TinaApp {
                 needs_restart: true,
                 message: format!(
                     "A importação não foi concluída e nada foi declarado importado. \
-                     Reinicie a Tina para reabrir seus dados; o backup prévio da \
-                     instalação atual fica na pasta backups dos dados. {}",
+                     Reinicie a Tina para reabrir seus dados. Se um backup prévio da \
+                     instalação atual chegou a ser criado, ele fica na pasta backups \
+                     dos dados. {}",
                     error.ipc_message("backup")
                 ),
                 manifest: None,

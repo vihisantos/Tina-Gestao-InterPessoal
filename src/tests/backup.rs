@@ -379,6 +379,15 @@ async fn owner_backup_commands_require_session_and_import_with_restart() {
         .await
         .unwrap();
 
+    // Conversa em andamento recusa antes de fechar o banco: com a
+    // geração ocupada a importação falha e o app segue vivo.
+    let generation = target.chat_generation.lock().await;
+    assert!(target
+        .owner_import_backup(&backup_path, SENHA_BACKUP, IMPORT_CONFIRMATION)
+        .await
+        .is_err());
+    drop(generation);
+
     // Importação certa: substitui, pede reinício e guarda o prévio.
     let report = target
         .owner_import_backup(&backup_path, SENHA_BACKUP, IMPORT_CONFIRMATION)

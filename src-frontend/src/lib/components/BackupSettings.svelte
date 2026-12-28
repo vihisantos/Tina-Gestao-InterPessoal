@@ -36,8 +36,12 @@
   let importError = $state('');
   let importResult = $state<BackupImportInfo | null>(null);
 
+  // Depois que o banco fecha para a troca, só reiniciar faz sentido:
+  // o resto da tela trava para não falhar com erro genérico.
+  const lockedUntilRestart = $derived(importResult?.needsRestart === true);
+
   async function pickExportPath() {
-    if (exportBusy) return;
+    if (exportBusy || lockedUntilRestart) return;
     exportError = '';
     try {
       const picked = await invoke<string | null>('backup_pick_export_path');
@@ -51,7 +55,7 @@
   }
 
   async function runExport() {
-    if (exportBusy) return;
+    if (exportBusy || lockedUntilRestart) return;
     exportError = '';
     exportResult = null;
     if (!exportPath) {
@@ -81,7 +85,7 @@
   }
 
   async function pickImportPath() {
-    if (importBusy) return;
+    if (importBusy || lockedUntilRestart) return;
     importError = '';
     try {
       const picked = await invoke<string | null>('backup_pick_import_path');
@@ -103,7 +107,7 @@
   }
 
   async function verifyImport() {
-    if (importBusy) return;
+    if (importBusy || lockedUntilRestart) return;
     importError = '';
     importManifest = null;
     importTyped = '';
@@ -130,7 +134,7 @@
   }
 
   async function runImport() {
-    if (importBusy || !importManifest) return;
+    if (importBusy || lockedUntilRestart || !importManifest) return;
     importError = '';
     if (!importConfirmationMatches(importTyped)) {
       importError = 'Digite IMPORTAR para confirmar a substituição.';
@@ -179,7 +183,7 @@
       abre e não há recuperação, guarde a senha em lugar seguro.
     </p>
     <div class="row">
-      <button type="button" class="secondary" disabled={exportBusy} onclick={pickExportPath}>
+      <button type="button" class="secondary" disabled={exportBusy || lockedUntilRestart} onclick={pickExportPath}>
         Escolher onde salvar
       </button>
       {#if exportPath}
@@ -191,14 +195,14 @@
         id="backup-export-password"
         label="Senha do backup (mínimo 12 caracteres)"
         autocomplete="new-password"
-        disabled={exportBusy}
+        disabled={exportBusy || lockedUntilRestart}
         bind:value={exportPassword}
       />
       <PasswordField
         id="backup-export-confirm"
         label="Repita a senha do backup"
         autocomplete="new-password"
-        disabled={exportBusy}
+        disabled={exportBusy || lockedUntilRestart}
         bind:value={exportConfirm}
       />
     </div>
@@ -215,7 +219,7 @@
       </div>
     {/if}
     <div class="row">
-      <button type="button" class="primary" disabled={exportBusy} onclick={runExport}>
+      <button type="button" class="primary" disabled={exportBusy || lockedUntilRestart} onclick={runExport}>
         {exportBusy ? 'Gerando backup…' : 'Exportar backup'}
       </button>
     </div>
@@ -233,7 +237,7 @@
       <button
         type="button"
         class="secondary"
-        disabled={importBusy !== null}
+        disabled={importBusy !== null || lockedUntilRestart}
         onclick={pickImportPath}
       >
         Escolher arquivo de backup
@@ -247,7 +251,7 @@
         id="backup-import-password"
         label="Senha do backup"
         autocomplete="off"
-        disabled={importBusy !== null}
+        disabled={importBusy !== null || lockedUntilRestart}
         bind:value={importPassword}
       />
     </div>

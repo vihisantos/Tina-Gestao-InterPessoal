@@ -41,12 +41,16 @@ beforeEach(() => {
   vi.stubGlobal('crypto', { randomUUID: () => 'request-uuid' });
 });
 
+async function openHistory(view: ReturnType<typeof render>) {
+  await fireEvent.click(await view.findByRole('button', { name: 'Histórico' }));
+}
+
 describe('EmployeeChat', () => {
   it('carrega o histórico persistente e envia a mensagem pelo executor do funcionário', async () => {
     const view = render(EmployeeChat, {
       props: { employeeId: 'employee-1', employeeName: 'Ana', active: true }
     });
-    await waitFor(() => expect((view.getByRole('combobox') as HTMLSelectElement).value).toBe('session-1'));
+    await waitFor(() => expect(view.getByPlaceholderText('Enviar mensagem para Ana…')).toBeTruthy());
 
     await fireEvent.input(view.getByPlaceholderText('Enviar mensagem para Ana…'), {
       target: { value: 'Revise este contrato.' }
@@ -82,7 +86,7 @@ describe('EmployeeChat', () => {
     const view = render(EmployeeChat, {
       props: { employeeId: 'employee-1', employeeName: 'Ana', active: true }
     });
-    await waitFor(() => expect(view.getByRole('combobox').value).toBe('session-1'));
+    await waitFor(() => expect(view.getByPlaceholderText('Enviar mensagem para Ana…')).toBeTruthy());
     expect(invokeMock).toHaveBeenCalledWith('create_employee_chat', {
       employeeId: 'employee-1',
       title: 'Conversa inicial'
@@ -102,9 +106,12 @@ describe('EmployeeChat', () => {
       return Promise.resolve(undefined);
     });
     const view = render(EmployeeChat, { props: { employeeId: 'employee-1', employeeName: 'Ana', active: true } });
-    await waitFor(() => expect((view.getByRole('combobox') as HTMLSelectElement).value).toBe('session-1'));
-    await fireEvent.click(view.getByRole('button', { name: 'Novo chat' }));
-    await waitFor(() => expect((view.getByRole('combobox') as HTMLSelectElement).value).toBe('session-2'));
+    await waitFor(() => expect(view.getByPlaceholderText('Enviar mensagem para Ana…')).toBeTruthy());
+    await openHistory(view);
+    await fireEvent.click(view.getByRole('button', { name: 'Nova conversa com Ana' }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('list_employee_chats', {
+      employeeId: 'employee-1'
+    }));
     expect(invokeMock).toHaveBeenCalledWith('start_employee_chat', {
       employeeId: 'employee-1', currentSessionId: 'session-1'
     });
@@ -112,7 +119,8 @@ describe('EmployeeChat', () => {
 
   it('renomeia a sessão sem recriar ou apagar seu histórico', async () => {
     const view = render(EmployeeChat, { props: { employeeId: 'employee-1', employeeName: 'Ana', active: true } });
-    await waitFor(() => expect(view.getByRole('combobox')).toBeTruthy());
+    await waitFor(() => expect(view.getByPlaceholderText('Enviar mensagem para Ana…')).toBeTruthy());
+    await openHistory(view);
     await fireEvent.click(view.getByRole('button', { name: 'Renomear' }));
     await fireEvent.input(view.getByLabelText('Título da sessão'), { target: { value: 'Revisão contratual' } });
     await fireEvent.click(view.getByRole('button', { name: 'Salvar' }));
@@ -125,9 +133,11 @@ describe('EmployeeChat', () => {
     const view = render(EmployeeChat, {
       props: { employeeId: 'employee-1', employeeName: 'Ana', active: false }
     });
-    await waitFor(() => expect(view.getByRole('combobox').value).toBe('session-1'));
-    expect(view.getByText(/histórico pode ser consultado/)).toBeTruthy();
+    await waitFor(() => expect(view.getByText(/histórico pode ser consultado/)).toBeTruthy());
     expect(view.queryByRole('textbox')).toBeNull();
-    expect(view.getByRole('button', { name: 'Novo chat' }).disabled).toBe(true);
+    await openHistory(view);
+    expect(
+      (view.getByRole('button', { name: 'Nova conversa com Ana' }) as HTMLButtonElement).disabled
+    ).toBe(true);
   });
 });

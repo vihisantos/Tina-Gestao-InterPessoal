@@ -28,6 +28,9 @@ pub mod error;
 /// Sessões persistentes de chat por identidade de funcionário.
 pub mod employee_chat;
 
+/// Conversa de grupo por setor, com autoria real dos funcionários.
+pub mod group_chat;
+
 pub mod infra;
 /// Motor central de planejamento, autorização e execução de ferramentas.
 pub mod orchestration;
@@ -720,6 +723,36 @@ impl TinaApp {
             title,
         )
         .await
+    }
+
+    /// Estado da sessão única de 24h da Tina, com histórico arquivado.
+    ///
+    /// Arquiva a sessão vencida e, havendo pendência real e nenhuma
+    /// sessão ativa, a Tina inicia a nova sessão com a primeira
+    /// mensagem dela. Sem pendência, nenhuma sessão nasce.
+    pub async fn owner_tina_session_state(&self) -> Result<infra::chat::TinaSessionState> {
+        self.require_owner(Operation::Write)?;
+        let state =
+            infra::chat::tina_session_state(self.database.pool(), &self.config.installation_id)
+                .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(state)
+    }
+
+    /// Continua uma sessão arquivada da Tina numa sessão nova vinculada.
+    pub async fn owner_continue_tina_session(
+        &self,
+        session_id: &str,
+    ) -> Result<infra::chat::ChatSession> {
+        self.require_owner(Operation::Write)?;
+        let row = infra::chat::continue_tina_session(
+            self.database.pool(),
+            &self.config.installation_id,
+            session_id,
+        )
+        .await?;
+        self.require_owner(Operation::Write)?;
+        Ok(row)
     }
 
     /// Lista conversas apenas da instalaÃƒÂ§ÃƒÂ£o autenticada.

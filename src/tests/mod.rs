@@ -31,6 +31,7 @@ mod performance_owner;
 mod professional_records;
 mod prontuario_owner;
 mod routing;
+mod sessao_24h;
 mod skill_library;
 mod skill_validation;
 mod skills_execution;

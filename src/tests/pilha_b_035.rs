@@ -76,14 +76,27 @@ async fn seed(pool: &SqlitePool, installation: &str) {
         "INSERT INTO departments(id,company_id,name,code,status) VALUES ('D1','C1','Departamento','DP','active')",
     )
     .await;
-    for session in ["S1", "S2"] {
-        exec(
-            pool,
-            &format!(
+    // Tina é uma só (migration 045): S1 é a sessão ativa e S2 é uma
+    // sessão arquivada do histórico, ainda referenciável pelas guardas.
+    // Em schema pré-043 (upgrade), archived_at ainda não existe e a
+    // normalização da 045 arquiva a excedente ao aplicar.
+    let has_archived_at: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('chat_sessions') WHERE name = 'archived_at'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    for (session, archived) in [("S1", "NULL"), ("S2", "datetime('now')")] {
+        let sql = if has_archived_at == 1 {
+            format!(
+                "INSERT INTO chat_sessions(id,installation_id,title,archived_at) VALUES ('{session}','{installation}','Conversa',{archived})"
+            )
+        } else {
+            format!(
                 "INSERT INTO chat_sessions(id,installation_id,title) VALUES ('{session}','{installation}','Conversa')"
-            ),
-        )
-        .await;
+            )
+        };
+        exec(pool, &sql).await;
     }
     for (id, session) in [
         ("u1", "S1"),
@@ -613,7 +626,7 @@ async fn upgrade_to_035_repairs_damage_from_pre_035_holes() {
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(versions, (1..=32).chain(34..=44).collect::<Vec<_>>());
+    assert_eq!(versions, (1..=32).chain(34..=45).collect::<Vec<_>>());
     let pendentes: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM chat_department_proposals WHERE session_id='S1' AND lifecycle_status='pending') + (SELECT COUNT(*) FROM chat_organization_proposals WHERE session_id='S1' AND lifecycle_status='pending')",
     )

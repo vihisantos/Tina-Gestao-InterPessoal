@@ -78,6 +78,28 @@ async fn chat_list(app: State<'_, TinaApp>) -> Result<Vec<tina::infra::chat::Cha
         .map_err(|e| e.ipc_message("chat"))
 }
 
+/// Estado da sessão única de 24h da Tina: ativa, arquivadas e
+/// abertura proativa quando há pendência real e nenhuma sessão ativa.
+#[tauri::command]
+async fn tina_session_state(
+    app: State<'_, TinaApp>,
+) -> Result<tina::infra::chat::TinaSessionState, String> {
+    app.owner_tina_session_state()
+        .await
+        .map_err(|e| e.ipc_message("chat"))
+}
+
+/// Continua uma sessão arquivada da Tina numa sessão nova vinculada.
+#[tauri::command]
+async fn tina_continue_session(
+    app: State<'_, TinaApp>,
+    session_id: String,
+) -> Result<tina::infra::chat::ChatSession, String> {
+    app.owner_continue_tina_session(&session_id)
+        .await
+        .map_err(|e| e.ipc_message("chat"))
+}
+
 #[tauri::command]
 async fn chat_rename(
     app: State<'_, TinaApp>,
@@ -640,6 +662,12 @@ fn main() {
             commands::employee_chat_append,
             commands::employee_chat_append_reply,
             chat_list,
+            tina_session_state,
+            tina_continue_session,
+            commands::group_chat_open,
+            commands::group_chat_history,
+            commands::group_chat_append,
+            commands::group_chat_append_reply,
             chat_history,
             chat_rename,
             chat_append,

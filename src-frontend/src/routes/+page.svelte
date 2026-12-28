@@ -18,6 +18,24 @@
   import OwnerGate from '$lib/components/OwnerGate.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import NvidiaKeySettings from '$lib/components/NvidiaKeySettings.svelte';
+  import TinaHistoryPanel from '$lib/components/TinaHistoryPanel.svelte';
+  import CompaniesSidebar from '$lib/components/CompaniesSidebar.svelte';
+  import GroupChat from '$lib/components/GroupChat.svelte';
+  import EmployeeChat from '$lib/components/EmployeeChat.svelte';
+  import HiringCards from '$lib/components/HiringCards.svelte';
+  import type { EmployeeDirectoryEntry } from '$lib/personnel';
+  import {
+    groupPrettyName,
+    parseSqliteUtc,
+    timeUntilArchive,
+    tinaContinueSession,
+    tinaSessionState,
+    type SidebarCompany,
+    type SidebarCompanyGroups,
+    type SidebarDepartment,
+    type SidebarGroup,
+    type TinaSession
+  } from '$lib/session-24h';
   import {
     isSettingsSectionId,
     type SettingsNavigateTarget,
@@ -77,7 +95,7 @@
     };
   }
 
-  type ChatSession = { id: string; title: string; created_at: string };
+  type ChatSession = TinaSession;
   type ChatMessage = { id: string; role: string; content: string; created_at: string; tool_call_id?: string | null; tool_calls_json?: string | null };
   type ChatLimits = { maxUserMessageBytes: number };
   let chats = $state<ChatSession[]>([]);
@@ -102,7 +120,19 @@
   let pendingSend: { sessionId: string; messageId: string; content: string; title: string; creating: boolean } | null = $state(null);
   let retryAvailable = $derived(!!retryMessageId && messages.at(-1)?.id === retryMessageId && messages.at(-1)?.role === 'user');
   let chatLimits = $state<ChatLimits>({ maxUserMessageBytes: 4032 });
-  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools'>('chat');
+  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools' | 'group' | 'employee'>('chat');
+  // Sessão única de 24h da Tina: ativa, arquivadas e leitura de arquivada.
+  let archivedSessions = $state<TinaSession[]>([]);
+  let historyOpen = $state(false);
+  let readingArchived = $state<TinaSession | null>(null);
+  let nowTick = $state(Date.now());
+  // Empresas e setores reais da sidebar.
+  let sidebarCompanies = $state<SidebarCompanyGroups[]>([]);
+  let sidebarLoading = $state(false);
+  let sidebarError = $state('');
+  let selectedGroup = $state<{ company: SidebarCompanyGroups; group: SidebarGroup } | null>(null);
+  let selectedEmployee = $state<EmployeeDirectoryEntry | null>(null);
+  let hiringRefreshKey = $state(0);
   // Ajustes não é view: é modal sobre a tela atual.
   let settingsOpen = $state(false);
   let settingsInitialSection = $state<SettingsSectionId | null>(null);
@@ -137,29 +167,212 @@
       settingsOpen = true;
     }
     hasKey = true;
-    pendingSummary = EMPTY_PENDING_SUMMARY;
+    pendingSummary =
+      shellPreviewMode === 'proativo'
+        ? { ...EMPTY_PENDING_SUMMARY, total: 3, executionReviewsPending: 2, hiringRequestsPending: 1 }
+        : shellPreviewMode === 'criar'
+          ? { ...EMPTY_PENDING_SUMMARY, total: 1, hiringRequestsPending: 1 }
+          : EMPTY_PENDING_SUMMARY;
     pendingLoaded = true;
-    chats = [
-      { id: 'preview-1', title: 'Organizando minha vida pessoal, contas e compromissos', created_at: '' },
-      { id: 'preview-2', title: 'olá tina', created_at: '' },
-      { id: 'preview-3', title: 'Olá! Quero conhecer você. Quem é você e o que faz?', created_at: '' },
-      { id: 'preview-4', title: 'Olá tina, você está funcionando?', created_at: '' },
-      { id: 'preview-5', title: 'Pendências da equipe desta semana', created_at: '' },
-      { id: 'preview-6', title: 'Resumo da caixa de entrada de hoje', created_at: '' }
+    const previewSession = (
+      id: string,
+      title: string,
+      archived: boolean,
+      preview: string
+    ): TinaSession => ({
+      id,
+      title,
+      created_at: '2026-12-27 10:00:00',
+      updated_at: '2026-12-27 10:00:00',
+      archived_at: archived ? '2026-12-27 22:00:00' : null,
+      expires_at: new Date(Date.now() + (23 * 60 + 12) * 60000).toISOString().replace('T', ' ').slice(0, 19),
+      continued_from_session_id: null,
+      message_count: 4,
+      preview
+    });
+    archivedSessions = [
+      previewSession('preview-2', 'Organizando contas e compromissos da semana', true, 'Separei o que vence esta semana e o que pode esperar.'),
+      previewSession('preview-3', 'Pendências da equipe', true, 'Ficaram duas revisões aguardando você na supervisão.'),
+      previewSession('preview-4', 'Resumo da caixa de entrada', true, 'Nada urgente, só confirmações de leitura.')
     ];
-    if (shellPreviewMode === 'conversa' || shellPreviewMode === 'plano') {
-      selected = 'preview-1';
-      messages = [
-        {
-          id: 'preview-m1', role: 'user', created_at: '',
-          content: 'Estou tendo dificuldades para organizar minha vida pessoal. Minhas contas, compromissos e responsabilidades estão ficando desorganizados, e não sei por onde começar.'
-        },
-        {
-          id: 'preview-m2', role: 'assistant', created_at: '',
-          content: 'Vamos por partes, Vitor. Primeiro eu levanto o que está aberto hoje, **contas, compromissos e responsabilidades**, e separo o que é urgente do que só está fazendo barulho.\n\nDepois a gente monta uma ordem simples pra semana, com no máximo três frentes por vez, e eu fico de olho nas pendências pra nada vencer sem você ver.\n\nQuer começar pelas contas do mês ou pelos compromissos desta semana?'
-        }
-      ];
+    const previewMember = (
+      id: string, name: string, position: string, departmentId: string,
+      department: string, companyId: string, company: string
+    ): EmployeeDirectoryEntry => ({
+      id, name, positionId: `${id}-pos`, position, departmentId, department,
+      companyId, company, active: true
+    });
+    const previewGroup = (
+      companyId: string, company: string, departmentId: string, department: string,
+      members: EmployeeDirectoryEntry[], workingCount: number, stateLabel: string
+    ): SidebarGroup => ({
+      department: { id: departmentId, company_id: companyId, name: department, status: 'active' },
+      prettyName: groupPrettyName(department),
+      members,
+      workingCount,
+      stateLabel
+    });
+    sidebarCompanies = [
+      {
+        company: { id: 'c1', name: 'Capybara Holding', status: 'active' },
+        stateLabel: 'ao vivo',
+        groups: [
+          previewGroup('c1', 'Capybara Holding', 'd1', 'Atendimento', [
+            previewMember('e1', 'Lia Prado', 'Atendente', 'd1', 'Atendimento', 'c1', 'Capybara Holding'),
+            previewMember('e2', 'Theo Ramos', 'Suporte', 'd1', 'Atendimento', 'c1', 'Capybara Holding')
+          ], 2, '2 trabalhando'),
+          previewGroup('c1', 'Capybara Holding', 'd2', 'Produto', [
+            previewMember('e3', 'Mia Costa', 'Designer', 'd2', 'Produto', 'c1', 'Capybara Holding')
+          ], 1, 'revisando entregas')
+        ]
+      },
+      {
+        company: { id: 'c2', name: 'LabHub', status: 'active' },
+        stateLabel: 'ao vivo',
+        groups: [
+          previewGroup('c2', 'LabHub', 'd3', 'Operação', [
+            previewMember('e4', 'Rui Alves', 'Técnico', 'd3', 'Operação', 'c2', 'LabHub')
+          ], 1, '1 trabalhando'),
+          previewGroup('c2', 'LabHub', 'd4', 'Suporte', [], 0, 'sem funcionários ainda')
+        ]
+      },
+      {
+        company: { id: 'c3', name: 'VetHub', status: 'active' },
+        stateLabel: 'ocupado',
+        groups: [
+          previewGroup('c3', 'VetHub', 'd5', 'Clínica', [
+            previewMember('e5', 'Ana Luz', 'Veterinária', 'd5', 'Clínica', 'c3', 'VetHub')
+          ], 0, 'aguardando aprovação')
+        ]
+      }
+    ];
+    if (shellPreviewMode === 'grupo') {
+      selectedGroup = {
+        company: sidebarCompanies[0],
+        group: sidebarCompanies[0].groups[0]
+      };
+      view = 'group';
     }
+    if (shellPreviewMode === 'funcionario' || shellPreviewMode === 'funcionario-historico') {
+      selectedEmployee = sidebarCompanies[0].groups[0].members[0];
+      view = 'employee';
+    }
+    if (shellPreviewMode === 'lista') historyOpen = true;
+    if (
+      shellPreviewMode === 'conversa' ||
+      shellPreviewMode === 'plano' ||
+      shellPreviewMode === 'proativo' ||
+      shellPreviewMode === 'criar'
+    ) {
+      const active = previewSession(
+        'preview-1',
+        shellPreviewMode === 'proativo'
+          ? 'Pendências que preparei para você'
+          : 'Organizando minha vida pessoal, contas e compromissos',
+        false,
+        ''
+      );
+      chats = [active];
+      selected = 'preview-1';
+      messages =
+        shellPreviewMode === 'proativo'
+          ? [
+              {
+                id: 'preview-p1', role: 'assistant', created_at: '',
+                content:
+                  'Comecei esta sessão porque há pendência real esperando você: 2 resultados aguardando sua revisão na supervisão, 1 contratação proposta aguardando sua decisão. Quer que eu detalhe alguma delas primeiro, ou prefere começar por outra coisa?'
+              }
+            ]
+          : shellPreviewMode === 'criar'
+            ? [
+                {
+                  id: 'preview-c1', role: 'assistant', created_at: '',
+                  content:
+                    'O setor de Atendimento da Capybara Holding está sem gente para a fila que cresceu. Preparei uma contratação para você decidir, sem criar ninguém antes da sua aprovação.'
+                }
+              ]
+            : [
+                {
+                  id: 'preview-m1', role: 'user', created_at: '',
+                  content: 'Estou tendo dificuldades para organizar minha vida pessoal. Minhas contas, compromissos e responsabilidades estão ficando desorganizados, e não sei por onde começar.'
+                },
+                {
+                  id: 'preview-m2', role: 'assistant', created_at: '',
+                  content: 'Vamos por partes, Vitor. Primeiro eu levanto o que está aberto hoje, **contas, compromissos e responsabilidades**, e separo o que é urgente do que só está fazendo barulho.\n\nDepois a gente monta uma ordem simples pra semana, com no máximo três frentes por vez, e eu fico de olho nas pendências pra nada vencer sem você ver.\n\nQuer começar pelas contas do mês ou pelos compromissos desta semana?'
+                }
+              ];
+    }
+  }
+
+  // Dados de exemplo só em desenvolvimento (vite dev), para as cenas
+  // de screenshot do mockup aprovado. Nunca entram em produção: os
+  // componentes só recebem estes dados com shellPreviewMode ativo.
+  function previewGroupMessages() {
+    return [
+      {
+        id: 'g1', role: 'assistant', createdAt: '2026-12-27 21:52:00',
+        authorEmployeeId: 'e1', authorName: 'Lia Prado', authorPosition: 'Atendente',
+        content: 'Boa noite, Vitor. Entrei agora no grupo, a Tina me passou o contexto dos clientes em aberto. Já respondi os dois que estavam esperando desde a tarde.'
+      },
+      {
+        id: 'g2', role: 'assistant', createdAt: '2026-12-27 21:54:00',
+        authorEmployeeId: 'e2', authorName: 'Theo Ramos', authorPosition: 'Suporte',
+        content: 'Confirmando por aqui, ficou só a cliente que pediu orçamento de loja. Deixei a proposta pronta pra sua revisão, sem enviar nada ainda.'
+      },
+      {
+        id: 'g3', role: 'user', createdAt: '2026-12-27 21:55:00',
+        authorEmployeeId: null, authorName: null, authorPosition: null,
+        content: 'boa, me mostra a proposta antes de mandar pra ela'
+      },
+      {
+        id: 'g4', role: 'assistant', createdAt: '2026-12-27 21:56:00',
+        authorEmployeeId: 'e1', authorName: 'Lia Prado', authorPosition: 'Atendente',
+        content: 'Deixo aqui em instantes, com preço e prazo separados pra você aprovar num olhar.'
+      }
+    ];
+  }
+  function previewEmployeeSessions() {
+    return [
+      {
+        id: 'es1', employeeId: 'e1', title: 'Conversa de agora',
+        createdAt: '2026-12-27 09:00:00', updatedAt: '2026-12-27 21:00:00',
+        archivedAt: null, continuedFromSessionId: null
+      },
+      {
+        id: 'es2', employeeId: 'e1', title: 'Clientes em aberto da semana passada',
+        createdAt: '2026-12-20 09:00:00', updatedAt: '2026-12-20 18:00:00',
+        archivedAt: '2026-12-20 18:00:00', continuedFromSessionId: null
+      }
+    ];
+  }
+  function previewEmployeeMessages() {
+    return [
+      {
+        id: 'em1', role: 'user' as const, created_at: '2026-12-27 21:00:00',
+        content: 'Lia, como ficaram os clientes de hoje?'
+      },
+      {
+        id: 'em2', role: 'assistant' as const, created_at: '2026-12-27 21:01:00',
+        content: 'Todos respondidos, Vitor. Ficou só o orçamento de loja aguardando sua revisão no grupo de Atendimento.'
+      }
+    ];
+  }
+  function previewHiringRequests() {
+    return [
+      {
+        requestId: 'h1', companyName: 'Capybara Holding', departmentName: 'Atendimento',
+        positionName: 'Atendente', supervisorName: null, reporterName: 'Lia Prado',
+        originatingReportId: 'r1', originatingTaskId: 't1', candidateName: 'Nina Sales',
+        candidateCv: { fictitious: true },
+        businessJustification:
+          'A fila de atendimento cresceu e o setor tem só duas pessoas ativas. A nova atendente assume os retornos do dia a dia, com a memória compartilhada sobre você ligada desde o nascimento e contexto só desta empresa.',
+        proposedCompetencies: ['atendimento ao cliente', 'organização de fila'],
+        proposedModelId: 'modelo-aprovado', modelJustification: 'Modelo do perfil do cargo.',
+        proposedPermissions: [], status: 'pending_owner' as const,
+        statusLabel: 'Aguardando sua decisão', decisionNote: null,
+        hiredEmployeeName: null, createdAt: '2026-12-27 20:00:00', ownerDecisionAt: null
+      }
+    ];
   }
 
   // Comando Central: métricas agregadas de avaliação da instalação.
@@ -221,7 +434,7 @@
   const VIEW_TITLES: Record<View, string> = {
     chat: 'Chat', central: 'Comando Central', organizations: 'Organizações',
     'org-chart': 'Organograma', inbox: 'Caixa de entrada', tools: 'Tools',
-    pessoal: 'Pessoal'
+    pessoal: 'Pessoal', group: 'Grupo do setor', employee: 'Funcionário'
   };
 
   function closeSidebarOnMobile() {
@@ -247,23 +460,106 @@
 
   function newChat() {
     if (chatBusy || chatLoading || pendingSend) return;
-    chatEpoch++;
+    // Tina é uma só: sem sessão ativa, volta aos cumprimentos; com
+    // sessão ativa, abre a sessão de agora em vez de criar outra.
     view = 'chat';
-    selected = '';
-    messages = [];
-    partial = '';
-    draft = '';
-    retryMessageId = '';
-    chatError = '';
-    renaming = false;
-    renameDraft = '';
+    readingArchived = null;
+    if (!selected) {
+      chatEpoch++;
+      messages = [];
+      partial = '';
+      draft = '';
+      retryMessageId = '';
+      chatError = '';
+      renaming = false;
+      renameDraft = '';
+    }
     closeSidebarOnMobile();
   }
 
-  function openChatFromSidebar(id: string) {
-    view = 'chat';
+  function openGroup(company: SidebarCompanyGroups, group: SidebarGroup) {
+    selectedGroup = { company, group };
+    view = 'group';
     closeSidebarOnMobile();
-    void openChat(id);
+  }
+
+  function openEmployee(employee: EmployeeDirectoryEntry) {
+    selectedEmployee = employee;
+    view = 'employee';
+    closeSidebarOnMobile();
+  }
+
+  async function loadSidebarCompanies() {
+    if (!ownerStatus?.unlocked || sidebarLoading || shellPreviewMode) return;
+    sidebarLoading = true;
+    sidebarError = '';
+    try {
+      const [companies, employees] = await Promise.all([
+        invoke<SidebarCompany[]>('list_companies'),
+        invoke<EmployeeDirectoryEntry[]>('list_employee_directory')
+      ]);
+      const activeCompanies = companies.filter((company) => company.status === 'active');
+      const entries = await Promise.all(
+        activeCompanies.map(async (company) => {
+          const [departments, snapshots] = await Promise.all([
+            invoke<SidebarDepartment[]>('list_departments', { companyId: company.id }),
+            invoke<import('$lib/supervision').OperationalSnapshot[]>(
+              'list_company_operational_states',
+              { companyId: company.id }
+            ).catch(() => [])
+          ]);
+          const stateByEmployee = new Map(snapshots.map((snap) => [snap.employeeId, snap.state]));
+          const groups: SidebarGroup[] = departments
+            .filter((department) => department.status === 'active')
+            .map((department) => {
+              const members = employees.filter(
+                (employee) => employee.departmentId === department.id && employee.active
+              );
+              const workingCount = members.filter(
+                (member) => stateByEmployee.get(member.id) === 'working'
+              ).length;
+              const awaiting = members.filter(
+                (member) => stateByEmployee.get(member.id) === 'awaiting_approval'
+              ).length;
+              const stateLabel =
+                members.length === 0
+                  ? 'sem funcionários ainda'
+                  : workingCount > 0
+                    ? `${workingCount} trabalhando`
+                    : awaiting > 0
+                      ? 'aguardando aprovação'
+                      : 'disponível';
+              return {
+                department,
+                prettyName: groupPrettyName(department.name),
+                members,
+                workingCount,
+                stateLabel
+              };
+            });
+          const anyWorking = groups.some((group) => group.workingCount > 0);
+          const anyAwaiting = groups.some((group) => group.stateLabel === 'aguardando aprovação');
+          return {
+            company,
+            groups,
+            stateLabel: anyWorking ? 'ao vivo' : anyAwaiting ? 'ocupado' : 'disponível'
+          } satisfies SidebarCompanyGroups;
+        })
+      );
+      sidebarCompanies = entries;
+      // Grupo aberto acompanha os membros reais atualizados.
+      if (selectedGroup) {
+        const company = entries.find((entry) => entry.company.id === selectedGroup?.company.company.id);
+        const group = company?.groups.find(
+          (entry) => entry.department.id === selectedGroup?.group.department.id
+        );
+        if (company && group) selectedGroup = { company, group };
+      }
+    } catch (cause) {
+      sidebarError = String(cause);
+    } finally {
+      sidebarLoading = false;
+    }
   }
 
   // Sugestão rápida: preenche o composer e envia pelo fluxo de chat
@@ -277,7 +573,8 @@
   let ownerName = $derived(ownerStatus?.displayName?.trim() ?? '');
   let greetingWord = $derived(greetingForHour(new Date().getHours()));
   let selectedTitle = $derived(chats.find((chat) => chat.id === selected)?.title ?? '');
-  let isChatHome = $derived(view === 'chat' && !selected);
+  let activeSession = $derived(chats.find((chat) => chat.id === selected) ?? null);
+  let isChatHome = $derived(view === 'chat' && !selected && !readingArchived);
   let initialGreeting = $derived.by(() => {
     const name = ownerStatus?.displayName?.trim();
     return name
@@ -322,45 +619,101 @@
     const epoch = ++chatEpoch;
     chatLoading = true;
     try {
-      const [list, keyAvailable, limits] = await Promise.all([
-        invoke<ChatSession[]>('chat_list'),
+      // O backend arquiva a sessão vencida e, havendo pendência real
+      // e nenhuma sessão ativa, a Tina já começa a nova sessão.
+      const [state, keyAvailable, limits] = await Promise.all([
+        tinaSessionState(),
         invoke<boolean>('chat_has_key'),
         invoke<ChatLimits>('chat_limits')
       ]);
       if (epoch !== chatEpoch || !ownerStatus?.unlocked) return;
-      const id = list.find((chat) => chat.id === selected)?.id ?? list[0]?.id ?? '';
-      const history = id ? await invoke<ChatMessage[]>('chat_history', { sessionId: id }) : [];
+      const history = state.active
+        ? await invoke<ChatMessage[]>('chat_history', { sessionId: state.active.id })
+        : [];
       if (epoch !== chatEpoch || !ownerStatus?.unlocked) return;
-      chats = list;
+      chats = state.active ? [state.active] : [];
+      archivedSessions = state.archived;
+      selected = state.active?.id ?? '';
+      readingArchived = null;
+      messages = history;
       hasKey = keyAvailable;
       chatLimits = limits;
-      selected = id;
-      messages = history;
       partial = '';
       retryMessageId = '';
       chatError = '';
       void loadPending();
+      void loadSidebarCompanies();
     } catch (cause) { if (epoch === chatEpoch) chatError = String(cause); }
     finally { if (epoch === chatEpoch) chatLoading = false; }
   }
 
-  async function openChat(id: string) {
+  /** Atualiza ativa/arquivadas sem trocar a conversa aberta. */
+  async function refreshSessionState() {
+    if (!ownerStatus?.unlocked || shellPreviewMode) return;
+    try {
+      const state = await tinaSessionState();
+      archivedSessions = state.archived;
+      if (state.active) chats = [state.active];
+      else if (!readingArchived) {
+        chats = [];
+        selected = '';
+        messages = [];
+      }
+    } catch {
+      // A próxima abertura confere de novo; nada é inventado aqui.
+    }
+  }
+
+  async function openArchived(session: TinaSession) {
     if (chatBusy || chatLoading || !ownerStatus?.unlocked) return;
     const epoch = ++chatEpoch;
     chatLoading = true;
     try {
-      const history = await invoke<ChatMessage[]>('chat_history', { sessionId: id });
+      const history = shellPreviewMode
+        ? []
+        : await invoke<ChatMessage[]>('chat_history', { sessionId: session.id });
       if (epoch !== chatEpoch || !ownerStatus?.unlocked) return;
-      selected = id;
+      readingArchived = session;
+      view = 'chat';
+      historyOpen = false;
       messages = history;
       partial = '';
       draft = '';
       retryMessageId = '';
       renaming = false;
-      renameDraft = '';
       chatError = '';
+      closeSidebarOnMobile();
     } catch (cause) { if (epoch === chatEpoch) chatError = String(cause); }
     finally { if (epoch === chatEpoch) chatLoading = false; }
+  }
+
+  async function continueArchived(session: TinaSession) {
+    if (chatBusy || chatLoading || !ownerStatus?.unlocked || shellPreviewMode) return;
+    const epoch = ++chatEpoch;
+    chatLoading = true;
+    try {
+      const next = await tinaContinueSession(session.id);
+      if (epoch !== chatEpoch || !ownerStatus?.unlocked) return;
+      const history = await invoke<ChatMessage[]>('chat_history', { sessionId: next.id });
+      if (epoch !== chatEpoch || !ownerStatus?.unlocked) return;
+      chats = [next];
+      selected = next.id;
+      readingArchived = null;
+      view = 'chat';
+      historyOpen = false;
+      messages = history;
+      chatError = '';
+      void refreshSessionState();
+      closeSidebarOnMobile();
+    } catch (cause) { if (epoch === chatEpoch) chatError = String(cause); }
+    finally { if (epoch === chatEpoch) chatLoading = false; }
+  }
+
+  function backToActiveSession() {
+    readingArchived = null;
+    view = 'chat';
+    if (selected) void loadChat();
+    else messages = [];
   }
 
   async function renameChat(event: SubmitEvent) {
@@ -415,6 +768,9 @@
         // A geração pode ter criado proposta ou plano: as filas de
         // pendências mudaram.
         refreshPending();
+        hiringRefreshKey++;
+        void refreshSessionState();
+        void loadSidebarCompanies();
       }
     } catch (cause) {
       if (epoch !== chatEpoch) return;
@@ -438,7 +794,7 @@
   }
 
   async function sendChat() {
-    if (chatBusy || chatLoading || !ownerStatus?.unlocked || !draft.trim() || !hasKey) return;
+    if (chatBusy || chatLoading || !ownerStatus?.unlocked || !draft.trim() || !hasKey || readingArchived) return;
     chatBusy = true;
     chatError = '';
     retryMessageId = '';
@@ -531,6 +887,9 @@
     pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
     view = 'chat';
     settingsOpen = false;
+    archivedSessions = []; historyOpen = false; readingArchived = null;
+    sidebarCompanies = []; sidebarError = '';
+    selectedGroup = null; selectedEmployee = null;
   }
 
   async function verifySession() {
@@ -642,7 +1001,7 @@
     });
 
     sidebarOpen = window.innerWidth > 760;
-    if (shellPreviewMode === 'inicio' || shellPreviewMode === 'conversa' || shellPreviewMode === 'plano' || shellPreviewMode === 'ajustes') {
+    if (shellPreviewMode) {
       applyShellPreview();
       if (shellPreviewMode === 'plano') {
         // Screenshot do plano longo já rolado até os botões de decisão.
@@ -666,6 +1025,28 @@
     void loadBootstrap();
     void refreshOwner();
     const interval = window.setInterval(() => void verifySession(), 1000);
+    // Relógio da sessão de 24h: atualiza o tempo até arquivar e, ao
+    // vencer sem geração em andamento, confere o estado no backend,
+    // que arquiva e volta aos cumprimentos ou abre a proativa.
+    const sessionClock = window.setInterval(() => {
+      nowTick = Date.now();
+      if (
+        ownerStatus?.unlocked &&
+        activeSession &&
+        !chatBusy &&
+        !generating &&
+        parseSqliteUtc(activeSession.expires_at).getTime() <= Date.now()
+      ) {
+        void loadChat();
+      }
+    }, 30000);
+    const onLockShortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'l') {
+        event.preventDefault();
+        if (ownerStatus?.unlocked) void lockOwner();
+      }
+    };
+    window.addEventListener('keydown', onLockShortcut);
     const onFocus = () => void verifySession();
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
@@ -673,6 +1054,8 @@
     return () => {
       disposed = true;
       window.clearInterval(interval);
+      window.clearInterval(sessionClock);
+      window.removeEventListener('keydown', onLockShortcut);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
       unlisten?.();
@@ -719,7 +1102,7 @@
 
     <nav class="app-nav" aria-label="Navegação principal">
       {#each NAV_ITEMS as item (item.id)}
-        <button type="button" class:active={view === item.id} aria-current={view === item.id ? 'page' : undefined} onclick={() => goView(item.id)}>
+        <button type="button" class:active={view === item.id || (item.id === 'chat' && (view === 'group' || view === 'employee'))} aria-current={view === item.id ? 'page' : undefined} onclick={() => goView(item.id)}>
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={item.icon} /></svg>
           <span class="nav-label">{item.label}</span>
           {#if item.id === 'inbox' && pendingSummary && pendingSummary.total > 0}
@@ -729,22 +1112,16 @@
       {/each}
     </nav>
 
-    <h2 class="conversations-title">Conversas</h2>
-    <div class="conversations">
-      {#each chats as chat (chat.id)}
-        <button
-          type="button"
-          class="conversation"
-          class:active={selected === chat.id && view === 'chat'}
-          disabled={chatBusy || chatLoading || !!pendingSend}
-          aria-pressed={selected === chat.id}
-          title={chat.title}
-          onclick={() => openChatFromSidebar(chat.id)}
-        >{chat.title}</button>
-      {/each}
-      {#if chats.length === 0}
-        <p class="conversations-empty">Nenhuma conversa ainda.</p>
-      {/if}
+    <div class="companies-scroll">
+      <CompaniesSidebar
+        companies={sidebarCompanies}
+        loading={sidebarLoading}
+        error={sidebarError}
+        activeDepartmentId={view === 'group' ? (selectedGroup?.group.department.id ?? '') : ''}
+        onOpenGroup={openGroup}
+        onOpenEmployee={openEmployee}
+        onRetry={() => void loadSidebarCompanies()}
+      />
     </div>
 
     <div class="sidebar-footer">
@@ -752,11 +1129,15 @@
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4" /></svg>
         <span class="nav-label">Ajustes</span>
       </button>
+      <button type="button" class="lock-shortcut" onclick={() => void lockOwner()}>
+        <span>Bloquear sessão</span>
+        <span class="keys" aria-hidden="true"><kbd>Ctrl</kbd><kbd>L</kbd></span>
+      </button>
       <div class="profile">
         <span class="avatar" aria-hidden="true">{(ownerName || 'T').slice(0, 1).toUpperCase()}</span>
         <div class="profile-text">
           <strong>{ownerName || 'Proprietário'}</strong>
-          <span>{info ? `v${info.version}` : 'conectando…'} · local</span>
+          <span>neste PC</span>
         </div>
       </div>
     </div>
@@ -767,7 +1148,10 @@
       <button class="icon-btn menu-btn" type="button" aria-label="Abrir menu" title="Abrir menu" onclick={() => (sidebarOpen = true)}>
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
       </button>
-      {#if view === 'chat' && selected}
+      {#if view === 'chat' && readingArchived}
+        <h1 class="topbar-title" title={readingArchived.title}>{readingArchived.title}</h1>
+        <span class="pill">arquivada · leitura</span>
+      {:else if view === 'chat' && selected}
         {#if renaming}
           <form class="rename-form" onsubmit={renameChat}>
             <label class="sr-only" for="chat-title">Nome da conversa</label>
@@ -788,14 +1172,20 @@
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z" /></svg>
           </button>
         {/if}
-      {:else if view !== 'chat'}
+      {:else if view !== 'chat' && view !== 'group' && view !== 'employee'}
         <h1 class="topbar-title">{VIEW_TITLES[view]}</h1>
       {/if}
       <div class="topbar-actions">
-        <span class="pill version-pill">{info ? `v${info.version}` : 'conectando…'}</span>
-        <button class="lock-btn" type="button" aria-label="Bloquear" title="Bloquear" onclick={() => void lockOwner()}>
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
-          <span class="lock-label">Bloquear</span>
+        <button
+          class="history-btn"
+          type="button"
+          aria-label="Histórico da Tina"
+          title="Histórico da Tina"
+          aria-haspopup="dialog"
+          onclick={() => (historyOpen = true)}
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5M12 7v5l3 2" /></svg>
+          {#if activeSession}<span class="history-dot" aria-hidden="true"></span>{/if}
         </button>
       </div>
     </header>
@@ -834,15 +1224,55 @@
               {/each}
             </div>
             {@render chatAlerts()}
+            <p class="session-line">
+              <span class="session-dot" aria-hidden="true"></span>
+              Sessão limpa · a próxima conversa com a Tina dura 24h e arquiva sozinha no histórico
+            </p>
+            <HiringCards
+              companyIds={sidebarCompanies.map((entry) => entry.company.id)}
+              refreshKey={hiringRefreshKey}
+              previewRequests={shellPreviewMode === 'criar' ? previewHiringRequests() : shellPreviewMode ? [] : null}
+              onDecided={() => { refreshPending(); void loadSidebarCompanies(); }}
+            />
             <PendingSummary summary={pendingSummary} loading={pendingLoading} error={pendingError} onRetry={refreshPending} />
           </div>
         </section>
       {:else}
         <section class="chat-column" aria-label="Chat da Tina">
+          {#if readingArchived}
+            <div class="archived-banner" role="status">
+              <p>
+                Sessão arquivada em leitura. O histórico fica intacto aqui.
+              </p>
+              <div class="archived-actions">
+                <button type="button" class="primary" disabled={chatLoading || chatBusy} onclick={() => { if (readingArchived) void continueArchived(readingArchived); }}>
+                  Continuar numa sessão nova
+                </button>
+                <button type="button" disabled={chatLoading || chatBusy} onclick={backToActiveSession}>
+                  Voltar para a Tina
+                </button>
+              </div>
+            </div>
+          {:else if activeSession}
+            <p class="session-pill" role="status">
+              <img src="/tina.png" alt="" aria-hidden="true" />
+              <strong>Tina</strong>
+              <span class="session-dot" aria-hidden="true"></span>
+              <span>Sessão de agora · {timeUntilArchive(activeSession.expires_at, new Date(nowTick))} e volta aos cumprimentos</span>
+            </p>
+          {/if}
           <PendingSummary summary={pendingSummary} loading={pendingLoading} error={pendingError} onRetry={refreshPending} />
           {#key selected}
             <ChatHistory {messages} {partial} loading={chatLoading} {generating} {cancelling} greeting={initialGreeting} />
           {/key}
+          {#if !readingArchived}
+            <HiringCards
+              companyIds={sidebarCompanies.map((entry) => entry.company.id)}
+              refreshKey={hiringRefreshKey}
+              previewRequests={shellPreviewMode === 'criar' ? previewHiringRequests() : shellPreviewMode ? [] : null}
+              onDecided={() => { refreshPending(); void loadSidebarCompanies(); }}
+            />
+          {/if}
           {#if shellPreviewMode === 'plano'}
             <!-- Plano longo só de exemplo (vite dev) para conferir a área
                  de decisão rolável com os botões alcançáveis. -->
@@ -867,20 +1297,47 @@
                 </div>
               </Card>
             </div>
-          {:else if selected && !shellPreviewMode}
+          {:else if selected && !shellPreviewMode && !readingArchived}
             <!-- Cartões de decisão com teto de altura e rolagem própria:
                  plano/proposta longa nunca empurra os botões nem o
                  composer para fora da tela. -->
             <div class="decision-scroll"><ToolPlanCard sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} /><DepartmentProposal sessionId={selected} lastMessageId={messages.at(-1)?.id ?? ''} ondecision={(message) => { messages = [...messages.filter(m => m.id !== message.id), message]; refreshPending(); }} /></div>
           {/if}
           {@render chatAlerts()}
+          {#if !readingArchived}
           {@render keyForm()}
           <div class="composer-wrap">
             <ChatComposer bind:draft disabled={chatLoading || !hasKey} readOnly={!!pendingSend} busy={chatBusy} {generating} {cancelling} onSend={sendChat} onCancel={cancelChat} />
             <p class="local-note">A Tina roda local, seus dados ficam neste PC.</p>
           </div>
+          {/if}
         </section>
       {/if}
+    {:else if view === 'group' && selectedGroup}
+      {#key selectedGroup.group.department.id}
+        <GroupChat
+          companyName={selectedGroup.company.company.name}
+          departmentId={selectedGroup.group.department.id}
+          departmentName={selectedGroup.group.department.name}
+          prettyName={selectedGroup.group.prettyName}
+          members={selectedGroup.group.members}
+          previewMessages={shellPreviewMode === 'grupo' ? previewGroupMessages() : null}
+          onOpenEmployee={openEmployee}
+        />
+      {/key}
+    {:else if view === 'employee' && selectedEmployee}
+      {#key selectedEmployee.id}
+        <EmployeeChat
+          employeeId={selectedEmployee.id}
+          employeeName={selectedEmployee.name}
+          active={selectedEmployee.active}
+          position={selectedEmployee.position}
+          company={selectedEmployee.company}
+          previewSessions={shellPreviewMode === 'funcionario' || shellPreviewMode === 'funcionario-historico' ? previewEmployeeSessions() : null}
+          previewMessages={shellPreviewMode === 'funcionario' || shellPreviewMode === 'funcionario-historico' ? previewEmployeeMessages() : null}
+          historyInitiallyOpen={shellPreviewMode === 'funcionario-historico'}
+        />
+      {/key}
     {:else}
       <div class="view-pane">
         {#if view === 'central'}
@@ -1051,6 +1508,15 @@
     {/if}
   </div>
 </main>
+<TinaHistoryPanel
+  open={historyOpen}
+  active={activeSession}
+  archived={archivedSessions}
+  busy={chatLoading || chatBusy}
+  onClose={() => (historyOpen = false)}
+  onOpenArchived={(session) => void openArchived(session)}
+  onContinue={(session) => void continueArchived(session)}
+/>
 {#snippet nvidiaKey()}
   <NvidiaKeySettings onChanged={(configured) => (hasKey = configured)} />
 {/snippet}
@@ -1085,9 +1551,9 @@
   /* Shell: sidebar fina recolhível + conteúdo */
   .shell { display: flex; height: 100dvh; overflow: hidden; }
   .sidebar {
-    width: 264px; flex: none;
-    display: flex; flex-direction: column; gap: .9rem;
-    padding: 1rem .8rem;
+    width: 300px; flex: none;
+    display: flex; flex-direction: column; gap: .6rem;
+    padding: .9rem .8rem;
     background: var(--tina-surface-tint);
     border-right: 1px solid var(--tina-border);
     min-height: 0;
@@ -1125,14 +1591,14 @@
   .app-nav { display: flex; flex-direction: column; gap: .15rem; }
   .app-nav button, .nav-item {
     display: flex; align-items: center; gap: .65rem;
-    padding: .55rem .7rem; width: 100%;
+    padding: .45rem .7rem; width: 100%;
     border: 0; border-radius: var(--tina-radius-md);
     background: transparent; color: var(--tina-text);
     font: inherit; font-weight: 550; text-align: left; cursor: pointer;
   }
   .app-nav button:hover, .nav-item:hover { background: var(--tina-surface-pink); }
   .app-nav button.active, .nav-item.active { background: var(--tina-surface-pink); color: var(--tina-pink-deep); font-weight: 700; }
-  .app-nav button:focus-visible, .nav-item:focus-visible, .new-chat:focus-visible, .conversation:focus-visible {
+  .app-nav button:focus-visible, .nav-item:focus-visible, .new-chat:focus-visible {
     outline: 2px solid var(--tina-pink); outline-offset: 2px;
   }
   .nav-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1142,25 +1608,10 @@
     background: var(--tina-surface); color: var(--tina-pink-deep);
     font-size: .72rem; font-weight: 700; text-align: center;
   }
-  .conversations-title {
-    margin: .4rem .7rem 0; font-size: .7rem; font-weight: 700;
-    letter-spacing: .12em; text-transform: uppercase; color: var(--tina-text-soft);
-  }
-  .conversations {
+  .companies-scroll {
     flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin;
-    display: flex; flex-direction: column; gap: .1rem;
+    border-top: 1px solid var(--tina-border); padding-top: .4rem;
   }
-  .conversation {
-    padding: .5rem .7rem; width: 100%;
-    border: 0; border-radius: var(--tina-radius-md);
-    background: transparent; color: var(--tina-text);
-    font: inherit; font-size: .92rem; text-align: left; cursor: pointer;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  .conversation:hover:not(:disabled) { background: var(--tina-surface-pink); }
-  .conversation.active { background: var(--tina-surface-pink); font-weight: 700; }
-  .conversation:disabled { opacity: .55; cursor: default; }
-  .conversations-empty { margin: .2rem .7rem; color: var(--tina-text-muted); font-size: .88rem; }
   .sidebar-footer { display: flex; flex-direction: column; gap: .5rem; border-top: 1px solid var(--tina-border); padding-top: .7rem; }
   .profile { display: flex; align-items: center; gap: .65rem; padding: 0 .7rem; min-width: 0; }
   .avatar {
@@ -1190,14 +1641,73 @@
     border-radius: var(--tina-radius-pill); background: var(--tina-surface-tint);
     color: var(--tina-text-pink); font-size: .8rem; font-weight: 600; white-space: nowrap;
   }
-  .lock-btn {
-    display: inline-flex; align-items: center; gap: .45rem;
-    padding: .5rem .95rem; border: 1px solid var(--tina-border-strong);
-    border-radius: var(--tina-radius-pill); background: var(--tina-surface);
-    color: var(--tina-title); font: inherit; font-weight: 600; cursor: pointer;
+  .history-btn {
+    position: relative; display: grid; place-items: center;
+    width: 2.6rem; height: 2.6rem; padding: 0;
+    border: 1px solid var(--tina-border-strong); border-radius: 50%;
+    background: color-mix(in srgb, var(--tina-surface) 72%, transparent);
+    backdrop-filter: blur(14px) saturate(1.4);
+    color: var(--tina-pink-deep); cursor: pointer; box-shadow: var(--tina-shadow-card);
   }
-  .lock-btn:hover { border-color: var(--tina-pink); color: var(--tina-pink-deep); }
-  .lock-btn:focus-visible { outline: 2px solid var(--tina-pink); outline-offset: 2px; }
+  .history-btn:hover { border-color: var(--tina-pink); }
+  .history-btn:focus-visible { outline: 2px solid var(--tina-pink); outline-offset: 2px; }
+  .history-dot {
+    position: absolute; top: .42rem; right: .42rem;
+    width: .5rem; height: .5rem; border-radius: 50%;
+    background: var(--tina-pink-deep); border: 2px solid var(--tina-surface);
+  }
+  .lock-shortcut {
+    display: flex; align-items: center; justify-content: space-between; gap: .6rem;
+    padding: .35rem .7rem; border: 0; border-radius: var(--tina-radius-md);
+    background: transparent; color: var(--tina-text-muted);
+    font: inherit; font-size: .84rem; cursor: pointer; text-align: left;
+  }
+  .lock-shortcut:hover { background: var(--tina-surface-pink); color: var(--tina-pink-deep); }
+  .lock-shortcut:focus-visible { outline: 2px solid var(--tina-pink); outline-offset: 2px; }
+  .lock-shortcut .keys { display: inline-flex; gap: .25rem; }
+  .lock-shortcut kbd {
+    padding: .08rem .38rem; border: 1px solid var(--tina-border-strong);
+    border-bottom-width: 2px; border-radius: .35rem;
+    background: var(--tina-surface); color: var(--tina-text-muted);
+    font-family: var(--tina-font); font-size: .7rem; font-weight: 650;
+  }
+  .session-line {
+    display: inline-flex; align-items: center; gap: .5rem; margin: 0;
+    padding: .5rem 1rem; border: 1px solid var(--tina-border);
+    border-radius: var(--tina-radius-pill); background: var(--tina-surface-tint);
+    color: var(--tina-text-muted); font-size: .84rem; text-align: center;
+  }
+  .session-dot {
+    flex: none; width: .5rem; height: .5rem; border-radius: 50%;
+    background: var(--tina-pink-deep);
+  }
+  .session-pill {
+    align-self: center; display: inline-flex; align-items: center; gap: .55rem;
+    max-width: 100%; margin: .3rem 0 0; padding: .4rem 1rem .4rem .55rem;
+    border: 1px solid var(--tina-border-strong); border-radius: var(--tina-radius-pill);
+    background: var(--tina-surface); box-shadow: var(--tina-shadow-card);
+    color: var(--tina-text-muted); font-size: .84rem;
+  }
+  .session-pill img { width: 1.5rem; height: 1.5rem; object-fit: contain; }
+  .session-pill strong { color: var(--tina-title); }
+  .session-pill span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .archived-banner {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: .7rem; padding: .8rem 1rem; border: 1px solid var(--tina-border-strong);
+    border-radius: var(--tina-radius-lg); background: var(--tina-surface-tint);
+  }
+  .archived-banner p { margin: 0; color: var(--tina-text-muted); font-size: .88rem; }
+  .archived-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
+  .archived-actions button {
+    padding: .45rem .85rem; border-radius: var(--tina-radius-pill);
+    border: 1px solid var(--tina-border-strong); background: var(--tina-surface);
+    color: var(--tina-pink-deep); font: inherit; font-size: .82rem; font-weight: 650; cursor: pointer;
+  }
+  .archived-actions button.primary {
+    background: var(--tina-gradient-button); border-color: transparent;
+    color: var(--tina-text-on-pink);
+  }
+  .archived-actions button:disabled { opacity: .55; cursor: default; }
   .rename-form { display: flex; align-items: center; gap: .5rem; flex: 1; min-width: 0; }
   .rename-form input {
     flex: 1; min-width: 0; max-width: 26rem; padding: .5rem .7rem;
@@ -1328,8 +1838,6 @@
       border: 0; padding: 0; cursor: pointer;
       background: color-mix(in srgb, var(--tina-text) 28%, transparent);
     }
-    .version-pill, .lock-label { display: none; }
-    .lock-btn { padding: .55rem .7rem; }
     .topbar { padding: .7rem .9rem; }
     .chat-column { padding-inline: .9rem; }
     .home-inner { padding-inline: .9rem; }

@@ -274,3 +274,126 @@ async fn import_over_corrupt_destination_preserves_its_bytes() {
         .expect("bytes anteriores preservados");
     assert_eq!(std::fs::read(&preserved).unwrap(), garbage);
 }
+
+#[test]
+fn export_destination_adds_extension_and_never_overwrites() {
+    use crate::infra::backup::backup_export_destination;
+
+    let dir = temp_dir("destination");
+    // Sem extensão: ganha `.tina-backup`.
+    assert_eq!(
+        backup_export_destination(&dir.join("meu-backup")),
+        dir.join("meu-backup.tina-backup")
+    );
+    // Extensão presente (qualquer caixa): mantém.
+    assert_eq!(
+        backup_export_destination(&dir.join("meu-backup.TINA-BACKUP")),
+        dir.join("meu-backup.TINA-BACKUP")
+    );
+    // Destino ocupado: sufixo numerado, nunca sobrescreve.
+    std::fs::write(dir.join("meu-backup.tina-backup"), b"anterior").unwrap();
+    assert_eq!(
+        backup_export_destination(&dir.join("meu-backup.tina-backup")),
+        dir.join("meu-backup-2.tina-backup")
+    );
+    std::fs::write(dir.join("meu-backup-2.tina-backup"), b"anterior").unwrap();
+    assert_eq!(
+        backup_export_destination(&dir.join("meu-backup")),
+        dir.join("meu-backup-3.tina-backup")
+    );
+}
+
+/// Tela (#44): comandos do proprietário exigem sessão, senha errada na
+/// importação falha antes de fechar o banco e a importação certa
+/// substitui a instalação pedindo reinício. Só bancos descartáveis.
+#[tokio::test]
+async fn owner_backup_commands_require_session_and_import_with_restart() {
+    use crate::TinaApp;
+
+    let source_dir = temp_dir("owner-source");
+    let source = TinaApp::initialize_at(
+        &source_dir.join("tina.db"),
+        &format!("backup-owner-src-{}", Uuid::new_v4()),
+        "backup-owner-src",
+    )
+    .await
+    .unwrap();
+    let backup_path = source_dir.join("instalacao.tina-backup");
+
+    // Sem sessão do proprietário, nada exporta nem valida.
+    assert!(source
+        .owner_export_backup(&backup_path, SENHA_BACKUP)
+        .await
+        .is_err());
+    assert!(!backup_path.exists());
+    assert!(source
+        .owner_validate_backup(&backup_path, SENHA_BACKUP)
+        .await
+        .is_err());
+
+    source
+        .seed_owner_for_test("Proprietário", "UmaSenhaForteLocal-2026!")
+        .await
+        .unwrap();
+    // Sessão de teste sem cofre Windows, como nos testes do portão.
+    source.unlock_owner_for_test().unwrap();
+    let exported = source
+        .owner_export_backup(&backup_path, SENHA_BACKUP)
+        .await
+        .unwrap();
+    assert_eq!(exported.path, backup_path);
+    let manifest = source
+        .owner_validate_backup(&backup_path, SENHA_BACKUP)
+        .await
+        .unwrap();
+    assert_eq!(manifest.installation_id, exported.manifest.installation_id);
+
+    // Destino: outra instalação descartável, com sessão própria.
+    let target_dir = temp_dir("owner-target");
+    let target = TinaApp::initialize_at(
+        &target_dir.join("tina.db"),
+        &format!("backup-owner-dst-{}", Uuid::new_v4()),
+        "backup-owner-dst",
+    )
+    .await
+    .unwrap();
+    target
+        .seed_owner_for_test("Outro", "OutraSenhaForteLocal-2026!")
+        .await
+        .unwrap();
+    target.unlock_owner_for_test().unwrap();
+
+    // Confirmação errada e senha errada falham com o app vivo: o banco
+    // continua respondendo depois (exportar de novo funciona).
+    assert!(target
+        .owner_import_backup(&backup_path, SENHA_BACKUP, "sim")
+        .await
+        .is_err());
+    assert!(target
+        .owner_import_backup(&backup_path, "senha-errada-do-backup", IMPORT_CONFIRMATION)
+        .await
+        .is_err());
+    let still_alive = target_dir.join("ainda-vivo.tina-backup");
+    target
+        .owner_export_backup(&still_alive, SENHA_BACKUP)
+        .await
+        .unwrap();
+
+    // Importação certa: substitui, pede reinício e guarda o prévio.
+    let report = target
+        .owner_import_backup(&backup_path, SENHA_BACKUP, IMPORT_CONFIRMATION)
+        .await
+        .unwrap();
+    assert!(report.imported, "{}", report.message);
+    assert!(report.needs_restart);
+    assert!(report.pre_backup_db.is_some_and(|path| path.is_file()));
+    // O banco no destino agora é o da instalação de origem.
+    let names = company_names(&target_dir.join("tina.db")).await;
+    assert!(names.is_empty(), "origem sem empresas: {names:?}");
+    let reopened = Database::open(&target_dir.join("tina.db")).await.unwrap();
+    let installation: String = sqlx::query_scalar("SELECT id FROM installations LIMIT 1")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(installation, exported.manifest.installation_id);
+}

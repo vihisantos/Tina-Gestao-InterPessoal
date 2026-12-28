@@ -2,6 +2,7 @@
 
 pub mod agent_audit;
 pub mod auth;
+pub mod backup;
 pub mod capacity_report;
 pub mod company;
 pub mod delegation;
@@ -19,6 +20,7 @@ pub mod skills;
 
 pub use agent_audit::*;
 pub use auth::*;
+pub use backup::*;
 pub use capacity_report::*;
 pub use company::*;
 pub use delegation::*;

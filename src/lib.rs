@@ -61,6 +61,23 @@ pub struct PlanDecision {
     pub message: infra::chat::ChatMessage,
 }
 
+/// Relatório da importação de backup pela tela (#44). `needs_restart`
+/// indica que o banco foi fechado para a troca e a Tina precisa
+/// reiniciar para reabri-lo, tenha a importação concluído ou não.
+#[derive(Debug, Clone)]
+pub struct OwnerBackupImport {
+    /// A instalação do backup substituiu a atual.
+    pub imported: bool,
+    /// O banco foi fechado e o app precisa reiniciar.
+    pub needs_restart: bool,
+    /// Mensagem honesta do desfecho, pronta para a tela.
+    pub message: String,
+    /// Manifesto importado, quando a importação concluiu.
+    pub manifest: Option<infra::backup::BackupManifest>,
+    /// Backup prévio verificado do banco anterior, quando havia um.
+    pub pre_backup_db: Option<std::path::PathBuf>,
+}
+
 /// Estado inicial da Tina, compartilhado com os comandos Tauri via `State`.
 #[derive(Debug)]
 pub struct TinaApp {
@@ -443,6 +460,91 @@ impl TinaApp {
     /// Configuração carregada da instalação.
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    /// Exporta o backup completo cifrado da instalação (#44) para o
+    /// destino escolhido pelo proprietário. Exige sessão do
+    /// proprietário; o destino final nunca sobrescreve arquivo
+    /// existente (ver `infra::backup::backup_export_destination`).
+    pub async fn owner_export_backup(
+        &self,
+        destination: &std::path::Path,
+        password: &str,
+    ) -> Result<infra::backup::BackupExportOutcome> {
+        self.require_owner(Operation::Write)?;
+        let destination = infra::backup::backup_export_destination(destination);
+        infra::backup::export_backup(self.database.pool(), &self.config, &destination, password)
+            .await
+    }
+
+    /// Valida um arquivo de backup sem importar nada (#44): senha,
+    /// autenticidade, integridade e identidade. Devolve o manifesto
+    /// para a tela mostrar o que seria importado.
+    pub async fn owner_validate_backup(
+        &self,
+        path: &std::path::Path,
+        password: &str,
+    ) -> Result<infra::backup::BackupManifest> {
+        self.require_owner(Operation::Write)?;
+        infra::backup::validate_backup(path, password).await
+    }
+
+    /// Importa um backup completo substituindo esta instalação (#44).
+    ///
+    /// Confirmação digitada e validação completa acontecem **antes** de
+    /// fechar o banco: senha errada ou arquivo inválido falham com o
+    /// app vivo. Depois disso o pool é fechado (o núcleo exige o banco
+    /// do destino fechado) e qualquer desfecho exige reiniciar a Tina
+    /// para reabrir o banco — importado ou anterior, preservado pelo
+    /// rollback e pelo backup prévio do núcleo. Por isso o retorno
+    /// distingue erro pré-fechamento (`Err`, app continua) de relatório
+    /// pós-fechamento (`Ok` com `needs_restart`).
+    pub async fn owner_import_backup(
+        &self,
+        path: &std::path::Path,
+        password: &str,
+        confirmation: &str,
+    ) -> Result<OwnerBackupImport> {
+        self.require_owner(Operation::Write)?;
+        if confirmation.trim().to_uppercase() != infra::backup::IMPORT_CONFIRMATION {
+            return Err(TinaError::Validation(
+                "Digite IMPORTAR para confirmar a substituição da instalação atual.".into(),
+            ));
+        }
+        // Validação completa antes de tocar o banco aberto.
+        infra::backup::validate_backup(path, password).await?;
+        // Nenhuma geração de chat pode estar usando o banco na troca.
+        let _generation = self.chat_generation.try_lock().map_err(|_| {
+            TinaError::Validation(
+                "Há uma conversa em andamento. Espere ela terminar antes de importar o backup."
+                    .into(),
+            )
+        })?;
+        self.database.pool().close().await;
+        let target_dir = self.config.data_dir.clone();
+        match infra::backup::import_backup(path, password, &target_dir, confirmation).await {
+            Ok(outcome) => Ok(OwnerBackupImport {
+                imported: true,
+                needs_restart: true,
+                message: "Backup importado. Reinicie a Tina para entrar na instalação \
+                          restaurada, com a senha do proprietário dela."
+                    .into(),
+                manifest: Some(outcome.manifest),
+                pre_backup_db: outcome.pre_backup_db,
+            }),
+            Err(error) => Ok(OwnerBackupImport {
+                imported: false,
+                needs_restart: true,
+                message: format!(
+                    "A importação não foi concluída e nada foi declarado importado. \
+                     Reinicie a Tina para reabrir seus dados; o backup prévio da \
+                     instalação atual fica na pasta backups dos dados. {}",
+                    error.ipc_message("backup")
+                ),
+                manifest: None,
+                pre_backup_db: None,
+            }),
+        }
     }
 
     /// Abre acesso ao banco da instalaÃƒÂ§ÃƒÂ£o somente apÃƒÂ³s autorizaÃƒÂ§ÃƒÂ£o do

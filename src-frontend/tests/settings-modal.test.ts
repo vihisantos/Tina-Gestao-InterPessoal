@@ -64,6 +64,9 @@ describe('busca de seções', () => {
     expect(ids('chave')).toContain('nvidia');
     expect(ids('backup')).toEqual(['memoria']);
     expect(ids('ferramentas')).toEqual(['permissoes']);
+    // Diagnóstico se acha pelo nome novo, sem jargão antigo.
+    expect(ids('comunicação interna')).toEqual(['diagnostico']);
+    expect(ids('ponte')).toEqual([]);
   });
 
   it('busca sem resultado devolve lista vazia e grupo vazio some', () => {

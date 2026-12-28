@@ -1,26 +1,23 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { chatPendingSummary, pendingItems, type ChatPendingSummary } from '../chat/pending';
+  import {
+    chatPendingSummary,
+    pendingItems,
+    pendingTotal,
+    type ChatPendingSummary,
+    type PendingCategory
+  } from '../chat/pending';
 
-  type Filter = 'all' | 'supervision' | 'chat' | 'reviews' | 'memory';
+  type Filter = 'all' | PendingCategory;
   let summary = $state<ChatPendingSummary | null>(null);
   let loading = $state(true);
   let error = $state('');
   let filter = $state<Filter>('all');
   let request = 0;
 
-  const categories: Record<string, Filter> = {
-    executionReviewsPending: 'supervision',
-    employeesAwaitingApproval: 'supervision',
-    employeesSuspended: 'supervision',
-    chatProposalsPending: 'chat',
-    chatPlansAwaitingAuthorization: 'chat',
-    performanceDraftsPending: 'reviews',
-    memoryCandidatesPending: 'memory'
-  };
-
   let items = $derived(summary ? pendingItems(summary) : []);
-  let visibleItems = $derived(items.filter(item => filter === 'all' || categories[item.key] === filter));
+  let total = $derived(summary ? pendingTotal(summary) : 0);
+  let visibleItems = $derived(items.filter(item => filter === 'all' || item.category === filter));
   let visibleTotal = $derived(visibleItems.reduce((total, item) => total + item.count, 0));
 
   async function refresh() {
@@ -31,7 +28,7 @@
       const result = await chatPendingSummary();
       if (current === request) summary = result;
     } catch {
-      if (current === request) error = 'Não foi possível consultar as filas da instalação.';
+      if (current === request) error = 'Não foi possível consultar suas pendências.';
     } finally {
       if (current === request) loading = false;
     }
@@ -47,7 +44,10 @@
   <header>
     <div>
       <h1>Caixa de entrada</h1>
-      <p>Reúna o que depende de uma decisão sua. Os números vêm das filas reais da instalação.</p>
+      <p>
+        Tudo que depende de uma decisão sua, num lugar só. O número conta todas as filas
+        abaixo, incluindo propostas, planos e contratações que você decide no chat.
+      </p>
     </div>
     <button type="button" onclick={refresh} disabled={loading}>Atualizar</button>
   </header>
@@ -58,8 +58,8 @@
     {:else if error && !summary}
       <p role="alert">{error}</p>
     {:else if summary}
-      <strong>{summary.total}</strong>
-      <span>{summary.total === 1 ? 'pendência aguardando você' : 'pendências aguardando você'}</span>
+      <strong>{total}</strong>
+      <span>{total === 1 ? 'pendência aguardando você, somando todas as filas' : 'pendências aguardando você, somando todas as filas'}</span>
     {/if}
   </div>
 
@@ -67,7 +67,7 @@
     <select bind:value={filter}>
       <option value="all">Todas</option>
       <option value="supervision">Supervisão e aprovações</option>
-      <option value="chat">Propostas e planos do chat</option>
+      <option value="chat">Propostas, planos e contratações do chat</option>
       <option value="reviews">Avaliações profissionais</option>
       <option value="memory">Memórias</option>
     </select>
@@ -79,7 +79,11 @@
   {#if !loading && summary && visibleItems.length === 0}
     <p class="empty">{filter === 'all' ? 'Nenhuma pendência aguardando você agora.' : 'Nenhuma pendência nesta fila.'}</p>
   {:else if visibleItems.length > 0}
-    <p class="count">{visibleTotal} {visibleTotal === 1 ? 'item' : 'itens'} nesta visão</p>
+    <p class="count">
+      {visibleTotal} {visibleTotal === 1 ? 'item' : 'itens'} nesta visão{filter === 'all'
+        ? ''
+        : `, de ${total} no total`}
+    </p>
     <ul>
       {#each visibleItems as item (item.key)}
         <li>
@@ -97,7 +101,7 @@
     </ul>
   {/if}
 
-  <p class="privacy">Esta primeira etapa exibe apenas contagens agregadas e destinos autorizados. O conteúdo de revisões, propostas e memórias continua nas telas de origem; nenhum item, leitura ou alerta individual é inventado.</p>
+  <p class="privacy">Aqui você vê só quantos itens esperam em cada fila e onde decidir. O conteúdo de cada revisão, proposta e memória continua na tela de origem.</p>
 </section>
 
 <style>

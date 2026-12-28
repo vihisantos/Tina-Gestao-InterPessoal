@@ -422,31 +422,40 @@
           </div>
         {:else if section === 'diagnostico'}
           <div class="diag-grid">
-            <Card title="Ambiente desktop">
-              {#snippet badge()}<Badge tone="ok">Tauri 2</Badge>{/snippet}
-              <p class="value">{info ? info.message : 'Lendo estado local…'}</p>
+            <Card title="O app neste computador">
+              {#snippet badge()}
+                <Badge tone={readyEvent ? 'ok' : 'default'}>
+                  {readyEvent ? 'aberto' : 'abrindo'}
+                </Badge>
+              {/snippet}
+              <p class="value">{info ? info.message : 'Lendo o estado do app…'}</p>
               <p class="detail">
-                Evento <code>tina://ready</code>
-                <strong class:ok-text={readyEvent}>{readyEvent ? 'recebido' : 'aguardando'}</strong>
+                {readyEvent
+                  ? 'A tela já abriu por completo.'
+                  : 'A tela ainda está abrindo, aguarde um instante.'}
               </p>
             </Card>
             <Card title="Banco local">
               {#snippet badge()}
                 <Badge tone={info?.databaseReady ? 'ok' : 'default'}>
-                  {info?.databaseReady ? 'pronto' : '…'}
+                  {info?.databaseReady ? 'pronto' : 'verificando'}
                 </Badge>
               {/snippet}
-              <p class="value path">{info?.databasePath ?? 'Localizando %APPDATA%\\tina\\tina.db…'}</p>
-              <p class="detail">SQLite criado e migrado na inicialização, sem serviço externo.</p>
+              <p class="value path">{info?.databasePath ?? 'Localizando seus dados neste computador…'}</p>
+              <p class="detail">Seus dados ficam neste computador, sem serviço externo.</p>
             </Card>
             <Card title="Comunicação interna">
               {#snippet badge()}
                 <Badge tone={pingResult === 'pong' ? 'ok' : 'default'}>
-                  {pingResult === 'pong' ? 'ativa' : 'testar'}
+                  {pingResult === 'pong' ? 'funcionando' : pingResult ? 'atenção' : 'testar'}
                 </Badge>
               {/snippet}
               <p class="value">
-                {pingResult ? `invoke('ping') → ${pingResult}` : 'Nenhum teste enviado ainda.'}
+                {pingResult === 'pong'
+                  ? 'A tela e o restante do app estão se falando.'
+                  : pingResult
+                    ? `O teste respondeu algo inesperado: ${pingResult}`
+                    : 'Nenhum teste feito ainda.'}
               </p>
               <Button onclick={onCheckBridge}>Verificar comunicação</Button>
             </Card>
@@ -458,8 +467,8 @@
               <div>
                 <h4>Tina · Gestão Interpessoal</h4>
                 <p class="detail">
-                  Versão {info?.version ?? '…'}, rodando neste computador. A Tina é local-first:
-                  seus dados ficam neste PC, sem serviço externo obrigatório.
+                  Versão {info?.version ?? '…'}, rodando neste computador. Seus dados ficam
+                  neste PC, sem serviço externo obrigatório.
                 </p>
               </div>
             </div>
@@ -659,8 +668,6 @@
     font-family: var(--tina-font-mono); font-size: 0.82rem;
     word-break: break-all; color: var(--tina-text-pink);
   }
-  .ok-text { color: var(--tina-pink-deep); }
-  code { font-family: var(--tina-font-mono); font-size: 0.85em; }
 
   .rows { margin: 0; display: flex; flex-direction: column; }
   .row {

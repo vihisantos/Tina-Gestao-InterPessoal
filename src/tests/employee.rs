@@ -1725,3 +1725,110 @@ async fn test_employee_create_rejects_supervisor_with_inactive_position() {
 
     cleanup_test_db(&path);
 }
+
+/// M1 da auditoria da PR #209: cargo de destino inexistente com
+/// superior válido informado falha como cargo inválido (integridade
+/// referencial), sem ser mascarado como superior indisponível, e
+/// nada é gravado.
+#[tokio::test]
+async fn test_employee_create_invalid_position_with_supervisor_not_masked() {
+    let (db, path) = setup_test_db("employee_create_invalid_position_supervisor").await;
+    let (_inst_id, company_id, _dept_id, position_id) = setup_organization(&db).await;
+
+    let employee_repo = EmployeeRepository::new(db.pool());
+    let supervisor = employee_repo
+        .create(&position_id, "Superior M1", None, None)
+        .await
+        .expect("Failed to create supervisor");
+
+    let error = employee_repo
+        .create(
+            "cargo-inexistente-m1",
+            "Rejeitado M1",
+            None,
+            Some(&supervisor.id),
+        )
+        .await
+        .expect_err("Nonexistent destination position must be rejected on create");
+    assert!(
+        !error.to_string().contains("superior não encontrado"),
+        "destination position error must not be masked as supervisor error: {error}"
+    );
+
+    let employees = employee_repo
+        .list_by_company(&company_id, true)
+        .await
+        .expect("Failed to list employees");
+    assert_eq!(employees.len(), 1);
+    assert!(employees.iter().all(|e| e.name != "Rejeitado M1"));
+
+    cleanup_test_db(&path);
+}
+
+/// C2 da #169 no nível do repositório: empresa inativa congela a
+/// reativação e a edição com o mesmo erro, sem alterar nada; com a
+/// empresa ativa de novo, as duas voltam a funcionar. Mesma
+/// semântica dos caminhos do proprietário (PR #185).
+#[tokio::test]
+async fn test_employee_reactivate_and_update_info_frozen_in_inactive_company() {
+    use crate::core::employee::EmployeeStatus;
+
+    let (db, path) = setup_test_db("employee_c2_inactive_company").await;
+    let (_inst_id, company_id, _dept_id, position_id) = setup_organization(&db).await;
+
+    let employee_repo = EmployeeRepository::new(db.pool());
+    let employee = employee_repo
+        .create(&position_id, "Funcionário C2", None, None)
+        .await
+        .expect("Failed to create employee");
+    employee_repo
+        .deactivate(&employee.id, &company_id)
+        .await
+        .expect("Failed to deactivate employee");
+
+    sqlx::query("UPDATE companies SET status = 'inactive' WHERE id = ?")
+        .bind(&company_id)
+        .execute(db.pool())
+        .await
+        .expect("Failed to deactivate company");
+
+    let reactivate_error = employee_repo
+        .reactivate(&employee.id, &company_id)
+        .await
+        .expect_err("Reactivate in inactive company must be rejected");
+    let update_error = employee_repo
+        .update_info(&employee.id, &company_id, "Editado C2", None)
+        .await
+        .expect_err("Update info in inactive company must be rejected");
+    assert_eq!(reactivate_error.to_string(), update_error.to_string());
+
+    let found = employee_repo
+        .find_by_id(&employee.id)
+        .await
+        .expect("Failed to find employee");
+    assert_eq!(found.status, EmployeeStatus::Inactive);
+    assert_eq!(found.name, "Funcionário C2");
+
+    sqlx::query("UPDATE companies SET status = 'active' WHERE id = ?")
+        .bind(&company_id)
+        .execute(db.pool())
+        .await
+        .expect("Failed to reactivate company");
+
+    employee_repo
+        .reactivate(&employee.id, &company_id)
+        .await
+        .expect("Reactivate must work again in active company");
+    employee_repo
+        .update_info(&employee.id, &company_id, "Editado C2", None)
+        .await
+        .expect("Update info must work again in active company");
+    let found = employee_repo
+        .find_by_id(&employee.id)
+        .await
+        .expect("Failed to find employee after writes");
+    assert_eq!(found.status, EmployeeStatus::Active);
+    assert_eq!(found.name, "Editado C2");
+
+    cleanup_test_db(&path);
+}

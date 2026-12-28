@@ -187,6 +187,16 @@ Relações existentes permanecem visíveis nas consultas com
 Reativação restaura a participação com a relação preservada. Reorganizações
 devem ser explícitas, por uma nova chamada validada de alteração de superior.
 
+Empresa inativa congela as escritas de funcionário, inclusive a
+reativação e a edição de nome/responsabilidades, com a mesma
+semântica nos caminhos do proprietário e no repositório (C2 da
+#169); o erro é o mesmo de funcionário não encontrado ou fora da
+empresa, sem revelar o estado da empresa. Para escrever de novo, a
+empresa precisa voltar a ficar ativa antes. Na criação pelo
+repositório, cargo de destino inexistente falha como cargo
+inválido mesmo com superior informado, sem ser mascarado como
+superior indisponível.
+
 #### 2.8.6 Autor da operação — limitação conhecida
 
 A instalação é local e de usuário único, sem autenticação por operação. Por

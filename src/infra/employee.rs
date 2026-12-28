@@ -132,7 +132,11 @@ impl<'a> EmployeeRepository<'a> {
     /// novo funcionário (C1 da #169, mesma regra da criação pelo
     /// proprietário e da troca de superior); caso contrário a criação
     /// é rejeitada sem gravar nada. O cargo do próprio funcionário
-    /// não é validado aqui, como já era neste nível do repositório.
+    /// não é validado aqui, como já era neste nível do repositório;
+    /// cargo de destino inexistente continua falhando no INSERT
+    /// (integridade referencial), mesmo com superior informado, em
+    /// vez de ser mascarado como superior indisponível (M1 da
+    /// auditoria da PR #209).
     ///
     /// # Retorno
     /// O funcionário criado com ID gerado automaticamente
@@ -148,7 +152,18 @@ impl<'a> EmployeeRepository<'a> {
         // A criação e o eventual evento inicial de hierarquia são atômicos.
         let mut tx = self.pool.begin().await?;
 
-        if let Some(supervisor_id) = supervisor_id {
+        // Cargo de destino inexistente não é erro de superior: sem
+        // ele, a validação abaixo contaria zero e mascararia a falha
+        // referencial do INSERT como SupervisorUnavailable. Nesse
+        // caso pula a validação e deixa o INSERT falhar como já
+        // falhava sem superior informado.
+        let position_exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM positions WHERE id = ?")
+                .bind(position_id)
+                .fetch_one(&mut *tx)
+                .await?;
+
+        if let Some(supervisor_id) = supervisor_id.filter(|_| position_exists > 0) {
             let supervisor_ok: i64 = sqlx::query_scalar(
                 r#"
                 SELECT COUNT(*)
@@ -405,7 +420,25 @@ impl<'a> EmployeeRepository<'a> {
         Ok(count > 0)
     }
 
-    /// Atualiza nome e responsabilidades do funcionário (apenas se ativo e pertencer à empresa)
+    /// Empresa ativa é pré-condição das escritas de funcionário
+    /// neste nível do repositório (C2 da #169, mesma semântica dos
+    /// caminhos do proprietário): empresa inativa congela tanto a
+    /// edição quanto a reativação. Para escrever de novo, a empresa
+    /// precisa voltar a ficar ativa antes.
+    async fn company_is_active(&self, company_id: &str) -> Result<bool> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM companies WHERE id = ? AND status = 'active'")
+                .bind(company_id)
+                .fetch_one(self.pool)
+                .await?;
+
+        Ok(count > 0)
+    }
+
+    /// Atualiza nome e responsabilidades do funcionário (apenas se
+    /// pertencer à empresa e a empresa estiver ativa, C2 da #169;
+    /// empresa inativa devolve o mesmo erro de não pertencimento,
+    /// sem revelar o estado da empresa)
     pub async fn update_info(
         &self,
         employee_id: &str,
@@ -413,8 +446,10 @@ impl<'a> EmployeeRepository<'a> {
         name: &str,
         responsibilities: Option<&str>,
     ) -> Result<()> {
-        // Verificar pertencimento à empresa antes de atualizar
-        if !self.belongs_to_company(employee_id, company_id).await? {
+        // Verificar pertencimento à empresa ativa antes de atualizar
+        if !self.belongs_to_company(employee_id, company_id).await?
+            || !self.company_is_active(company_id).await?
+        {
             return Err(TinaError::Other(
                 "Employee not found or doesn't belong to company".to_string(),
             )
@@ -542,10 +577,14 @@ impl<'a> EmployeeRepository<'a> {
         Ok(())
     }
 
-    /// Reativar funcionário previamente desativado
+    /// Reativar funcionário previamente desativado (empresa inativa
+    /// congela a reativação igual à edição, C2 da #169, com o mesmo
+    /// erro de não pertencimento, sem revelar o estado da empresa)
     pub async fn reactivate(&self, employee_id: &str, company_id: &str) -> Result<()> {
-        // Verificar pertencimento à empresa
-        if !self.belongs_to_company(employee_id, company_id).await? {
+        // Verificar pertencimento à empresa ativa
+        if !self.belongs_to_company(employee_id, company_id).await?
+            || !self.company_is_active(company_id).await?
+        {
             return Err(TinaError::Other(
                 "Employee not found or doesn't belong to company".to_string(),
             )

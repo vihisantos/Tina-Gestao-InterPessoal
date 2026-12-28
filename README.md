@@ -226,7 +226,7 @@ As versões exatas das dependências são controladas pelos manifests e arquivos
 - **Visual Studio Build Tools** com as ferramentas de C++ necessárias para compilar dependências Rust no Windows.
 - **WebView2 Runtime**, normalmente já presente em versões atuais do Windows.
 
-Para funcionalidades de inferência via NVIDIA NIM, também será necessária a credencial correspondente, configurada localmente e nunca versionada.
+Para funcionalidades de inferência via NVIDIA NIM, também será necessária a credencial correspondente, configurada localmente e nunca versionada. Dentro do app, ela fica em **Ajustes → Chave da NVIDIA**: a tela mostra se já existe chave salva, sem revelar o valor, e permite colar ou trocar a chave, salvar no cofre do Windows, testar a conexão com a NVIDIA e remover a chave.
 
 ---
 

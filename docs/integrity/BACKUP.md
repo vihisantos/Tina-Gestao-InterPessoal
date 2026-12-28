@@ -1,9 +1,9 @@
 # Backup completo da instalação (issue #44)
 
-Núcleo backend do backup completo: exportar a instalação inteira, validar um
-arquivo de backup e importar substituindo a instalação de destino. A tela em
-Ajustes > Memória e dados vem depois, sobre este núcleo
-(`src/infra/backup.rs`). Sem migration nova.
+Backup completo da instalação: exportar a instalação inteira, validar um
+arquivo de backup e importar substituindo a instalação de destino, com tela
+em Ajustes > Memória e dados sobre o núcleo (`src/infra/backup.rs`).
+Sem migration nova.
 
 ## Formato (versão 1)
 
@@ -103,13 +103,36 @@ que seria importado.
    configuração passam a ser os do destino.
 
 Quem chama deve garantir que o app não está com o banco do destino aberto
-durante a importação — a tela futura fecha o acesso antes de chamar o núcleo.
-Importar a mesma instalação em dois PCs ao mesmo tempo continua sendo
-responsabilidade do proprietário: as duas cópias divergem a partir daí.
+durante a importação — a tela fecha o acesso antes de chamar o núcleo (ver
+"Tela" abaixo). Importar a mesma instalação em dois PCs ao mesmo tempo
+continua sendo responsabilidade do proprietário: as duas cópias divergem a
+partir daí.
+
+## Tela (Ajustes > Memória e dados)
+
+`BackupSettings.svelte` sobre comandos IPC em
+`src-tauri/src/commands/backup.rs`, todos exigindo sessão do proprietário e
+com erros humanizados sem detalhe interno:
+
+- **Exportar**: diálogo nativo de salvar (`tauri-plugin-dialog` usado só
+  pelo lado Rust, sem dependência JS nem capability nova; versão fixada na
+  última compatível com o tauri do `Cargo.lock`), senha do backup com
+  confirmação e aviso de que ela não tem recuperação. Destino ocupado nunca
+  é sobrescrito: o nome ganha sufixo numerado e a tela mostra o caminho
+  final real, tamanho e resumo do manifesto.
+- **Importar**: diálogo nativo de abrir, senha e botão **Verificar backup**
+  (validação completa sem tocar a instalação, mostrando data, itens,
+  tamanhos e segredos excluídos). Só depois aparece o campo de confirmação
+  digitada `IMPORTAR` e o botão de substituir.
+- **Fechamento e reinício**: confirmação e validação acontecem antes de
+  fechar o banco, então senha errada falha com o app vivo. Na troca, o pool
+  é fechado (com recusa se houver conversa em andamento) e qualquer
+  desfecho pede reinício pela própria tela, para reabrir o banco importado
+  ou o anterior preservado. Após importar, a entrada é com a senha do
+  proprietário da instalação restaurada e a chave NVIDIA é colada de novo.
 
 ## Limites honestos desta entrega
 
-- Sem tela ainda (Ajustes > Memória e dados depois do modal de Ajustes).
 - Sem recorrência/agendamento de backup e sem nuvem.
 - Arquivo limitado a 2 GiB na leitura; conteúdo é processado em memória.
 - Banco SQLite em repouso continua sem cifra própria (decisão separada);
@@ -118,8 +141,10 @@ responsabilidade do proprietário: as duas cópias divergem a partir daí.
   e o instalador (#187); aqui os testes rodam só em bancos descartáveis.
 - A validação grava o banco candidato em staging no diretório temporário
   do sistema e o remove ao fim; um crash no meio pode deixar essa cópia em
-  texto puro fora do diretório de dados (mover para dentro dele é
-  follow-up, junto da tela que conhece o diretório de destino).
+  texto puro fora do diretório de dados (mover para dentro dele segue
+  follow-up).
+- A importação pela tela fecha o banco e exige reinício; se o proprietário
+  não reiniciar, o app fica sem banco até fechar e reabrir.
 - `installations.root_path` dentro do banco mantém o caminho da máquina de
   origem após importar (a configuração é reescrita para o destino, o banco
   não); hoje é só exibição, sem uso funcional.

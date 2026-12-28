@@ -152,6 +152,52 @@ fn validation(message: impl Into<String>) -> TinaError {
     TinaError::Validation(message.into())
 }
 
+/// Extensão dos arquivos de backup completo.
+pub const BACKUP_EXTENSION: &str = "tina-backup";
+
+/// Destino final da exportação a partir do caminho escolhido na tela:
+/// garante a extensão `.tina-backup` e nunca sobrescreve arquivo
+/// existente (o diálogo de salvar do Windows confirma sobrescrita, mas
+/// o núcleo recusa destino ocupado; aqui o nome ganha sufixo `-2`,
+/// `-3`… e a tela mostra o caminho final real).
+pub fn backup_export_destination(requested: &Path) -> PathBuf {
+    let with_extension = if requested
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(BACKUP_EXTENSION))
+    {
+        requested.to_path_buf()
+    } else {
+        let mut name = requested.as_os_str().to_os_string();
+        name.push(format!(".{BACKUP_EXTENSION}"));
+        PathBuf::from(name)
+    };
+    if !with_extension.exists() {
+        return with_extension;
+    }
+    let parent = with_extension.parent().map(Path::to_path_buf);
+    let stem = with_extension
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tina-backup".to_string());
+    for suffix in 2..=999 {
+        let candidate_name = format!("{stem}-{suffix}.{BACKUP_EXTENSION}");
+        let candidate = match &parent {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(candidate_name),
+            _ => PathBuf::from(candidate_name),
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    // 998 nomes ocupados: nome único improvável de colidir; se colidir,
+    // o núcleo recusa sem sobrescrever, como sempre.
+    let fallback = format!("{stem}-{}.{BACKUP_EXTENSION}", uuid::Uuid::new_v4());
+    match &parent {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(fallback),
+        _ => PathBuf::from(fallback),
+    }
+}
+
 fn validate_backup_password(password: &str) -> Result<()> {
     let count = password.chars().count();
     if !(12..=256).contains(&count) {

@@ -11,6 +11,12 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+# Diálogo nativo de arquivo para exportar/importar backup (#44), usado
+# só pelo lado Rust nos comandos de backup: sem dependência JS e sem
+# capability nova, a tela nunca invoca o plugin diretamente. Versão
+# fixada na última compatível com o tauri 2.12 do Cargo.lock (a 2.9
+# exigiria subir a pilha Tauri inteira junto).
+tauri-plugin-dialog = "=2.7.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tina = { path = ".." }

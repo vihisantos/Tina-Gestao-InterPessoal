@@ -634,6 +634,7 @@ mod chat_run_tests {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let tina_app = tauri::async_runtime::block_on(TinaApp::initialize())
                 .map_err(|error| error.to_string())?;
@@ -792,7 +793,13 @@ fn main() {
             commands::list_company_delegations,
             commands::transition_delegation,
             commands::route_demand,
-            commands::supervision_central_metrics
+            commands::supervision_central_metrics,
+            commands::backup_pick_export_path,
+            commands::backup_pick_import_path,
+            commands::backup_export,
+            commands::backup_validate,
+            commands::backup_import,
+            commands::backup_restart_app
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar a aplicação desktop Tina");

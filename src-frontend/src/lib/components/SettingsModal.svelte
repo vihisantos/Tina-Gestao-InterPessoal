@@ -9,6 +9,7 @@
   import Badge from './Badge.svelte';
   import Button from './Button.svelte';
   import Card from './Card.svelte';
+  import BackupSettings from './BackupSettings.svelte';
   import OwnerSettings from './OwnerSettings.svelte';
   import type { OwnerStatus } from '$lib/owner-gate';
   import {
@@ -383,16 +384,7 @@
               </div>
               <Badge tone="ok">Automático no reset</Badge>
             </div>
-            <div class="link-row">
-              <div>
-                <p class="link-title">Exportar tudo</p>
-                <p class="row-note">
-                  Ainda não existe um botão pra exportar ou importar a instalação inteira.
-                  Quando existir, ele mora aqui.
-                </p>
-              </div>
-              <Badge>Ainda não disponível</Badge>
-            </div>
+            <BackupSettings />
           </div>
         {:else if section === 'aparencia'}
           <div class="glass-card">

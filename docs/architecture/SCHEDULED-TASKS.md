@@ -32,8 +32,11 @@ Na tela "Tarefas programadas":
 6. "Verificar vencidas agora" força a verificação e o disparo das
    ocorrências vencidas. Com o app aberto e a sessão desbloqueada, a
    verificação também roda sozinha a cada minuto em qualquer tela
-   (tick global). O "Histórico de execuções" lista cada ocorrência
-   com horário previsto, estado e motivo/resumo quando houver.
+   (tick global). Se já houver uma verificação em andamento, o botão
+   avisa isso na tela em vez de dizer que nada venceu — a verificação
+   em curso cobre as vencidas, sem disparar em dobro. O "Histórico
+   de execuções" lista cada ocorrência com horário previsto, estado
+   e motivo/resumo quando houver.
 
 Somente o proprietário, com a sessão desbloqueada, cria, pausa,
 retoma, remove e verifica tarefas. Tarefa programada não herda
@@ -87,7 +90,11 @@ vale para ocorrência não reivindicada e para `queued`/`deferred`:
    instrução abre uma conversa nomeada "Tarefa programada: …" no chat
    principal; se o modelo pedir ferramenta, vira proposta/plano
    aguardando aprovação do proprietário, como numa conversa manual.
-   Tarefa programada **não amplia autonomia**.
+   Tarefa programada **não amplia autonomia**. Se outra conversa da
+   Tina estiver em andamento, nenhuma conversa nova é criada: a
+   ocorrência volta para a fila e, quando disparar, conversa e
+   instrução nascem juntas, uma única vez. Se ela virar `skipped`
+   sem executar, não resta conversa vazia no histórico.
 4. **Desfecho no histórico**: `completed` com resumo de onde o
    resultado ficou, ou `failed` com motivo sanitizado. Se outra
    conversa estiver em andamento (a geração é uma por vez), a
@@ -101,7 +108,8 @@ a mesma sessão do uso manual. Bloquear a sessão no meio de um disparo
 já começado não o cancela (como numa conversa manual em andamento);
 só as verificações seguintes deixam de disparar. Verificações
 simultâneas (tick global e botão manual) nunca rodam ao mesmo tempo:
-a segunda retorna sem despachar, porque a primeira já cobre as
+a segunda retorna sem despachar, marcada como "já em andamento"
+para a tela avisar o proprietário, porque a primeira já cobre as
 vencidas — assim nenhuma verificação marca como interrompida uma
 execução longa ainda em andamento da outra.
 

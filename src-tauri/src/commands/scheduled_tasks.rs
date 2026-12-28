@@ -232,6 +232,10 @@ pub struct DispatchDueDto {
     skipped: Vec<ScheduledTaskRunDto>,
     dispatched: Vec<ScheduledTaskRunDto>,
     deferred: Vec<ScheduledTaskRunDto>,
+    /// `true` quando outra verificação já estava em andamento e
+    /// esta chamada não verificou nada (sem disparo em dobro). A
+    /// tela avisa o proprietário em vez de dizer que nada venceu.
+    already_running: bool,
 }
 
 impl From<DispatchOutcome> for DispatchDueDto {
@@ -241,6 +245,7 @@ impl From<DispatchOutcome> for DispatchDueDto {
             skipped: outcome.skipped.into_iter().map(Into::into).collect(),
             dispatched: outcome.dispatched.into_iter().map(Into::into).collect(),
             deferred: outcome.deferred.into_iter().map(Into::into).collect(),
+            already_running: outcome.already_running,
         }
     }
 }

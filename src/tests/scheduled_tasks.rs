@@ -707,18 +707,20 @@ async fn tina_ocupada_nao_duplica_conversa_nem_mensagem() {
         );
     }
     let sessions = app.owner_list_chats().await.unwrap();
-    assert_eq!(sessions.len(), 1, "três ticks ocupados, uma conversa só");
-    assert_eq!(sessions[0].title, "Tarefa programada: Resumo programado");
-    let messages = app.owner_chat_messages(&sessions[0].id).await.unwrap();
-    assert!(messages.is_empty(), "ocupado não anexa a instrução");
+    assert!(
+        sessions.is_empty(),
+        "ocupado não cria conversa nenhuma (m1: sem conversa vazia órfã)"
+    );
     drop(guard);
-    // Liberado o cadeado, a instrução entra uma única vez na mesma
-    // conversa. A geração em si falha neste ambiente sem chave/cofre,
-    // mas repetir a tentativa não duplica sessão nem mensagem.
+    // Liberado o cadeado, conversa e instrução nascem juntas, uma
+    // única vez. A geração em si falha neste ambiente sem
+    // chave/cofre, mas repetir a tentativa não duplica sessão nem
+    // mensagem.
     let _ = app.execute_scheduled_job(&job).await;
     let _ = app.execute_scheduled_job(&job).await;
     let sessions = app.owner_list_chats().await.unwrap();
     assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].title, "Tarefa programada: Resumo programado");
     let messages = app.owner_chat_messages(&sessions[0].id).await.unwrap();
     assert_eq!(messages.len(), 1, "instrução registrada uma única vez");
     assert!(messages[0].content.contains("Resumir as pendências."));
@@ -946,6 +948,10 @@ async fn verificacoes_concorrentes_nao_marcam_failed_execucao_longa() {
         )
         .await
         .unwrap();
+    assert!(
+        second.already_running,
+        "m2: segunda verificação avisa que já há uma em andamento"
+    );
     assert!(second.claimed.is_empty());
     assert!(second.skipped.is_empty());
     assert!(
@@ -960,6 +966,7 @@ async fn verificacoes_concorrentes_nao_marcam_failed_execucao_longa() {
     assert_eq!(status, "running", "execução longa segue viva");
     release.notify_one();
     let first = first.await.unwrap().unwrap();
+    assert!(!first.already_running, "a primeira é quem verifica");
     assert_eq!(first.dispatched.len(), 1);
     assert_eq!(first.dispatched[0].status, "completed");
     assert_eq!(
@@ -972,5 +979,88 @@ async fn verificacoes_concorrentes_nao_marcam_failed_execucao_longa() {
         .await
         .unwrap();
     assert_eq!(status, "completed", "completed real preservado");
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn tina_ocupada_depois_skipped_sem_conversa_vazia_orfa() {
+    // m1 da reauditoria da PR #224: tentativa com a Tina ocupada não
+    // cria conversa; se a ocorrência depois virar `skipped` por
+    // idade, não resta conversa vazia órfã no histórico. Cobre
+    // também a conversa vazia determinística que uma versão anterior
+    // já tenha criado: ao virar `skipped`, só ela (vazia) é removida.
+    let (app, path, _installation, _employee) =
+        app_with_employee("dispatch-tina-busy-skipped").await;
+    let pool = app
+        .owner_database(crate::core::authorization::Operation::Write)
+        .unwrap()
+        .pool()
+        .clone();
+    due_once_task(&app, None).await;
+    // Conversa ativa do proprietário: tentativa ocupada não pode
+    // arquivá-la nem criar outra.
+    let manual = app.owner_create_chat("Conversa manual").await.unwrap();
+    // Outra geração em andamento segura o cadeado do chat; o caminho
+    // real de disparo adia a ocorrência sem criar conversa.
+    let guard = app.chat_generation.lock().await;
+    let first = app
+        .owner_dispatch_due_scheduled_tasks(|_| {})
+        .await
+        .unwrap();
+    assert_eq!(first.deferred.len(), 1, "ocupado volta para a fila");
+    assert_eq!(first.deferred[0].status, "queued");
+    let sessions = app.owner_list_chats().await.unwrap();
+    assert_eq!(sessions.len(), 1, "nenhuma conversa nova nasceu");
+    assert_eq!(sessions[0].id, manual.id);
+    assert!(sessions[0].archived_at.is_none(), "ativa não arquivou");
+    drop(guard);
+    // Legado: conversa vazia determinística já existente (tentativa
+    // ocupada de versão anterior), arquivada como ficaria.
+    let run_id = first.deferred[0].id.clone();
+    let legacy_id = crate::scheduled_message_id(&run_id, "session");
+    sqlx::query(
+        "INSERT INTO chat_sessions(id, installation_id, title, archived_at) \
+         SELECT ?, installation_id, 'Tarefa programada: Resumo programado', \
+                datetime('now') FROM scheduled_task_runs WHERE id = ?",
+    )
+    .bind(&legacy_id)
+    .bind(&run_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A ocorrência envelhece além da tolerância e vira `skipped`.
+    let stale =
+        (Utc::now() - Duration::minutes(31)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    sqlx::query("UPDATE scheduled_task_runs SET scheduled_for = ? WHERE status = 'queued'")
+        .bind(&stale)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let outcome = app
+        .owner_dispatch_due_scheduled_tasks(|_| panic!("indicador não pode nascer sem execução"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.dispatched.len(), 1);
+    assert_eq!(outcome.dispatched[0].status, "skipped");
+    assert!(outcome.dispatched[0]
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("tolerância de 30 minutos"));
+    // Sem conversa vazia órfã: só a manual, intacta e ativa.
+    let sessions = app.owner_list_chats().await.unwrap();
+    assert_eq!(sessions.len(), 1, "conversa vazia legada removida");
+    assert_eq!(sessions[0].id, manual.id);
+    assert!(sessions[0].archived_at.is_none());
+    let empty: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_sessions s \
+         WHERE NOT EXISTS (SELECT 1 FROM chat_messages m \
+                           WHERE m.session_id = s.id \
+                             AND m.installation_id = s.installation_id)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(empty, 1, "só a manual (ainda sem mensagem) resta");
     cleanup(&path);
 }

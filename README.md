@@ -145,7 +145,7 @@ Issues abertas representam trabalho pendente ou evolução planejada; não são 
 
 - O fluxo de desenvolvimento está documentado por `npm install` e `npm run dev`.
 - A CI do repositório executa validações de governança, formatação Rust, compilação/testes Rust no Windows e verificações/build/testes do frontend.
-- A configuração versionada em `src-tauri/tauri.conf.json` mantém `bundle.active: false`. Portanto, **não há evidência nesta revisão de um instalador Windows de distribuição pronto**.
+- O bundle NSIS está ativo e o workflow `instalador-windows` gera o instalador como artifact da execução, com checksum SHA256 (ver [docs/INSTALACAO-WINDOWS.md](docs/INSTALACAO-WINDOWS.md)). Isso **não é distribuição pronta**: falta validar instalação limpa e upgrade em Windows real, e o instalador ainda não é assinado (o Windows alerta no SmartScreen).
 - A execução da Tina e de seus agentes é local-first: depende do computador e dos serviços locais necessários estarem ativos. A Tina Cloud da issue [#154](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/154) é uma iniciativa futura, não infraestrutura operacional disponível.
 - A dívida de compatibilidade da migration inicial descrita em [AGENTS.md](AGENTS.md) precisa de estratégia segura antes de distribuir atualizações a instalações com bancos legados.
 

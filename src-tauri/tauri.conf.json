@@ -28,10 +28,9 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
     "targets": [
-      "nsis",
-      "msi"
+      "nsis"
     ],
     "category": "Business",
     "shortDescription": "Agência de gestão interpessoal local-first para Windows.",

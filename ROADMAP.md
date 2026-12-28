@@ -59,7 +59,7 @@ O plano operacional detalhado e o checklist de execução estão em [docs/PLANO-
 
 ### Bloqueadores conhecidos para distribuição
 
-- `src-tauri/tauri.conf.json` declara `bundle.active: false`; portanto, a configuração atual não produz um instalador distribuível.
+- O bundle NSIS está ativo e gera instalador como artifact de CI com checksum, mas ainda sem assinatura, sem publicador definido e sem validação em Windows limpo; portanto, ainda não há instalador distribuível publicado.
 - [AGENTS.md](AGENTS.md) registra divergência histórica de checksum na migration inicial. É necessário desenhar e testar uma estratégia forward-only, com backup e decisão explícita; não editar migration publicada nem apagar/recriar banco.
 - Testes de CI não substituem teste manual de instalação limpa, configuração de credenciais NVIDIA, primeira execução, reinício, atualização e recuperação.
 - Não há evidência documental nesta revisão de um instalador publicado em GitHub Releases.

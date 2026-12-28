@@ -17,6 +17,7 @@ pub mod performance;
 pub mod position;
 pub mod prontuario;
 pub mod routing;
+pub mod scheduled_tasks;
 pub mod skills;
 
 pub use agent_audit::*;
@@ -36,4 +37,5 @@ pub use performance::*;
 pub use position::*;
 pub use prontuario::*;
 pub use routing::*;
+pub use scheduled_tasks::*;
 pub use skills::*;

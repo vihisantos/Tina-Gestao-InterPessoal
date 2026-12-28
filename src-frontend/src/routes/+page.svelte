@@ -13,6 +13,7 @@
   import OrganizationChart from '$lib/components/OrganizationChart.svelte';
   import AttentionInbox from '$lib/components/AttentionInbox.svelte';
   import ToolsDirectory from '$lib/components/ToolsDirectory.svelte';
+  import ScheduledTasks from '$lib/components/ScheduledTasks.svelte';
   import ToolPlanCard from '$lib/components/ToolPlanCard.svelte';
   import PendingSummary from '$lib/components/PendingSummary.svelte';
   import OwnerGate from '$lib/components/OwnerGate.svelte';
@@ -126,7 +127,7 @@
   let pendingSend: { sessionId: string; messageId: string; content: string; title: string; creating: boolean } | null = $state(null);
   let retryAvailable = $derived(!!retryMessageId && messages.at(-1)?.id === retryMessageId && messages.at(-1)?.role === 'user');
   let chatLimits = $state<ChatLimits>({ maxUserMessageBytes: 4032 });
-  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools' | 'group' | 'employee'>('chat');
+  let view = $state<'chat' | 'central' | 'pessoal' | 'organizations' | 'org-chart' | 'inbox' | 'tools' | 'tarefas' | 'group' | 'employee'>('chat');
   // Sessão única de 24h da Tina: ativa, arquivadas e leitura de arquivada.
   let archivedSessions = $state<TinaSession[]>([]);
   let historyOpen = $state(false);
@@ -294,6 +295,7 @@
       view = 'employee';
     }
     if (shellPreviewMode === 'lista') historyOpen = true;
+    if (shellPreviewMode === 'tarefas') view = 'tarefas';
     if (shellPreviewMode === 'nova-conversa') confirmNewChat = true;
     if (
       shellPreviewMode === 'conversa' ||
@@ -467,12 +469,13 @@
     { id: 'org-chart', label: 'Organograma', icon: 'M12 3v4M12 7H6a2 2 0 0 0-2 2v2M12 7h6a2 2 0 0 1 2 2v2M12 7v4M4 15h4v4H4zM10 15h4v4h-4zM16 15h4v4h-4zM9 3h6v4H9z' },
     { id: 'inbox', label: 'Caixa de entrada', icon: 'M3 6h18v12H3zM3 7l9 6 9-6' },
     { id: 'tools', label: 'Tools', icon: 'M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7z' },
+    { id: 'tarefas', label: 'Tarefas programadas', icon: 'M12 8v4l3 3m6-3a9 9 0 1 1-18 0 9 9 0 0 1 18 0z' },
     { id: 'pessoal', label: 'Pessoal', icon: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z' }
   ];
   const VIEW_TITLES: Record<View, string> = {
     chat: 'Chat', central: 'Comando Central', organizations: 'Organizações',
     'org-chart': 'Organograma', inbox: 'Caixa de entrada', tools: 'Tools',
-    pessoal: 'Pessoal', group: 'Grupo do setor', employee: 'Funcionário'
+    pessoal: 'Pessoal', tarefas: 'Tarefas programadas', group: 'Grupo do setor', employee: 'Funcionário'
   };
 
   function closeSidebarOnMobile() {
@@ -1720,6 +1723,8 @@
           <AttentionInbox />
         {:else if view === 'tools'}
           <ToolsDirectory />
+        {:else if view === 'tarefas'}
+          <ScheduledTasks />
         {:else}
           <section class="pessoal-shell" aria-label="Pessoal">
             <PersonnelDirectory />

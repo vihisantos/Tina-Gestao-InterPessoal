@@ -228,6 +228,10 @@ As versões exatas das dependências são controladas pelos manifests e arquivos
 
 Para funcionalidades de inferência via NVIDIA NIM, também será necessária a credencial correspondente, configurada localmente e nunca versionada. Dentro do app, ela fica em **Ajustes → Chave NVIDIA e modelos**: a tela mostra se já existe chave salva, sem revelar o valor, e permite colar ou trocar a chave, salvar no cofre do Windows, testar a conexão com a NVIDIA e remover a chave.
 
+### Primeiro uso
+
+Numa instalação limpa, depois de criar a conta e guardar o kit de recuperação, a Tina abre um **primeiro uso guiado** num fluxo só: colar e testar a chave NVIDIA (o mesmo formulário de Ajustes), criar a primeira organização, criar o primeiro funcionário e aprovar o modelo recomendado para ele, terminando no chat. Cada etapa pode ser pulada para fazer depois, e fechar o app no meio retoma da etapa que falta, porque o ponto de retomada é derivado dos dados reais. Quem já tem conversa, organização ou funcionário nunca vê o fluxo.
+
 ---
 
 ## Instalação e desenvolvimento

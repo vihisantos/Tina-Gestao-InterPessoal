@@ -41,6 +41,7 @@
   let draft = $state('');
   let loading = $state(true);
   let busy = $state(false);
+  let stopRequested = $state(false);
   let workingName = $state('');
   let error = $state('');
   let notices = $state<string[]>([]);
@@ -113,6 +114,7 @@
     }
     const current = epoch;
     busy = true;
+    stopRequested = false;
     error = '';
     notices = [];
     draft = '';
@@ -122,8 +124,11 @@
         messageId: crypto.randomUUID(),
         content
       });
-      if (current !== epoch) return;
-      messages = [...messages, mine];
+      // Sair da tela no meio não cancela o grupo: as respostas já
+      // entregues continuam sendo gravadas no histórico do setor.
+      // O epoch só protege o estado visual desta tela.
+      const history = [...messages, mine];
+      if (current === epoch) messages = history;
 
       const activeMembers = members.filter((member) => member.active);
       if (activeMembers.length === 0) {
@@ -134,23 +139,35 @@
       }
       // Cada funcionário ativo do setor responde pelo runtime real,
       // um de cada vez. Falha ou retenção para revisão é avisada com
-      // o nome, sem fingir resposta no grupo.
+      // o nome, sem fingir resposta no grupo. Interromper para de
+      // chamar os próximos; quem já está respondendo termina e a
+      // resposta entra no grupo, sem fingir cancelamento do runtime.
+      const delivered: GroupMessage[] = [...history];
       for (const member of activeMembers) {
-        if (current !== epoch) return;
+        if (stopRequested) {
+          if (current === epoch) {
+            notices = [
+              ...notices,
+              'Interrompido por você. Quem já tinha respondido ficou no grupo; os demais não foram chamados.'
+            ];
+          }
+          break;
+        }
         workingName = member.name;
         try {
           const outcome = await invoke<RunOutcome>('run_employee', {
             employeeId: member.id,
-            task: groupTask(messages),
+            task: groupTask(delivered),
             requireReview: false,
             requiredSkillIds: []
           });
-          if (current !== epoch) return;
           if (outcome.status === 'awaitingReview') {
-            notices = [
-              ...notices,
-              `A resposta de ${member.name} ficou aguardando revisão na tela de Supervisão.`
-            ];
+            if (current === epoch) {
+              notices = [
+                ...notices,
+                `A resposta de ${member.name} ficou aguardando revisão na tela de Supervisão.`
+              ];
+            }
             continue;
           }
           const reply = await invoke<GroupMessage>('group_chat_append_reply', {
@@ -159,6 +176,7 @@
             messageId: crypto.randomUUID(),
             content: outcome.run.answer
           });
+          delivered.push(reply);
           if (current === epoch) messages = [...messages, reply];
         } catch (cause) {
           if (current === epoch) {
@@ -174,14 +192,18 @@
     } finally {
       if (current === epoch) {
         busy = false;
+        stopRequested = false;
         workingName = '';
       }
     }
   }
 
-  function openAuthor(message: GroupMessage) {
-    const member = members.find((entry) => entry.id === message.authorEmployeeId);
-    if (member) onOpenEmployee(member);
+  function authorMember(message: GroupMessage) {
+    return members.find((entry) => entry.id === message.authorEmployeeId) ?? null;
+  }
+
+  function interrupt() {
+    if (busy) stopRequested = true;
   }
 </script>
 
@@ -193,7 +215,7 @@
     <strong>{prettyName}</strong>
     <span class="group-meta">
       {companyName} · setor {departmentName} · {members.filter((m) => m.active).length}
-      {members.filter((m) => m.active).length === 1 ? 'trabalhando' : 'trabalhando'}
+      {members.filter((m) => m.active).length === 1 ? 'pessoa no grupo' : 'pessoas no grupo'}
     </span>
   </header>
 
@@ -221,9 +243,22 @@
             </span>
             <div class="message-body">
               <p class="author-line">
-                <button class="author-name" type="button" onclick={() => openAuthor(message)}>
-                  {message.authorName ?? 'Funcionário'}
-                </button>
+                {#if authorMember(message)}
+                  <button
+                    class="author-name"
+                    type="button"
+                    onclick={() => {
+                      const member = authorMember(message);
+                      if (member) onOpenEmployee(member);
+                    }}
+                  >
+                    {message.authorName ?? 'Funcionário'}
+                  </button>
+                {:else}
+                  <span class="author-name-static" title="Não está mais entre os membros ativos deste setor">
+                    {message.authorName ?? 'Funcionário'}
+                  </span>
+                {/if}
                 {#if message.authorPosition}<span>{message.authorPosition}</span>{/if}
                 <time>{formatMessageTime(message.createdAt)}</time>
               </p>
@@ -248,11 +283,16 @@
       bind:draft
       disabled={loading}
       {busy}
+      generating={busy}
+      cancelling={stopRequested}
       placeholder={`Mensagem para ${prettyName}…`}
       onSend={() => void send()}
-      onCancel={() => {}}
+      onCancel={interrupt}
     />
-    <p class="composer-note">O grupo inteiro lê. Toque num nome para abrir direto na conversa da pessoa.</p>
+    <p class="composer-note">
+      O grupo inteiro lê. Toque num nome para abrir direto na conversa da pessoa.
+      {#if busy}Interromper para de chamar os próximos; quem já está respondendo termina e entra no grupo.{/if}
+    </p>
   </div>
 </section>
 
@@ -301,6 +341,7 @@
     font-weight: 750; color: var(--tina-title); cursor: pointer;
   }
   .author-name:hover { color: var(--tina-pink-deep); text-decoration: underline; }
+  .author-name-static { font-weight: 750; color: var(--tina-title); }
   .author-line span { color: var(--tina-text-muted); font-size: .8rem; }
   .author-line time { color: var(--tina-text-soft); font-size: .78rem; }
   .note { color: var(--tina-text-muted); text-align: center; }

@@ -2,7 +2,7 @@
   // Seção da chave NVIDIA em Ajustes: estado sem revelar o valor, campo
   // mascarado para colar/trocar, salvar no cofre do Windows, testar a
   // conexão de verdade (catálogo de modelos) e remover com confirmação.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import Badge from './Badge.svelte';
   import Card from './Card.svelte';
@@ -16,9 +16,16 @@
     type NvidiaKeyStatus
   } from '$lib/nvidia-key';
 
-  let { onChanged }: { onChanged?: (configured: boolean) => void } = $props();
+  let {
+    onChanged,
+    previewStatus
+  }: {
+    onChanged?: (configured: boolean) => void;
+    /** Estado forçado só em desenvolvimento, para screenshot conferido. */
+    previewStatus?: NvidiaKeyStatus;
+  } = $props();
 
-  let status = $state<NvidiaKeyStatus>('loading');
+  let status = $state<NvidiaKeyStatus>(untrack(() => previewStatus) ?? 'loading');
   let draft = $state('');
   let visible = $state(false);
   let busy = $state<'save' | 'test' | 'remove' | null>(null);
@@ -36,7 +43,7 @@
   }
 
   onMount(() => {
-    void refresh();
+    if (!previewStatus) void refresh();
   });
 
   async function save(event: SubmitEvent) {

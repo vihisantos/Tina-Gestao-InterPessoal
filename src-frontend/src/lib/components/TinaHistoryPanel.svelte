@@ -10,7 +10,9 @@
     active,
     archived,
     busy = false,
+    activeSelected = true,
     onClose,
+    onOpenActive,
     onOpenArchived,
     onContinue
   }: {
@@ -18,7 +20,10 @@
     active: TinaSession | null;
     archived: TinaSession[];
     busy?: boolean;
+    /** A tela já está na sessão ativa; sem isso, oferece voltar para ela. */
+    activeSelected?: boolean;
     onClose: () => void;
+    onOpenActive?: () => void;
     onOpenArchived: (session: TinaSession) => void;
     onContinue: (session: TinaSession) => void;
   } = $props();
@@ -55,6 +60,13 @@
           Começou em {formatSessionDate(active.created_at)} · {active.message_count}
           {active.message_count === 1 ? 'mensagem' : 'mensagens'}
         </p>
+        {#if !activeSelected && onOpenActive}
+          <div class="actions">
+            <button type="button" class="primary" disabled={busy} onclick={onOpenActive}>
+              Voltar para esta sessão
+            </button>
+          </div>
+        {/if}
       </article>
     {:else}
       <p class="empty">Nenhuma sessão ativa agora. A próxima começa quando você falar com a Tina, ou quando ela tiver algo real para te mostrar.</p>

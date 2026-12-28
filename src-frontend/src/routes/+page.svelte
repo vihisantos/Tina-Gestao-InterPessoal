@@ -18,6 +18,8 @@
   import OwnerGate from '$lib/components/OwnerGate.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import NvidiaKeySettings from '$lib/components/NvidiaKeySettings.svelte';
+  import FirstUseGuide from '$lib/components/FirstUseGuide.svelte';
+  import { readFirstUseMarker, type FirstUseStep } from '$lib/first-use';
   import TinaHistoryPanel from '$lib/components/TinaHistoryPanel.svelte';
   import CompaniesSidebar from '$lib/components/CompaniesSidebar.svelte';
   import GroupChat from '$lib/components/GroupChat.svelte';
@@ -26,7 +28,11 @@
   import type { EmployeeDirectoryEntry } from '$lib/personnel';
   import {
     groupPrettyName,
+    operationalStateLabel,
     parseSqliteUtc,
+    pendingSendSurvives,
+    planNewChat,
+    planSessionSync,
     timeUntilArchive,
     tinaContinueSession,
     tinaSessionState,
@@ -126,6 +132,10 @@
   let historyOpen = $state(false);
   let readingArchived = $state<TinaSession | null>(null);
   let nowTick = $state(Date.now());
+  // Confirmação de arquivar a sessão de agora ao pedir nova conversa.
+  let confirmNewChat = $state(false);
+  // Só a sincronização mais recente com o backend pode aplicar estado.
+  let sessionRefreshSeq = 0;
   // Empresas e setores reais da sidebar.
   let sidebarCompanies = $state<SidebarCompanyGroups[]>([]);
   let sidebarLoading = $state(false);
@@ -134,6 +144,32 @@
   let selectedEmployee = $state<EmployeeDirectoryEntry | null>(null);
   let hiringRefreshKey = $state(0);
   // Ajustes não é view: é modal sobre a tela atual.
+  // Primeiro uso guiado: quem já concluiu nem passa pela conferência;
+  // os demais casos o guia decide pelos dados reais (ver $lib/first-use).
+  const firstUsePreviewMode = import.meta.env.DEV
+    ? new URLSearchParams(window.location.search).get('primeiro-uso')
+    : null;
+  const firstUsePreview: FirstUseStep | undefined =
+    firstUsePreviewMode === 'chave' ||
+    firstUsePreviewMode === 'organizacao' ||
+    firstUsePreviewMode === 'funcionario' ||
+    firstUsePreviewMode === 'modelo' ||
+    firstUsePreviewMode === 'pronto'
+      ? firstUsePreviewMode
+      : undefined;
+  const otherPreviewMode = import.meta.env.DEV
+    ? new URLSearchParams(window.location.search).has('shell') ||
+      new URLSearchParams(window.location.search).has('gate')
+    : false;
+  let firstUseDone = $state(
+    otherPreviewMode ||
+      (!firstUsePreview && readFirstUseMarker(window.localStorage) === 'concluido')
+  );
+  function finishFirstUse(prefill?: string) {
+    firstUseDone = true;
+    if (prefill && !draft) draft = prefill;
+    refreshPending();
+  }
   let settingsOpen = $state(false);
   let settingsInitialSection = $state<SettingsSectionId | null>(null);
   let sidebarOpen = $state(true);
@@ -215,7 +251,7 @@
     sidebarCompanies = [
       {
         company: { id: 'c1', name: 'Capybara Holding', status: 'active' },
-        stateLabel: 'ao vivo',
+        stateLabel: '3 trabalhando',
         groups: [
           previewGroup('c1', 'Capybara Holding', 'd1', 'Atendimento', [
             previewMember('e1', 'Lia Prado', 'Atendente', 'd1', 'Atendimento', 'c1', 'Capybara Holding'),
@@ -223,12 +259,12 @@
           ], 2, '2 trabalhando'),
           previewGroup('c1', 'Capybara Holding', 'd2', 'Produto', [
             previewMember('e3', 'Mia Costa', 'Designer', 'd2', 'Produto', 'c1', 'Capybara Holding')
-          ], 1, 'revisando entregas')
+          ], 1, '1 trabalhando')
         ]
       },
       {
         company: { id: 'c2', name: 'LabHub', status: 'active' },
-        stateLabel: 'ao vivo',
+        stateLabel: '1 trabalhando',
         groups: [
           previewGroup('c2', 'LabHub', 'd3', 'Operação', [
             previewMember('e4', 'Rui Alves', 'Técnico', 'd3', 'Operação', 'c2', 'LabHub')
@@ -238,7 +274,7 @@
       },
       {
         company: { id: 'c3', name: 'VetHub', status: 'active' },
-        stateLabel: 'ocupado',
+        stateLabel: 'aguardando aprovação',
         groups: [
           previewGroup('c3', 'VetHub', 'd5', 'Clínica', [
             previewMember('e5', 'Ana Luz', 'Veterinária', 'd5', 'Clínica', 'c3', 'VetHub')
@@ -258,11 +294,13 @@
       view = 'employee';
     }
     if (shellPreviewMode === 'lista') historyOpen = true;
+    if (shellPreviewMode === 'nova-conversa') confirmNewChat = true;
     if (
       shellPreviewMode === 'conversa' ||
       shellPreviewMode === 'plano' ||
       shellPreviewMode === 'proativo' ||
-      shellPreviewMode === 'criar'
+      shellPreviewMode === 'criar' ||
+      shellPreviewMode === 'nova-conversa'
     ) {
       const active = previewSession(
         'preview-1',
@@ -460,21 +498,40 @@
 
   function newChat() {
     if (chatBusy || chatLoading || pendingSend) return;
-    // Tina é uma só: sem sessão ativa, volta aos cumprimentos; com
-    // sessão ativa, abre a sessão de agora em vez de criar outra.
     view = 'chat';
-    readingArchived = null;
-    if (!selected) {
-      chatEpoch++;
-      messages = [];
-      partial = '';
-      draft = '';
-      retryMessageId = '';
-      chatError = '';
-      renaming = false;
-      renameDraft = '';
+    // Tina é uma só: com sessão ativa, nova conversa pede
+    // confirmação clara de arquivar a atual (ela fica inteira no
+    // histórico); sem sessão ativa, volta aos cumprimentos.
+    if (planNewChat({ activeId: chats[0]?.id ?? null }) === 'confirm-archive') {
+      confirmNewChat = true;
+      closeSidebarOnMobile();
+      return;
     }
+    startCleanChat();
     closeSidebarOnMobile();
+  }
+
+  /** Volta aos cumprimentos limpos; a sessão nova nasce no primeiro envio. */
+  function startCleanChat() {
+    confirmNewChat = false;
+    readingArchived = null;
+    chatEpoch++;
+    selected = '';
+    messages = [];
+    partial = '';
+    draft = '';
+    retryMessageId = '';
+    chatError = '';
+    renaming = false;
+    renameDraft = '';
+  }
+
+  function confirmStartNewChat() {
+    if (chatBusy || chatLoading || pendingSend) return;
+    // A sessão de agora continua ativa no backend até o primeiro
+    // envio da nova, que a arquiva na mesma transação da criação:
+    // nenhuma mensagem se perde e dá para voltar pelo histórico.
+    startCleanChat();
   }
 
   function openGroup(company: SidebarCompanyGroups, group: SidebarGroup) {
@@ -515,20 +572,9 @@
               const members = employees.filter(
                 (employee) => employee.departmentId === department.id && employee.active
               );
-              const workingCount = members.filter(
-                (member) => stateByEmployee.get(member.id) === 'working'
-              ).length;
-              const awaiting = members.filter(
-                (member) => stateByEmployee.get(member.id) === 'awaiting_approval'
-              ).length;
-              const stateLabel =
-                members.length === 0
-                  ? 'sem funcionários ainda'
-                  : workingCount > 0
-                    ? `${workingCount} trabalhando`
-                    : awaiting > 0
-                      ? 'aguardando aprovação'
-                      : 'disponível';
+              const memberStates = members.map((member) => stateByEmployee.get(member.id));
+              const workingCount = memberStates.filter((state) => state === 'working').length;
+              const stateLabel = operationalStateLabel(memberStates);
               return {
                 department,
                 prettyName: groupPrettyName(department.name),
@@ -537,12 +583,13 @@
                 stateLabel
               };
             });
-          const anyWorking = groups.some((group) => group.workingCount > 0);
-          const anyAwaiting = groups.some((group) => group.stateLabel === 'aguardando aprovação');
+          const companyStates = groups.flatMap((group) =>
+            group.members.map((member) => stateByEmployee.get(member.id))
+          );
           return {
             company,
             groups,
-            stateLabel: anyWorking ? 'ao vivo' : anyAwaiting ? 'ocupado' : 'disponível'
+            stateLabel: operationalStateLabel(companyStates)
           } satisfies SidebarCompanyGroups;
         })
       );
@@ -573,7 +620,10 @@
   let ownerName = $derived(ownerStatus?.displayName?.trim() ?? '');
   let greetingWord = $derived(greetingForHour(new Date().getHours()));
   let selectedTitle = $derived(chats.find((chat) => chat.id === selected)?.title ?? '');
-  let activeSession = $derived(chats.find((chat) => chat.id === selected) ?? null);
+  // A sessão ativa real é a que o backend devolveu, mesmo quando a
+  // tela está nos cumprimentos ou lendo uma arquivada: é ela que o
+  // relógio das 24h e o histórico acompanham.
+  let activeSession = $derived(chats[0] ?? null);
   let isChatHome = $derived(view === 'chat' && !selected && !readingArchived);
   let initialGreeting = $derived.by(() => {
     const name = ownerStatus?.displayName?.trim();
@@ -616,6 +666,7 @@
 
   async function loadChat() {
     if (chatBusy || chatLoading || !ownerStatus?.unlocked) return;
+    sessionRefreshSeq++;
     const epoch = ++chatEpoch;
     chatLoading = true;
     try {
@@ -635,6 +686,10 @@
       archivedSessions = state.archived;
       selected = state.active?.id ?? '';
       readingArchived = null;
+      confirmNewChat = false;
+      if (pendingSend && !pendingSendSurvives(pendingSend, state.active?.id ?? null)) {
+        pendingSend = null;
+      }
       messages = history;
       hasKey = keyAvailable;
       chatLimits = limits;
@@ -647,20 +702,77 @@
     finally { if (epoch === chatEpoch) chatLoading = false; }
   }
 
-  /** Atualiza ativa/arquivadas sem trocar a conversa aberta. */
+  /**
+   * Sincroniza a tela com a sessão ativa real do backend. Na
+   * fronteira das 24h a ativa pode ter vencido e a proativa nascido
+   * enquanto a tela gerava ou lia uma arquivada: selected, mensagens,
+   * relógio e envio pendente acompanham a troca, sem o próximo envio
+   * bater na sessão arquivada nem travar no identificador morto.
+   */
   async function refreshSessionState() {
     if (!ownerStatus?.unlocked || shellPreviewMode) return;
+    const seq = ++sessionRefreshSeq;
     try {
       const state = await tinaSessionState();
+      if (seq !== sessionRefreshSeq || !ownerStatus?.unlocked) return;
       archivedSessions = state.archived;
-      if (state.active) chats = [state.active];
-      else if (!readingArchived) {
-        chats = [];
+      chats = state.active ? [state.active] : [];
+      const prevSelected = selected;
+      const plan = planSessionSync({
+        selectedId: selected,
+        readingArchivedId: readingArchived?.id ?? null,
+        activeId: state.active?.id ?? null,
+        pending: pendingSend
+      });
+      if (plan.clearPendingSend) {
+        pendingSend = null;
+        chatError =
+          'A sessão anterior arquivou. Seu texto ficou no campo para enviar na sessão nova.';
+      }
+      if (plan.kind === 'keep-reading') {
+        // A leitura da arquivada fica; a ativa por trás acompanha.
+        selected = plan.activeId ?? '';
+        retryMessageId = '';
+        return;
+      }
+      if (plan.kind === 'clear') {
         selected = '';
         messages = [];
+        partial = '';
+        retryMessageId = '';
+        renaming = false;
+        confirmNewChat = false;
+        if (prevSelected && !plan.clearPendingSend) {
+          chatError =
+            'A sessão anterior arquivou com todas as mensagens no histórico. Você voltou aos cumprimentos.';
+        }
+        return;
+      }
+      if (plan.kind === 'adopt') {
+        const history = await invoke<ChatMessage[]>('chat_history', {
+          sessionId: plan.activeId
+        });
+        if (seq !== sessionRefreshSeq || !ownerStatus?.unlocked) return;
+        if (readingArchived) {
+          // Começou a ler uma arquivada no meio: não arranca a leitura.
+          selected = plan.activeId;
+          retryMessageId = '';
+          return;
+        }
+        selected = plan.activeId;
+        messages = history;
+        partial = '';
+        retryMessageId = '';
+        renaming = false;
+        confirmNewChat = false;
+        if (prevSelected && !plan.clearPendingSend) {
+          const notice =
+            'A sessão anterior arquivou com todas as mensagens no histórico. A conversa de agora é a nova.';
+          chatError = chatError ? `${chatError} ${notice}` : notice;
+        }
       }
     } catch {
-      // A próxima abertura confere de novo; nada é inventado aqui.
+      // A próxima conferência tenta de novo; nada é inventado aqui.
     }
   }
 
@@ -674,6 +786,7 @@
         : await invoke<ChatMessage[]>('chat_history', { sessionId: session.id });
       if (epoch !== chatEpoch || !ownerStatus?.unlocked) return;
       readingArchived = session;
+      confirmNewChat = false;
       view = 'chat';
       historyOpen = false;
       messages = history;
@@ -699,6 +812,8 @@
       chats = [next];
       selected = next.id;
       readingArchived = null;
+      confirmNewChat = false;
+      if (pendingSend && !pendingSendSurvives(pendingSend, next.id)) pendingSend = null;
       view = 'chat';
       historyOpen = false;
       messages = history;
@@ -711,9 +826,19 @@
 
   function backToActiveSession() {
     readingArchived = null;
+    confirmNewChat = false;
     view = 'chat';
-    if (selected) void loadChat();
-    else messages = [];
+    // loadChat confere o backend: se a ativa venceu enquanto lia, a
+    // tela pousa na proativa ou nos cumprimentos, nunca na arquivada.
+    void loadChat();
+  }
+
+  function openActiveSession() {
+    historyOpen = false;
+    readingArchived = null;
+    confirmNewChat = false;
+    view = 'chat';
+    void loadChat();
   }
 
   async function renameChat(event: SubmitEvent) {
@@ -787,6 +912,9 @@
       } catch {
         if (epoch === chatEpoch) chatError += ' Não foi possível confirmar o histórico. Reabra a conversa antes de tentar novamente.';
       }
+      // Se a sessão venceu durante a geração, a tela sincroniza com
+      // a ativa real em vez de oferecer retry na arquivada.
+      if (epoch === chatEpoch) void refreshSessionState();
     } finally {
       await invoke('chat_cancel', { runId: id }).catch(() => {});
       if (epoch === chatEpoch) { runId = ''; generating = false; cancelling = false; partial = ''; }
@@ -796,6 +924,24 @@
   async function sendChat() {
     if (chatBusy || chatLoading || !ownerStatus?.unlocked || !draft.trim() || !hasKey || readingArchived) return;
     chatBusy = true;
+    // Fronteira das 24h: se a sessão selecionada já venceu, confere
+    // o backend antes de enviar, para o envio não bater na
+    // arquivada nem travar a pendência no identificador morto. O
+    // texto do campo é preservado e vai para a sessão nova.
+    const selectedExpired =
+      !!selected &&
+      !!activeSession &&
+      activeSession.id === selected &&
+      parseSqliteUtc(activeSession.expires_at).getTime() <= Date.now();
+    const pendingExpired =
+      !!pendingSend && !pendingSend.creating && pendingSend.sessionId !== (chats[0]?.id ?? null);
+    if (selectedExpired || pendingExpired) {
+      await refreshSessionState();
+      if (!ownerStatus?.unlocked || readingArchived) {
+        chatBusy = false;
+        return;
+      }
+    }
     chatError = '';
     retryMessageId = '';
     partial = '';
@@ -844,6 +990,20 @@
 
   async function retryChat() {
     if (!retryAvailable || chatBusy || chatLoading || !selected || !hasKey || !ownerStatus?.unlocked) return;
+    // Sessão vencida não recebe retry: sincroniza com a ativa real.
+    if (
+      activeSession &&
+      activeSession.id === selected &&
+      parseSqliteUtc(activeSession.expires_at).getTime() <= Date.now()
+    ) {
+      const before = selected;
+      await refreshSessionState();
+      if (selected !== before) {
+        chatError =
+          'A sessão anterior arquivou com a sua mensagem no histórico. A conversa de agora é a nova.';
+      }
+      return;
+    }
     const epoch = chatEpoch;
     const sessionId = selected;
     const userId = retryMessageId;
@@ -887,9 +1047,11 @@
     pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
     view = 'chat';
     settingsOpen = false;
-    archivedSessions = []; historyOpen = false; readingArchived = null;
+    archivedSessions = []; historyOpen = false; readingArchived = null; confirmNewChat = false;
     sidebarCompanies = []; sidebarError = '';
     selectedGroup = null; selectedEmployee = null;
+    firstUseDone =
+      !firstUsePreview && readFirstUseMarker(window.localStorage) === 'concluido';
   }
 
   async function verifySession() {
@@ -1001,6 +1163,20 @@
     });
 
     sidebarOpen = window.innerWidth > 760;
+    if (firstUsePreview) {
+      // Screenshot do primeiro uso guiado (vite dev):
+      // ?primeiro-uso=chave|organizacao|funcionario|modelo|pronto
+      ownerStatus = {
+        ...emptyOwnerStatus(true),
+        unlocked: true,
+        displayName: 'Vitor',
+        recoveryConfigured: true
+      };
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    }
     if (shellPreviewMode) {
       applyShellPreview();
       if (shellPreviewMode === 'plano') {
@@ -1037,7 +1213,11 @@
         !generating &&
         parseSqliteUtc(activeSession.expires_at).getTime() <= Date.now()
       ) {
-        void loadChat();
+        // refreshSessionState adota a proativa, volta aos
+        // cumprimentos ou mantém a leitura da arquivada com a ativa
+        // sincronizada por trás. Durante geração, quem sincroniza é
+        // o fim da geração; o relógio confere de novo no próximo tick.
+        void refreshSessionState();
       }
     }, 30000);
     const onLockShortcut = (event: KeyboardEvent) => {
@@ -1075,6 +1255,13 @@
     onAuthenticated={handleAuthenticated}
     entryNotice={ownerError}
     preview={gatePreview}
+  />
+{:else if !firstUseDone}
+  <FirstUseGuide
+    ownerName={ownerStatus.displayName ?? ''}
+    onDone={finishFirstUse}
+    onKeyChanged={(configured) => (hasKey = configured)}
+    preview={firstUsePreview}
   />
 {:else}
 <main class="shell" class:sidebar-open={sidebarOpen}>
@@ -1202,6 +1389,25 @@
       {/if}
     {/snippet}
 
+    {#snippet newChatConfirm()}
+      {#if confirmNewChat && activeSession}
+        <div class="archived-banner confirm-banner" role="alertdialog" aria-label="Confirmar nova conversa">
+          <p>
+            Começar uma conversa nova? A sessão de agora vai para o histórico
+            arquivada, com todas as mensagens. Nada é apagado.
+          </p>
+          <div class="archived-actions">
+            <button type="button" class="primary" disabled={chatBusy || chatLoading || !!pendingSend} onclick={confirmStartNewChat}>
+              Arquivar e começar nova
+            </button>
+            <button type="button" disabled={chatBusy || chatLoading} onclick={() => (confirmNewChat = false)}>
+              Continuar nesta
+            </button>
+          </div>
+        </div>
+      {/if}
+    {/snippet}
+
     {#snippet chatAlerts()}
       {#if chatError}<p role="alert" class="error">{chatError}</p>{/if}
       {#if retryAvailable && !chatBusy}
@@ -1213,6 +1419,7 @@
       {#if isChatHome}
         <section class="chat-home" aria-label="Chat da Tina">
           <div class="home-inner">
+            {@render newChatConfirm()}
             <img class="home-mascot" src="/tina.png" alt="Tina" />
             <h1 class="home-greeting">{greetingWord}{#if ownerName}, <span>{ownerName}</span>{/if}</h1>
             <p class="home-subtitle">O que vamos organizar hoje?</p>
@@ -1226,7 +1433,11 @@
             {@render chatAlerts()}
             <p class="session-line">
               <span class="session-dot" aria-hidden="true"></span>
-              Sessão limpa · a próxima conversa com a Tina dura 24h e arquiva sozinha no histórico
+              {#if activeSession}
+                Sessão nova limpa · a anterior arquiva no histórico quando você mandar a primeira mensagem
+              {:else}
+                Sessão limpa · a próxima conversa com a Tina dura 24h e arquiva sozinha no histórico
+              {/if}
             </p>
             <HiringCards
               companyIds={sidebarCompanies.map((entry) => entry.company.id)}
@@ -1239,6 +1450,7 @@
         </section>
       {:else}
         <section class="chat-column" aria-label="Chat da Tina">
+          {@render newChatConfirm()}
           {#if readingArchived}
             <div class="archived-banner" role="status">
               <p>
@@ -1513,7 +1725,9 @@
   active={activeSession}
   archived={archivedSessions}
   busy={chatLoading || chatBusy}
+  activeSelected={!!activeSession && selected === activeSession.id && !readingArchived}
   onClose={() => (historyOpen = false)}
+  onOpenActive={openActiveSession}
   onOpenArchived={(session) => void openArchived(session)}
   onContinue={(session) => void continueArchived(session)}
 />
@@ -1697,6 +1911,7 @@
     border-radius: var(--tina-radius-lg); background: var(--tina-surface-tint);
   }
   .archived-banner p { margin: 0; color: var(--tina-text-muted); font-size: .88rem; }
+  .confirm-banner { width: 100%; box-sizing: border-box; text-align: left; }
   .archived-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
   .archived-actions button {
     padding: .45rem .85rem; border-radius: var(--tina-radius-pill);

@@ -128,3 +128,91 @@ export type SidebarCompanyGroups = {
   groups: SidebarGroup[];
   stateLabel: string;
 };
+
+/**
+ * Rótulo de estado honesto a partir dos estados operacionais reais
+ * dos membros ativos. Sem estado conferido, o rótulo é neutro:
+ * nunca afirma "disponível" nem "trabalhando" sem o dado real.
+ */
+export function operationalStateLabel(states: (string | undefined)[]): string {
+  if (states.length === 0) return 'sem funcionários ainda';
+  const working = states.filter((state) => state === 'working').length;
+  if (working > 0) return `${working} trabalhando`;
+  const awaiting = states.filter((state) => state === 'awaiting_approval').length;
+  if (awaiting > 0) return 'aguardando aprovação';
+  const available = states.filter((state) => state === 'available').length;
+  if (available > 0) return 'disponível';
+  const suspended = states.filter((state) => state === 'suspended').length;
+  if (suspended === states.length) return 'todos suspensos';
+  if (suspended > 0) return 'parte suspensa';
+  return states.length === 1 ? '1 pessoa no setor' : `${states.length} pessoas no setor`;
+}
+
+/** Envio pendente da tela, para decidir se ele sobrevive à troca de sessão. */
+export type PendingSendRef = {
+  sessionId: string;
+  creating: boolean;
+} | null;
+
+/**
+ * O envio pendente só continua válido se a sessão dele segue ativa,
+ * ou se ele ainda está criando a sessão (a criação é idempotente
+ * pelo identificador, então repetir o envio é seguro). Pendência de
+ * sessão já arquivada é descartada para não travar o próximo envio
+ * no identificador morto; o texto fica no campo para reenviar.
+ */
+export function pendingSendSurvives(
+  pending: PendingSendRef,
+  activeId: string | null
+): boolean {
+  if (!pending) return false;
+  if (pending.creating) return true;
+  return pending.sessionId === activeId;
+}
+
+/** O que a tela faz quando o backend devolve a sessão ativa atual. */
+export type SessionSyncPlan =
+  | { kind: 'keep'; clearPendingSend: boolean }
+  | { kind: 'adopt'; activeId: string; clearPendingSend: boolean }
+  | { kind: 'clear'; clearPendingSend: boolean }
+  | { kind: 'keep-reading'; activeId: string | null; clearPendingSend: boolean };
+
+/**
+ * Fronteira das 24h: decide como sincronizar selected/mensagens com
+ * a sessão ativa real. Se a ativa trocou (venceu e a proativa
+ * nasceu, ou outra sessão assumiu), a tela adota a nova; se não há
+ * ativa, volta aos cumprimentos; lendo uma arquivada, a leitura não
+ * é arrancada da tela, mas a ativa por trás acompanha o backend
+ * para o relógio e o próximo envio não baterem na arquivada.
+ */
+export function planSessionSync(input: {
+  selectedId: string;
+  readingArchivedId: string | null;
+  activeId: string | null;
+  pending: PendingSendRef;
+}): SessionSyncPlan {
+  const clearPendingSend =
+    input.pending !== null && !pendingSendSurvives(input.pending, input.activeId);
+  if (input.readingArchivedId) {
+    return { kind: 'keep-reading', activeId: input.activeId, clearPendingSend };
+  }
+  if (input.activeId && input.activeId !== input.selectedId) {
+    return { kind: 'adopt', activeId: input.activeId, clearPendingSend };
+  }
+  if (!input.activeId && input.selectedId) {
+    return { kind: 'clear', clearPendingSend };
+  }
+  return { kind: 'keep', clearPendingSend };
+}
+
+/**
+ * "Nova conversa": com sessão ativa, pede confirmação clara antes
+ * de arquivar a atual (ela fica inteira no histórico; a nova nasce
+ * no primeiro envio e o backend arquiva a anterior na mesma
+ * transação). Sem sessão ativa, limpa direto para os cumprimentos.
+ */
+export function planNewChat(input: {
+  activeId: string | null;
+}): 'confirm-archive' | 'clean' {
+  return input.activeId ? 'confirm-archive' : 'clean';
+}

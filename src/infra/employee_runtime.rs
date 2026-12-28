@@ -92,6 +92,15 @@ fn is_read_tool(key: &str) -> bool {
     READ_TOOLS.iter().any(|(name, _)| *name == key)
 }
 
+/// Chaves que o runtime realmente executa, para o teste
+/// permanente de igualdade com o conjunto executável do catálogo
+/// de `tool_access` (M1 da auditoria da PR #223): a tela deriva
+/// "executa" do catálogo, então os dois conjuntos não podem
+/// divergir em silêncio.
+pub(crate) fn read_tool_keys() -> Vec<&'static str> {
+    READ_TOOLS.iter().map(|(name, _)| *name).collect()
+}
+
 /// Sinal de falha detectado durante o trabalho, lido pelo núcleo
 /// após o gateway encerrar a execução. Só a primeira detecção
 /// conta: ela é a causa raiz; revalidações posteriores da mesma
@@ -220,8 +229,9 @@ fn context(installation: &str, employee: &str, scope: &Scope) -> ActorContext {
 /// lê os dados: instalação + empresa + departamento da concessão
 /// precisam coincidir com o escopo conferido, com a cadeia do
 /// funcionário ativa e o cargo no departamento concedido.
-/// Parâmetros, na ordem: empresa, departamento, funcionário,
-/// ferramenta. Revogação entre a habilitação e a leitura esvazia
+/// Parâmetros, na ordem real dos binds: instalação, empresa,
+/// departamento, funcionário, ferramenta. Revogação entre a
+/// habilitação e a leitura esvazia
 /// o resultado em vez de vazar dado fora do escopo.
 const GRANT_EXISTS: &str = "EXISTS(SELECT 1 FROM employee_tool_grants g \
     JOIN employees ge ON ge.id=g.employee_id \
@@ -241,9 +251,12 @@ const GRANT_EXISTS: &str = "EXISTS(SELECT 1 FROM employee_tool_grants g \
 /// autenticado do funcionário, nunca de argumentos, então não há
 /// como pedir outra empresa ou outro departamento. A concessão é
 /// conferida antes, dentro da consulta (via [`GRANT_EXISTS`]) e
-/// depois da leitura. Resultado vazio por concessão revogada no
-/// meio do caminho vira a mesma recusa sanitizada de ferramenta
-/// não concedida: existência fora do escopo não vaza e nenhum
+/// depois da leitura. Concessão revogada no meio do caminho —
+/// inclusive depois de a ferramenta já ter sido oferecida ao
+/// modelo — recebe exatamente a mesma recusa sanitizada de
+/// ferramenta inexistente ou nunca concedida ("ferramenta não
+/// habilitada"), e o erro de parâmetro também não nomeia a
+/// ferramenta: existência fora do escopo não vaza e nenhum
 /// detalhe interno aparece no erro. A visibilidade segue a F2 do
 /// prontuário (#57): uma terceira empresa nunca enxerga dados da
 /// empresa do funcionário, e colegas são só do próprio
@@ -262,9 +275,11 @@ async fn execute_read_tool(
         ));
     }
     if args != &json!({}) {
-        return Err(TinaError::ToolError(format!(
-            "{tool} não recebe parâmetros"
-        )));
+        // Sem nomear a ferramenta: o erro de parâmetro não vira
+        // oráculo de existência nem confirma o que foi oferecido.
+        return Err(TinaError::ToolError(
+            "ferramenta não recebe parâmetros".into(),
+        ));
     }
     // Concessão revogada entre a habilitação e a leitura é falta
     // real da ferramenta requerida, detectada no backend.
@@ -291,7 +306,7 @@ async fn execute_read_tool(
         return Err(TinaError::Unauthorized("funcionário necessário".into()));
     };
     let installation = actor.installation_id();
-    let denied = || TinaError::PermissionDenied("ferramenta não concedida neste escopo".into());
+    let denied = || TinaError::PermissionDenied("ferramenta não habilitada".into());
     let result = match tool {
         "list_positions" => {
             let rows: Vec<String> = sqlx::query_scalar(&format!(

@@ -221,10 +221,16 @@ Regras:
   terceira empresa nunca enxerga dados da empresa do funcionário;
   colegas são só do próprio departamento, sem prontuário,
   descrição ou personalidade.
-- Sem concessão, concessão revogada, ferramenta inexistente e
-  tentativa fora do escopo recebem a mesma recusa sanitizada, sem
-  revelar existência nem detalhe interno; o gateway auditado
-  registra `executed`/`denied`.
+- Sem concessão, concessão revogada (inclusive revogada no meio
+  da execução, depois de a ferramenta já ter sido oferecida ao
+  modelo), ferramenta inexistente e tentativa fora do escopo
+  recebem exatamente a mesma recusa sanitizada ("ferramenta não
+  habilitada"), sem revelar existência nem detalhe interno; o
+  erro de parâmetro também não nomeia a ferramenta. O gateway
+  auditado registra `executed`/`denied`. O conjunto executável do
+  catálogo e o conjunto que o runtime executa são conferidos por
+  teste permanente de igualdade, para a tela nunca prometer
+  execução que não acontece.
 - Sem escrita, arquivo, web ou mensagem externa. Caixa de entrada
   ainda não é ferramenta executável, porque não há entidade de
   caixa do funcionário; propor criação de cargo segue sendo só

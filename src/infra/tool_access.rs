@@ -321,7 +321,7 @@ pub(crate) async fn check_employee_tool(
     };
     if company_id != company || !catalog().iter().any(|t| t.assignable && t.key == key) {
         return Err(TinaError::PermissionDenied(
-            "escopo ou ferramenta não concedida".into(),
+            "ferramenta não habilitada".into(),
         ));
     }
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM employee_tool_grants g JOIN employees e ON e.id=g.employee_id JOIN positions p ON p.id=e.position_id JOIN departments d ON d.id=p.department_id JOIN companies c ON c.id=d.company_id WHERE g.installation_id=? AND g.employee_id=? AND g.company_id=? AND g.department_id=? AND g.tool_key=? AND c.installation_id=g.installation_id AND c.id=g.company_id AND d.id=g.department_id AND e.status='active' AND p.status='active' AND d.status='active' AND c.status='active'")
@@ -329,7 +329,7 @@ pub(crate) async fn check_employee_tool(
         .fetch_one(pool).await?;
     if count != 1 {
         return Err(TinaError::PermissionDenied(
-            "ferramenta não concedida neste escopo".into(),
+            "ferramenta não habilitada".into(),
         ));
     }
     Ok(())
@@ -469,6 +469,47 @@ pub(super) async fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M1 da auditoria da PR #223: o conjunto executável do
+    /// catálogo (do qual a tela de Tools deriva o rótulo
+    /// "executa") precisa ser exatamente o conjunto que o
+    /// runtime executa (`READ_TOOLS`), sem duplicatas dos dois
+    /// lados. Divergir aqui faria a tela prometer execução que
+    /// não acontece, ou o runtime rodar fora do catálogo.
+    #[test]
+    fn catalogo_executavel_coincide_com_runtime() {
+        use std::collections::BTreeSet;
+        let catalogo: Vec<&str> = catalog()
+            .iter()
+            .filter(|entry| entry.executable)
+            .map(|entry| entry.key)
+            .collect();
+        let runtime = super::super::employee_runtime::read_tool_keys();
+        assert_eq!(
+            catalogo.len(),
+            catalogo.iter().collect::<BTreeSet<_>>().len(),
+            "catálogo executável com chave duplicada: {catalogo:?}"
+        );
+        assert_eq!(
+            runtime.len(),
+            runtime.iter().collect::<BTreeSet<_>>().len(),
+            "READ_TOOLS com chave duplicada: {runtime:?}"
+        );
+        assert_eq!(
+            catalogo.iter().collect::<BTreeSet<_>>(),
+            runtime.iter().collect::<BTreeSet<_>>(),
+            "catálogo executável {catalogo:?} diverge do runtime {runtime:?}"
+        );
+        // Executável implica delegável: ninguém executa o que o
+        // proprietário não pode conceder.
+        for entry in catalog().iter().filter(|entry| entry.executable) {
+            assert!(
+                entry.assignable,
+                "{} executável sem ser delegável",
+                entry.key
+            );
+        }
+    }
 
     #[test]
     fn packages_do_not_grant_administration() {

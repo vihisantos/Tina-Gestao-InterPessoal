@@ -33,6 +33,8 @@
     refreshStatus,
     onLock,
     info,
+    infoFailed = false,
+    onRetryInfo,
     readyEvent,
     pingResult,
     pingFailed = false,
@@ -47,6 +49,10 @@
     refreshStatus: () => Promise<void>;
     onLock: () => Promise<void>;
     info: BootstrapInfo | null;
+    /** Leitura do estado do app falhou; distingue de leitura em andamento. */
+    infoFailed?: boolean;
+    /** Tenta ler o estado do app de novo, a partir do cartão do banco. */
+    onRetryInfo?: () => void;
     readyEvent: boolean;
     pingResult: string | null;
     /** Último teste de comunicação falhou; manda no cartão. */
@@ -107,6 +113,19 @@
 
   const groups = $derived(filterSettingsGroups(query));
   const ownerName = $derived(ownerStatus.displayName?.trim() || 'Proprietário');
+
+  // O selo do app não fica preso em "abrindo" se o evento de abertura
+  // nunca chegar: estado do app já lido (ou leitura que falhou) também
+  // encerra a espera, cada um com seu texto honesto.
+  const appOpen = $derived(readyEvent || info !== null);
+  const appReadFailed = $derived(!appOpen && infoFailed);
+
+  // Caminho do banco quebrado nas pastas: cada trecho termina no
+  // separador e ganha oportunidade de quebra, pra linha nunca partir
+  // o nome do arquivo no meio (o "tin / a.db" do desktop).
+  const pathSegments = $derived(
+    info ? info.databasePath.split(/(?<=[\\/])/) : []
+  );
 
   // Ao abrir: volta pra seção inicial, limpa a busca e põe o foco num
   // lugar sensato (busca no desktop, X no mobile pra não abrir teclado).
@@ -427,31 +446,60 @@
           <div class="diag-grid">
             <Card title="O app neste computador">
               {#snippet badge()}
-                <Badge tone={readyEvent ? 'ok' : 'default'}>
-                  {readyEvent ? 'aberto' : 'abrindo'}
+                <Badge tone={appOpen ? 'ok' : 'default'}>
+                  {appOpen ? 'aberto' : appReadFailed ? 'atenção' : 'abrindo'}
                 </Badge>
               {/snippet}
-              <p class="value">{info ? info.message : 'Lendo o estado do app…'}</p>
+              <p class="value">
+                {info
+                  ? info.message
+                  : infoFailed
+                    ? 'Não consegui ler o estado do app.'
+                    : 'Lendo o estado do app…'}
+              </p>
               <p class="detail">
-                {readyEvent
+                {appOpen
                   ? 'A tela já abriu por completo.'
-                  : 'A tela ainda está abrindo, aguarde um instante.'}
+                  : appReadFailed
+                    ? 'Não consegui confirmar a abertura completa da tela.'
+                    : 'A tela ainda está abrindo, aguarde um instante.'}
               </p>
             </Card>
             <Card title="Banco local">
               {#snippet badge()}
                 <Badge tone={info?.databaseReady ? 'ok' : 'default'}>
-                  {!info ? 'verificando' : info.databaseReady ? 'pronto' : 'não pronto'}
+                  {info
+                    ? info.databaseReady
+                      ? 'pronto'
+                      : 'não pronto'
+                    : infoFailed
+                      ? 'não leu'
+                      : 'verificando'}
                 </Badge>
               {/snippet}
-              <p class="value path">{info?.databasePath ?? 'Localizando seus dados neste computador…'}</p>
+              {#if info}
+                <p class="value path">
+                  {#each pathSegments as segment, index (index)}{segment}{#if index < pathSegments.length - 1}<wbr />{/if}{/each}
+                </p>
+              {:else}
+                <p class="value" role={infoFailed ? 'alert' : undefined}>
+                  {infoFailed
+                    ? 'Não consegui localizar seus dados neste computador.'
+                    : 'Localizando seus dados neste computador…'}
+                </p>
+              {/if}
               <p class="detail">
-                {!info
-                  ? 'Ainda lendo onde seus dados ficam neste computador.'
-                  : info.databaseReady
+                {info
+                  ? info.databaseReady
                     ? 'Seus dados ficam neste computador, sem serviço externo.'
-                    : 'O banco local ainda não está pronto para uso.'}
+                    : 'O banco local ainda não está pronto para uso.'
+                  : infoFailed
+                    ? 'A leitura do estado do app falhou, então não sei dizer onde seus dados ficam agora.'
+                    : 'Ainda lendo onde seus dados ficam neste computador.'}
               </p>
+              {#if !info && infoFailed && onRetryInfo}
+                <Button onclick={onRetryInfo}>Tentar ler de novo</Button>
+              {/if}
             </Card>
             <Card title="Comunicação interna">
               {#snippet badge()}
@@ -683,7 +731,9 @@
   .value { margin: 0; font-size: 1.05rem; line-height: 1.4; color: var(--tina-text); }
   .path {
     font-family: var(--tina-font-mono); font-size: 0.82rem;
-    word-break: break-all; color: var(--tina-text-pink);
+    /* Quebra nas pastas (o <wbr> após cada separador); um trecho só
+       parte no meio se for maior que a linha inteira. */
+    overflow-wrap: break-word; color: var(--tina-text-pink);
   }
 
   .rows { margin: 0; display: flex; flex-direction: column; }

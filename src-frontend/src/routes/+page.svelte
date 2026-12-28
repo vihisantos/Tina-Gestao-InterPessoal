@@ -80,6 +80,7 @@
   };
 
   let info = $state<BootstrapInfo | null>(null);
+  let infoFailed = $state(false);
   let error = $state<string | null>(null);
   let pingResult = $state<string | null>(null);
   let pingFailed = $state(false);
@@ -1073,7 +1074,7 @@
     chats = []; messages = []; selected = ''; partial = ''; draft = ''; apiKey = '';
     hasKey = false; chatBusy = false; chatLoading = false; generating = false;
     cancelling = false; retryMessageId = ''; runId = ''; renaming = false; renameDraft = '';
-    chatError = ''; info = null; pendingSend = null;
+    chatError = ''; info = null; infoFailed = false; pendingSend = null;
     centralMetrics = null; centralLoading = false; centralError = '';
     supervisionMetrics = null; supervisionError = '';
     pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
@@ -1159,13 +1160,20 @@
   }
 
   async function loadBootstrap() {
+    const epoch = ownerEpoch;
     try {
-      const epoch = ownerEpoch;
       const result = await invoke<BootstrapInfo>('bootstrap');
       if (epoch !== ownerEpoch) return;
       info = result;
+      infoFailed = false;
       error = null;
     } catch (cause) {
+      if (epoch !== ownerEpoch) return;
+      // Falha de leitura não é leitura em andamento: o Diagnóstico
+      // mostra isso no cartão em vez de "verificando" pra sempre, e
+      // apaga o estado antigo pra não manter um "pronto" vencido.
+      info = null;
+      infoFailed = true;
       error = String(cause);
     }
   }
@@ -1816,6 +1824,8 @@
   refreshStatus={refreshOwner}
   onLock={lockOwner}
   {info}
+  {infoFailed}
+  onRetryInfo={() => void loadBootstrap()}
   {readyEvent}
   {pingResult}
   {pingFailed}

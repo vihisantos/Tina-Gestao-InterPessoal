@@ -19,6 +19,9 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "=2.7.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Parse do instante RFC 3339 das tarefas programadas (#26/#30); mesma
+# versão já usada pelo núcleo, sem troca no Cargo.lock.
+chrono = { version = "0.4", features = ["clock", "std"] }
 tina = { path = ".." }
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["sync"] }

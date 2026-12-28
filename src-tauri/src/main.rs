@@ -799,7 +799,14 @@ fn main() {
             commands::backup_export,
             commands::backup_validate,
             commands::backup_import,
-            commands::backup_restart_app
+            commands::backup_restart_app,
+            commands::create_scheduled_task,
+            commands::list_scheduled_tasks,
+            commands::pause_scheduled_task,
+            commands::resume_scheduled_task,
+            commands::remove_scheduled_task,
+            commands::scheduled_task_runs,
+            commands::claim_due_scheduled_tasks
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar a aplicação desktop Tina");

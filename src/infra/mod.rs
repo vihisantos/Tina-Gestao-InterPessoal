@@ -46,6 +46,8 @@ mod professional_records;
 mod redis;
 /// Roteamento de demanda por habilidade publicada e carga (#34).
 pub mod routing;
+/// Tarefas programadas persistentes e claim idempotente (#26/#30).
+pub mod scheduled_tasks;
 /// Biblioteca de habilidades reutilizáveis e sua ligação com a execução (#39).
 pub mod skills;
 mod telemetry;

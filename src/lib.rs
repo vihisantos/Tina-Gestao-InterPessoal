@@ -551,8 +551,114 @@ impl TinaApp {
         }
     }
 
-    /// Abre acesso ao banco da instalaÃƒÂ§ÃƒÂ£o somente apÃƒÂ³s autorizaÃƒÂ§ÃƒÂ£o do
-    /// proprietÃƒÂ¡rio no backend. Os comandos Tauri usam apenas esta API.
+    /// Cria tarefa programada do proprietário (#26/#30). Sessão do dono
+    /// exigida; tarefa programada não herda privilégio de ninguém.
+    pub async fn owner_create_scheduled_task(
+        &self,
+        input: infra::scheduled_tasks::NewScheduledTask,
+    ) -> Result<infra::scheduled_tasks::ScheduledTask> {
+        self.require_owner(Operation::Write)?;
+        infra::scheduled_tasks::create_scheduled_task(
+            self.database.pool(),
+            &self.config.installation_id,
+            &input,
+            chrono::Utc::now(),
+        )
+        .await
+    }
+
+    /// Lista as tarefas programadas do proprietário (#26/#30).
+    pub async fn owner_list_scheduled_tasks(
+        &self,
+    ) -> Result<Vec<infra::scheduled_tasks::ScheduledTask>> {
+        self.require_owner(Operation::Read)?;
+        let tasks = infra::scheduled_tasks::list_scheduled_tasks(
+            self.database.pool(),
+            &self.config.installation_id,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(tasks)
+    }
+
+    /// Pausa uma tarefa programada ativa (#26/#30).
+    pub async fn owner_pause_scheduled_task(
+        &self,
+        task_id: &str,
+    ) -> Result<infra::scheduled_tasks::ScheduledTask> {
+        self.require_owner(Operation::Write)?;
+        infra::scheduled_tasks::pause_scheduled_task(
+            self.database.pool(),
+            &self.config.installation_id,
+            task_id,
+            chrono::Utc::now(),
+        )
+        .await
+    }
+
+    /// Retoma uma tarefa programada pausada (#26/#30).
+    pub async fn owner_resume_scheduled_task(
+        &self,
+        task_id: &str,
+    ) -> Result<infra::scheduled_tasks::ScheduledTask> {
+        self.require_owner(Operation::Write)?;
+        infra::scheduled_tasks::resume_scheduled_task(
+            self.database.pool(),
+            &self.config.installation_id,
+            task_id,
+            chrono::Utc::now(),
+        )
+        .await
+    }
+
+    /// Remove logicamente uma tarefa programada (#26/#30); o histórico
+    /// de execuções permanece.
+    pub async fn owner_remove_scheduled_task(&self, task_id: &str) -> Result<()> {
+        self.require_owner(Operation::Write)?;
+        infra::scheduled_tasks::remove_scheduled_task(
+            self.database.pool(),
+            &self.config.installation_id,
+            task_id,
+            chrono::Utc::now(),
+        )
+        .await
+    }
+
+    /// Histórico de execuções das tarefas programadas (#26/#30).
+    pub async fn owner_scheduled_task_runs(
+        &self,
+        task_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<infra::scheduled_tasks::ScheduledTaskRun>> {
+        self.require_owner(Operation::Read)?;
+        let runs = infra::scheduled_tasks::list_scheduled_task_runs(
+            self.database.pool(),
+            &self.config.installation_id,
+            task_id,
+            limit,
+        )
+        .await?;
+        self.require_owner(Operation::Read)?;
+        Ok(runs)
+    }
+
+    /// Verifica ocorrências vencidas com o app aberto e reivindica as
+    /// devidas de forma atômica e idempotente (#26/#30). Perdidas além
+    /// da tolerância viram `skipped`; nada executa com o app fechado.
+    pub async fn owner_claim_due_scheduled_tasks(
+        &self,
+    ) -> Result<infra::scheduled_tasks::ClaimOutcome> {
+        self.require_owner(Operation::Write)?;
+        infra::scheduled_tasks::claim_due_scheduled_tasks(
+            self.database.pool(),
+            &self.config.installation_id,
+            chrono::Utc::now(),
+        )
+        .await
+    }
+
+    /// Abre acesso ao banco da instalação somente após autorização do
+    /// proprietário no backend. Os comandos Tauri usam apenas esta API.
     pub fn owner_database(&self, operation: Operation) -> Result<AuthorizedOwnerDatabase<'_>> {
         self.require_owner(operation)?;
         Ok(AuthorizedOwnerDatabase {

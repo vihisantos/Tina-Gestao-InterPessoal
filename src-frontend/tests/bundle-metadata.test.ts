@@ -4,10 +4,12 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 // Guarda dos metadados do bundle Windows (Refs #187).
-// O bundle continua INATIVO: ativar a distribuição exige os gates da
-// Etapa 6 de docs/PLANO-MVP.md (gerar em Windows, instalação limpa,
-// upgrade e alpha). Este teste falha se a configuração regredir antes
-// dessa decisão, sem gerar instalador nenhum.
+// O bundle NSIS está ATIVO para gerar o instalador como artifact do
+// workflow instalador-windows, mas isso não é distribuição: instalação
+// limpa, upgrade em Windows real, publisher/copyright e alpha seguem
+// pendentes na Etapa 6 de docs/PLANO-MVP.md. Este teste falha se a
+// configuração regredir ou se um publicador for inventado antes da
+// decisão do proprietário.
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const srcTauri = join(repoRoot, 'src-tauri');
@@ -20,6 +22,8 @@ type TauriConfig = {
     active?: boolean;
     targets?: string[];
     category?: string;
+    publisher?: string;
+    copyright?: string;
     shortDescription?: string;
     longDescription?: string;
     licenseFile?: string;
@@ -65,12 +69,17 @@ function packageJsonVersion(manifestPath: string): string {
 }
 
 describe('metadados do bundle Windows (tauri.conf.json)', () => {
-  it('mantém o bundle inativo até os gates de distribuição', () => {
-    expect(config.bundle?.active).toBe(false);
+  it('mantém o bundle ativo somente para gerar o instalador NSIS', () => {
+    expect(config.bundle?.active).toBe(true);
   });
 
-  it('declara somente os alvos Windows NSIS e MSI', () => {
-    expect(config.bundle?.targets).toEqual(['nsis', 'msi']);
+  it('declara somente o alvo NSIS nesta etapa, sem MSI', () => {
+    expect(config.bundle?.targets).toEqual(['nsis']);
+  });
+
+  it('não inventa publisher nem copyright antes da decisão do proprietário', () => {
+    expect(config.bundle?.publisher).toBeUndefined();
+    expect(config.bundle?.copyright).toBeUndefined();
   });
 
   it('tem identificador e nome de produto presentes', () => {
@@ -126,7 +135,7 @@ describe('metadados do bundle Windows (tauri.conf.json)', () => {
     }
   });
 
-  it('configura o MSI em pt-BR com upgradeCode fixo e sem downgrade', () => {
+  it('preserva a configuração WiX em pt-BR com upgradeCode fixo e sem downgrade', () => {
     const windows = config.bundle?.windows;
     expect(windows?.allowDowngrades).toBe(false);
     expect(windows?.webviewInstallMode).toEqual({
@@ -143,5 +152,21 @@ describe('metadados do bundle Windows (tauri.conf.json)', () => {
     expect(config.bundle?.category).toBe('Business');
     expect(config.bundle?.shortDescription?.trim()).toBeTruthy();
     expect(config.bundle?.longDescription?.trim()).toBeTruthy();
+  });
+
+  it('gera o instalador em workflow separado, só como artifact com checksum', () => {
+    const workflow = readFileSync(
+      join(repoRoot, '.github', 'workflows', 'instalador-windows.yml'),
+      'utf8'
+    );
+    expect(workflow).toContain('workflow_dispatch');
+    expect(workflow).toContain('runs-on: windows-latest');
+    expect(workflow).toContain('tauri build --bundles nsis');
+    expect(workflow).toContain('Get-FileHash');
+    expect(workflow).toContain('SHA256');
+    expect(workflow).toContain('upload-artifact@');
+    // Artifact de execução não é release nem alpha publicado.
+    expect(workflow).not.toMatch(/gh release|action-gh-release|create-release/);
+    expect(workflow).toContain('contents: read');
   });
 });

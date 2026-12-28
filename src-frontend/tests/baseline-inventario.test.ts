@@ -34,10 +34,10 @@ describe('baseline-inventario (scripts/baseline-inventario.mjs)', () => {
     );
   });
 
-  it('detecta o bundle inativo e as migrations reais do repositório', () => {
+  it('detecta o bundle NSIS ativo e as migrations reais do repositório', () => {
     const data = baseline.collectBaseline(repoRoot, { exec: () => null });
-    expect(data.bundle.active).toBe(false);
-    expect(data.bundle.targets).toEqual(['msi', 'nsis']);
+    expect(data.bundle.active).toBe(true);
+    expect(data.bundle.targets).toEqual(['nsis']);
     expect(data.bundle.identifier).toBeTruthy();
     expect(data.migrations.items.length).toBeGreaterThan(0);
     const numbers = data.migrations.items.map((i: { number: number }) => i.number);
@@ -55,7 +55,7 @@ describe('baseline-inventario (scripts/baseline-inventario.mjs)', () => {
     const report = baseline.renderBaseline(data);
     expect(report).toContain('npm: ausente (não detectado)');
     expect(report).toContain('rustc: ausente (não detectado)');
-    expect(report).toContain('bundle.active: `false`');
+    expect(report).toContain('bundle.active: `true`');
   });
 
   it('não vaza segredos nem caminhos absolutos do usuário na saída', () => {

@@ -290,6 +290,30 @@ Estados: hover `brightness(1.05)`; active desce `1px`; focus-visible contorno
 layout (`header`, `.grid`, `footer`) ficam em `+page.svelte`. Se um desses padrões
 aparecer em uma segunda tela, ele deve virar componente antes de ser copiado.
 
+### 8.6 Shell e chat (redesign aprovado em 27/12/2026)
+
+- **Sidebar fina recolhível** no lugar das abas: Nova conversa em destaque,
+  áreas com ícone discreto (Chat, Comando Central, Organizações, Organograma,
+  Caixa de entrada com contador real de pendências, Tools, Pessoal),
+  conversas alinhadas à esquerda truncando em uma linha, Ajustes e perfil do
+  proprietário no rodapé. Nenhuma área some; recolhida, sobra o botão de abrir.
+- **Início limpo e centrado**: mascote oficial flutuando, saudação com o nome
+  do proprietário e a hora do dia, composer grande em pílula e sugestões
+  rápidas que preenchem e enviam pelo fluxo de chat existente. Sem suporte
+  real de anexar ou microfone, nenhum botão morto é exibido.
+- **Conversa sem card gigante**: largura de leitura de ~760px, mensagem do
+  proprietário em balão rosa claro à direita, Tina em texto puro com a
+  mascotinha ao lado, título com renomear em ícone, pendências em barrinha
+  fina e composer fixo embaixo.
+- **Bloquear visível no topo** sempre; no mobile a sidebar fica escondida
+  atrás do botão de menu e Bloquear vira só o cadeado. Fechada, a sidebar
+  sai também do Tab e da tecnologia assistiva (`inert` + `visibility`).
+- **Cartões de decisão** (plano de ações e proposta) ficam entre o histórico
+  e o composer numa área com teto de altura e rolagem própria: plano ou
+  proposta longa nunca empurra os botões de aprovar/recusar nem o composer
+  para fora da tela.
+- Referência apenas de layout; nenhuma marca ou asset de terceiros entra.
+
 ---
 
 ## 9. Movimento

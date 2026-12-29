@@ -227,6 +227,8 @@ a issue:
   operação; unicidade de outra entidade dentro da mesma
   transação é invariante interna e continua genérica, assim
   como a segunda organização pessoal mantém a orientação
-  própria da regra de uma por instalação. Cargo e funcionário
-  duplicados ganharam teste executando o caminho real do dono,
+  própria da regra de uma por instalação. Funcionário duplicado bate antes no
+  trigger de identidade (migration 024), cuja mensagem estática
+  conhecida também classifica para a mesma orientação. Cargo e
+  funcionário duplicados ganharam teste executando o caminho real do dono,
   somando aos de empresa e departamento já existentes.

@@ -120,6 +120,17 @@ impl TinaError {
             || format!("Não foi possível concluir a operação de {operation}. Tente novamente.");
         match self {
             TinaError::Database(sqlx::Error::RowNotFound) => IPC_NOT_FOUND_MESSAGE.to_string(),
+            // M2 (#169): funcionário duplicado no mesmo cargo bate
+            // antes no trigger de identidade (migration 024), cuja
+            // mensagem estática é conhecida; a matrícula é sempre
+            // gerada na criação, então o conflito é o nome repetido
+            // no cargo, e a orientação é a mesma do UNIQUE.
+            TinaError::Database(sqlx::Error::Database(db))
+                if operation == "funcionários" && db.message() == "employee identity conflict" =>
+            {
+                "Já existe um funcionário com esse nome neste cargo. Use outro nome e tente novamente."
+                    .to_string()
+            }
             // M2 (#169): código/nome duplicado nas áreas organizacionais
             // ganha mensagem de domínio específica, sem expor tabela,
             // coluna ou texto do SQLite. A classificação lê a constraint

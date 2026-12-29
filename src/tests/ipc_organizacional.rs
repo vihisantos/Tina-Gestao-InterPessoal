@@ -1703,14 +1703,15 @@ async fn duplicidade_real_de_cargo_e_funcionario_tem_mensagem_de_dominio() {
     app.owner_create_employee(&position.id, "Funcionária M2", None, None)
         .await
         .expect("employee");
-    let duplicate_employee = app
+    let duplicate_employee_error = app
         .owner_create_employee(&position.id, "Funcionária M2", None, None)
         .await
-        .unwrap_err()
-        .ipc_message("funcionários");
+        .unwrap_err();
+    let duplicate_employee = duplicate_employee_error.ipc_message("funcionários");
     assert_eq!(
         duplicate_employee,
-        "Já existe um funcionário com esse nome neste cargo. Use outro nome e tente novamente."
+        "Já existe um funcionário com esse nome neste cargo. Use outro nome e tente novamente.",
+        "erro bruto: {duplicate_employee_error:?}"
     );
     assert_sem_detalhe_interno(&duplicate_employee);
 

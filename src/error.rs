@@ -120,6 +120,17 @@ impl TinaError {
             || format!("Não foi possível concluir a operação de {operation}. Tente novamente.");
         match self {
             TinaError::Database(sqlx::Error::RowNotFound) => IPC_NOT_FOUND_MESSAGE.to_string(),
+            // M2 (#169): funcionário duplicado no mesmo cargo bate
+            // antes no trigger de identidade (migration 024), cuja
+            // mensagem estática é conhecida; a matrícula é sempre
+            // gerada na criação, então o conflito é o nome repetido
+            // no cargo, e a orientação é a mesma do UNIQUE.
+            TinaError::Database(sqlx::Error::Database(db))
+                if operation == "funcionários" && db.message() == "employee identity conflict" =>
+            {
+                "Já existe um funcionário com esse nome neste cargo. Use outro nome e tente novamente."
+                    .to_string()
+            }
             // M2 (#169): código/nome duplicado nas áreas organizacionais
             // ganha mensagem de domínio específica, sem expor tabela,
             // coluna ou texto do SQLite. A classificação lê a constraint
@@ -476,18 +487,25 @@ fn unique_violation_message(
     {
         "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
             .to_string()
-    } else if [
-        "companies.name",
-        "departments.code",
-        "positions.name",
-        "employees.name",
-    ]
-    .iter()
-    .any(|column| detail.contains(column))
-    {
-        format!(
-            "Já existe um registro com esse código ou nome em {operation}. Use outro e tente novamente."
-        )
+    } else if let Some(message) = match operation {
+        // A coluna precisa casar com a área da operação: unicidade
+        // de outra entidade dentro da mesma transação é invariante
+        // interna e não vira orientação de duplicidade do usuário.
+        "empresas" if detail.contains("companies.name") => Some(
+            "Já existe uma empresa com esse nome nesta instalação. Use outro nome e tente novamente.",
+        ),
+        "departamentos" if detail.contains("departments.code") => Some(
+            "Já existe um departamento com esse código nesta empresa. Use outro código e tente novamente.",
+        ),
+        "cargos" if detail.contains("positions.name") => Some(
+            "Já existe um cargo com esse nome neste departamento. Use outro nome e tente novamente.",
+        ),
+        "funcionários" if detail.contains("employees.name") => Some(
+            "Já existe um funcionário com esse nome neste cargo. Use outro nome e tente novamente.",
+        ),
+        _ => None,
+    } {
+        message.to_string()
     } else {
         generic()
     }
@@ -501,9 +519,16 @@ fn contains_internal_detail(message: &str) -> bool {
         "sqlx",
         "sqlite",
         "select ",
+        "select*",
         "insert into",
+        "replace into",
         "delete from",
         "update ",
+        "on conflict",
+        "union select",
+        "union all",
+        "group by",
+        "order by",
         "drop table",
         "drop index",
         "alter table",
@@ -516,7 +541,26 @@ fn contains_internal_detail(message: &str) -> bool {
         "vacuum",
         "no such table",
         "no such column",
+        "no such index",
+        "no such trigger",
+        "no such view",
+        "no such module",
         "has no column",
+        "readonly database",
+        "attempt to write a readonly",
+        "disk image is malformed",
+        "database disk image",
+        "is not a database",
+        "not a database",
+        "foreign key mismatch",
+        "datatype mismatch",
+        "database schema has changed",
+        "malformed database schema",
+        "unable to open database",
+        "database or disk is full",
+        "error returned from database",
+        "table already exists",
+        "index already exists",
         "unique constraint",
         "foreign key constraint",
         "constraint failed",
@@ -527,12 +571,33 @@ fn contains_internal_detail(message: &str) -> bool {
         "checksum",
         ".db",
         ".sqlite",
+        ".sqlite3",
+        ".sql",
         "tina.toml",
         "/home/",
         "/users/",
         "/tmp/",
         "/var/",
+        "/etc/",
+        "/opt/",
+        "/usr/",
+        "/root/",
+        "/mnt/",
+        "/media/",
+        "/srv/",
+        "/proc/",
+        "/dev/",
+        "/sys/",
+        "/private/",
+        "/volumes/",
         "~/",
+        "../",
+        "file://",
+        "$home/",
+        "${home}",
+        "%userprofile%",
+        "%localappdata%",
+        "%temp%",
         "appdata",
         "\\\\",
         // Credenciais e segredos nunca atravessam, mesmo embutidos

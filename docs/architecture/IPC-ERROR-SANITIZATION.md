@@ -192,3 +192,43 @@ si (serialização IPC e `State`) não é exercitada, porque não carrega
 regra de escopo; se um harness `tauri/test` for adotado no futuro,
 ele cobre essa casca. Com isso o N1 fecha, sem fechar a #169, cujos
 demais resíduos seguem na issue.
+
+## Menores M1 e M2 da #169 — marcadores e código duplicado
+
+O núcleo de M1 e M2 já tinha pousado em etapas anteriores
+(marcadores `PRAGMA`/caminho Windows e mensagem de duplicidade);
+esta etapa fecha as lacunas restantes verificáveis, sem fechar
+a issue:
+
+- **M1**: a segunda camada barra também caminhos Unix fora da
+  lista inicial (`/etc/`, `/opt/`, `/usr/`, `/root/`, `/mnt/`,
+  `/media/`, `/srv/`, `/proc/`, `/dev/`, `/sys/`, `/private/`,
+  `/Volumes/`), forma relativa com `../`, `file://`, variáveis
+  de ambiente de caminho (`$HOME/`, `%USERPROFILE%`,
+  `%LOCALAPPDATA%`, `%TEMP%`), extensões internas (`.sqlite3`,
+  `.sql`), fragmentos SQL (`REPLACE INTO`, `ON CONFLICT`,
+  `SELECT*`, `UNION SELECT/ALL`, `GROUP BY`, `ORDER BY`) e
+  textos crus do SQLite (`no such index/trigger/view/module`,
+  banco somente leitura, imagem malformada, schema alterado,
+  `unable to open database`). Mensagens legítimas em pt-BR com
+  data, horário, proporção e alternativa com barra (`e/ou`)
+  continuam atravessando, com teste permanente dos dois lados.
+  Limite declarado: caminho relativo Unix sem `../`
+  (`dados/arquivo`) não é distinguível de texto comum com barra
+  e segue fora da segunda camada; as variantes internas nunca
+  atravessam como texto livre, então esse fragmento só chegaria
+  embutido numa mensagem de domínio futura.
+- **M2**: a mensagem de duplicidade nomeia a entidade e o
+  escopo — empresa com esse nome nesta instalação,
+  departamento com esse código nesta empresa, cargo com esse
+  nome neste departamento e funcionário com esse nome neste
+  cargo — sem tabela, coluna, índice ou texto do SQLite. A
+  classificação exige que a coluna violada case com a área da
+  operação; unicidade de outra entidade dentro da mesma
+  transação é invariante interna e continua genérica, assim
+  como a segunda organização pessoal mantém a orientação
+  própria da regra de uma por instalação. Funcionário duplicado bate antes no
+  trigger de identidade (migration 024), cuja mensagem estática
+  conhecida também classifica para a mesma orientação. Cargo e
+  funcionário duplicados ganharam teste executando o caminho real do dono,
+  somando aos de empresa e departamento já existentes.

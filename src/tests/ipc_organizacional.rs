@@ -38,6 +38,12 @@ fn assert_sem_detalhe_interno(message: &str) {
         "c:\\",
         "pragma",
         "c:/",
+        "/etc/",
+        "/opt/",
+        "/usr/",
+        "readonly database",
+        "replace into",
+        "on conflict",
     ] {
         assert!(
             !lowered.contains(marker),
@@ -719,7 +725,7 @@ async fn test_ipc_organizacional_fluxo_completo() {
     let duplicate_msg = duplicate.unwrap_err().ipc_message("departamentos");
     assert_eq!(
         duplicate_msg,
-        "Já existe um registro com esse código ou nome em departamentos. Use outro e tente novamente."
+        "Já existe um departamento com esse código nesta empresa. Use outro código e tente novamente."
     );
     assert_sem_detalhe_interno(&duplicate_msg);
 
@@ -1593,9 +1599,121 @@ async fn segunda_organizacao_pessoal_nao_e_codigo_ou_nome_duplicado() {
         .ipc_message("empresas");
     assert_eq!(
         duplicate_name,
-        "Já existe um registro com esse código ou nome em empresas. Use outro e tente novamente."
+        "Já existe uma empresa com esse nome nesta instalação. Use outro nome e tente novamente."
     );
     assert_sem_detalhe_interno(&duplicate_name);
+
+    drop(app);
+    cleanup_test_db(&path_str);
+}
+
+/// M1 (#169): marcadores que ainda atravessavam a segunda camada —
+/// caminhos Unix fora da lista inicial, formas relativas e de
+/// ambiente, fragmentos SQL e textos crus do SQLite — genericizam,
+/// sem barrar mensagem de domínio legítima em pt-BR.
+#[test]
+fn ipc_message_m1_169_marcadores_unix_sql_e_sqlite() {
+    for contaminada in [
+        "falha ao gravar em /etc/tina/arquivo",
+        "falha ao gravar em /opt/tina/dados",
+        "falha ao gravar em /usr/local/tina/arquivo",
+        "falha ao gravar em /root/dados/arquivo",
+        "falha ao gravar em ../dados/arquivo",
+        "falha em file:///etc/tina/arquivo",
+        "falha em $HOME/dados/arquivo",
+        "falha em %USERPROFILE%\\dados\\arquivo",
+        "REPLACE INTO employees VALUES (?)",
+        "INSERT INTO employees VALUES (?) ON CONFLICT DO NOTHING",
+        "SELECT*FROM employees",
+        "no such index: idx_employees",
+        "attempt to write a readonly database",
+        "database disk image is malformed",
+        "unable to open database file",
+        "falha no arquivo de migração 047.sql",
+        "falha no arquivo dados.sqlite3",
+    ] {
+        for msg in [
+            TinaError::Validation(contaminada.into()).ipc_message("funcionários"),
+            TinaError::Other(contaminada.into()).ipc_message("funcionários"),
+        ] {
+            assert_eq!(
+                msg, "Não foi possível concluir a operação de funcionários. Tente novamente.",
+                "{contaminada}"
+            );
+            assert_sem_detalhe_interno(&msg);
+        }
+    }
+
+    // Legítimas em pt-BR continuam atravessando: data, alternativa
+    // com barra, horário, proporção e orientação de domínio.
+    for legitima in [
+        "reunião em 29/12/2026 às 10:30 inválida",
+        "escolha empresa e/ou departamento antes de salvar",
+        "proporção 1:2 inválida para o cargo",
+        "o funcionário já está desativado",
+        "nome do departamento é obrigatório",
+    ] {
+        let msg = TinaError::Validation(legitima.into()).ipc_message("funcionários");
+        assert_eq!(msg, format!("validação falhou: {legitima}"));
+    }
+}
+
+/// M2 (#169): duplicidade real de cargo e de funcionário pelo
+/// caminho do dono devolve mensagem de domínio específica do
+/// escopo, sem tabela, coluna ou texto do SQLite. Empresa e
+/// departamento já são cobertos nos testes acima.
+#[tokio::test]
+async fn duplicidade_real_de_cargo_e_funcionario_tem_mensagem_de_dominio() {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-ipc-169-m2-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+
+    let app = crate::TinaApp::initialize_at(&path, "ipc-169-m2-install", "owner-ipc-169-m2")
+        .await
+        .expect("initialize app");
+    app.unlock_owner_for_test().expect("unlock for test");
+
+    let company = app
+        .owner_create_company("Empresa M2")
+        .await
+        .expect("company");
+    let department = app
+        .owner_create_department(&company.id, "OPS", "Operações", None)
+        .await
+        .expect("department");
+    let position = app
+        .owner_create_position(&department.id, "Analista", 2, 500, None)
+        .await
+        .expect("position");
+
+    let duplicate_position = app
+        .owner_create_position(&department.id, "Analista", 3, 600, None)
+        .await
+        .unwrap_err()
+        .ipc_message("cargos");
+    assert_eq!(
+        duplicate_position,
+        "Já existe um cargo com esse nome neste departamento. Use outro nome e tente novamente."
+    );
+    assert_sem_detalhe_interno(&duplicate_position);
+
+    app.owner_create_employee(&position.id, "Funcionária M2", None, None)
+        .await
+        .expect("employee");
+    let duplicate_employee_error = app
+        .owner_create_employee(&position.id, "Funcionária M2", None, None)
+        .await
+        .unwrap_err();
+    let duplicate_employee = duplicate_employee_error.ipc_message("funcionários");
+    assert_eq!(
+        duplicate_employee,
+        "Já existe um funcionário com esse nome neste cargo. Use outro nome e tente novamente.",
+        "erro bruto: {duplicate_employee_error:?}"
+    );
+    assert_sem_detalhe_interno(&duplicate_employee);
 
     drop(app);
     cleanup_test_db(&path_str);

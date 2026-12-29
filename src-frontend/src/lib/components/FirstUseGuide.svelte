@@ -385,6 +385,9 @@
               onKeyChanged?.(configured);
             }}
           />
+          {#if !hasKey}
+            <p class="hint">O botão Continuar libera depois que a chave estiver salva.</p>
+          {/if}
           <div class="actions">
             <button
               class="primary"
@@ -398,9 +401,6 @@
               Pular por agora
             </button>
           </div>
-          {#if !hasKey}
-            <p class="hint">O botão Continuar libera depois que a chave estiver salva.</p>
-          {/if}
         </section>
       {:else if step === 'organizacao'}
         <section aria-label="Sua organização">
@@ -508,6 +508,9 @@
             </div>
           {/if}
           {#if error}<p class="error" role="alert">{error}</p>{/if}
+          <p class="hint">
+            Se deixar para depois, você aprova na tela Pessoal, abrindo o funcionário.
+          </p>
           <div class="actions">
             <button
               class="primary"
@@ -521,9 +524,6 @@
               Aprovar depois
             </button>
           </div>
-          <p class="hint">
-            Se deixar para depois, você aprova na tela Pessoal, abrindo o funcionário.
-          </p>
         </section>
       {:else}
         <section aria-label="Tudo pronto">
@@ -560,25 +560,29 @@
 {/if}
 
 <style>
+  /* O painel cabe na janela: quem rola é o conteúdo da etapa, e as
+     ações ficam fixas no rodapé do cartão, sempre visíveis. */
   .guide {
-    min-height: 100dvh;
+    height: 100dvh;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    place-items: start center;
-    padding: 2rem 1rem 3rem;
-    overflow-y: auto;
+    grid-template-rows: minmax(0, 1fr);
+    place-items: center;
+    padding: 1rem;
   }
   .panel {
     width: min(44rem, 100%);
     min-width: 0;
+    min-height: 0;
+    max-height: 100%;
     display: flex;
     flex-direction: column;
-    gap: 1.4rem;
+    gap: 1rem;
     background: var(--tina-surface);
     border: 1px solid var(--tina-border);
     border-radius: var(--tina-radius-lg);
     box-shadow: var(--tina-shadow-card);
-    padding: 2rem;
+    padding: 1.5rem 2rem;
   }
   .panel.checking {
     align-items: center;
@@ -586,6 +590,7 @@
     color: var(--tina-text-muted);
   }
   header {
+    flex: none;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -593,8 +598,8 @@
     gap: 0.6rem;
   }
   .mascot {
-    width: 6rem;
-    height: 6rem;
+    width: 4.5rem;
+    height: 4.5rem;
     object-fit: contain;
   }
   @media (prefers-reduced-motion: no-preference) {
@@ -665,13 +670,21 @@
     color: var(--tina-pink-deep);
   }
   section {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 1rem;
     min-width: 0;
+    padding-inline: 0.25rem;
   }
   section :global(.card) {
     min-width: 0;
+  }
+  /* Filhos da etapa não encolhem: quem sobra rola dentro da seção. */
+  section > :global(*) {
+    flex: none;
   }
   h2 {
     margin: 0;
@@ -760,10 +773,17 @@
     line-height: 1.6;
   }
   .actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 1;
+    margin-top: auto;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 0.6rem;
+    background: var(--tina-surface);
+    border-top: 1px solid var(--tina-border);
+    padding-block: 0.8rem 0.25rem;
   }
   .primary,
   .secondary,
@@ -817,6 +837,7 @@
     font-weight: 600;
   }
   footer {
+    flex: none;
     display: flex;
     justify-content: center;
     border-top: 1px solid var(--tina-border);
@@ -830,8 +851,8 @@
       border: 0;
       border-radius: 0;
       box-shadow: none;
-      min-height: 100dvh;
-      padding: 1.4rem 1.1rem 2rem;
+      height: 100%;
+      padding: 1.1rem 1.1rem 1rem;
     }
     .step-label {
       display: none;
@@ -840,8 +861,11 @@
       display: inline;
     }
     .mascot {
-      width: 4.5rem;
-      height: 4.5rem;
+      width: 3.5rem;
+      height: 3.5rem;
+    }
+    h1 {
+      font-size: 1.35rem;
     }
   }
 </style>

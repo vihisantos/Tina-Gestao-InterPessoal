@@ -42,6 +42,26 @@ Somente o proprietário, com a sessão desbloqueada, cria, pausa,
 retoma, remove e verifica tarefas. Tarefa programada não herda
 privilégio de ninguém e não contorna aprovações nem permissões.
 
+## Limites de tamanho na criação
+
+O backend valida o tamanho já na criação, para a tarefa não nascer
+condenada a falhar no disparo:
+
+- Título de até 120 caracteres, o mesmo teto de título de conversa
+  do chat, porque o título vira nome da conversa no disparo.
+- Instrução de até 2000 caracteres, o mesmo teto de tarefa da
+  delegação e o limite que a tela já declara nos campos.
+- Título e instrução juntos precisam caber na mensagem que o disparo
+  entrega à conversa da Tina ou do funcionário, cujo limite é de
+  4032 bytes (`MAX_USER_MESSAGE_BYTES`, o limite de mensagem do
+  usuário do chat, derivado do orçamento de contexto). Os tetos em
+  caracteres sozinhos não garantem isso com texto acentuado ou
+  emoji, que ocupam mais de um byte por caractere; nesse caso a
+  criação é recusada com aviso para encurtar a instrução, e nada é
+  gravado. Tarefa criada antes desta validação que já esteja acima
+  do limite combinado continua falhando no disparo com o motivo no
+  histórico; removê-la e recriar mais curta resolve.
+
 ## Tipos de agendamento
 
 - **Uma vez**: data e horário únicos. Depois de reivindicada (ou de
@@ -149,7 +169,5 @@ Tina fechada.
   termina ou falha; o histórico registra o desfecho).
 - Erro tipado de geração ocupada no lugar do marcador de texto comum
   aos produtores (chat da Tina e executor do funcionário).
-- Validar na criação se título + instrução cabem no limite do
-  executor do funcionário, em vez de registrar `failed` no disparo.
 
 Refs #26, Refs #30.

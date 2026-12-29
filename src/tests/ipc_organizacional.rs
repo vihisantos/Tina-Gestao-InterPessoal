@@ -864,17 +864,33 @@ async fn leitura_pontual_nao_revela_existencia_de_outra_instalacao() {
         .await
         .expect("emp2");
 
-    // Sessão bloqueada nega a leitura pontual antes de qualquer
-    // distinção de existência.
-    let locked = app
-        .owner_get_company(&comp1.id)
-        .await
-        .unwrap_err()
-        .ipc_message("empresas");
-    assert!(
-        locked.contains("sessão do proprietário bloqueada"),
-        "{locked}"
-    );
+    // Sessão bloqueada nega a leitura pontual das quatro entidades
+    // antes de qualquer distinção de existência.
+    let locked_messages = [
+        app.owner_get_company(&comp1.id)
+            .await
+            .unwrap_err()
+            .ipc_message("empresas"),
+        app.owner_get_department(&dept1.id)
+            .await
+            .unwrap_err()
+            .ipc_message("departamentos"),
+        app.owner_get_position(&pos1.id)
+            .await
+            .unwrap_err()
+            .ipc_message("cargos"),
+        app.owner_get_employee(&emp1.id)
+            .await
+            .unwrap_err()
+            .ipc_message("funcionários"),
+    ];
+    for locked in &locked_messages {
+        assert!(
+            locked.contains("sessão do proprietário bloqueada"),
+            "{locked}"
+        );
+        assert_sem_detalhe_interno(locked);
+    }
 
     app.unlock_owner_for_test().expect("unlock for test");
 

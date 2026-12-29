@@ -34,6 +34,7 @@
     onLock,
     info,
     infoFailed = false,
+    infoRetrying = false,
     onRetryInfo,
     readyEvent,
     pingResult,
@@ -51,6 +52,8 @@
     info: BootstrapInfo | null;
     /** Leitura do estado do app falhou; distingue de leitura em andamento. */
     infoFailed?: boolean;
+    /** Nova leitura em andamento depois de uma falha; trava o botão. */
+    infoRetrying?: boolean;
     /** Tenta ler o estado do app de novo, a partir do cartão do banco. */
     onRetryInfo?: () => void;
     readyEvent: boolean;
@@ -447,22 +450,32 @@
             <Card title="O app neste computador">
               {#snippet badge()}
                 <Badge tone={appOpen ? 'ok' : 'default'}>
-                  {appOpen ? 'aberto' : appReadFailed ? 'atenção' : 'abrindo'}
+                  {appOpen
+                    ? 'aberto'
+                    : infoRetrying
+                      ? 'lendo de novo'
+                      : appReadFailed
+                        ? 'atenção'
+                        : 'abrindo'}
                 </Badge>
               {/snippet}
               <p class="value">
                 {info
                   ? info.message
-                  : infoFailed
-                    ? 'Não consegui ler o estado do app.'
-                    : 'Lendo o estado do app…'}
+                  : infoRetrying
+                    ? 'Lendo o estado do app de novo…'
+                    : infoFailed
+                      ? 'Não consegui ler o estado do app.'
+                      : 'Lendo o estado do app…'}
               </p>
               <p class="detail">
                 {appOpen
                   ? 'A tela já abriu por completo.'
-                  : appReadFailed
-                    ? 'Não consegui confirmar a abertura completa da tela.'
-                    : 'A tela ainda está abrindo, aguarde um instante.'}
+                  : infoRetrying
+                    ? 'Tentando ler o estado do app de novo, aguarde um instante.'
+                    : appReadFailed
+                      ? 'Não consegui confirmar a abertura completa da tela.'
+                      : 'A tela ainda está abrindo, aguarde um instante.'}
               </p>
             </Card>
             <Card title="Banco local">
@@ -472,9 +485,11 @@
                     ? info.databaseReady
                       ? 'pronto'
                       : 'não pronto'
-                    : infoFailed
-                      ? 'não leu'
-                      : 'verificando'}
+                    : infoRetrying
+                      ? 'lendo de novo'
+                      : infoFailed
+                        ? 'não leu'
+                        : 'verificando'}
                 </Badge>
               {/snippet}
               {#if info}
@@ -482,10 +497,15 @@
                   {#each pathSegments as segment, index (index)}{segment}{#if index < pathSegments.length - 1}<wbr />{/if}{/each}
                 </p>
               {:else}
-                <p class="value" role={infoFailed ? 'alert' : undefined}>
-                  {infoFailed
-                    ? 'Não consegui localizar seus dados neste computador.'
-                    : 'Localizando seus dados neste computador…'}
+                <p
+                  class="value"
+                  role={infoRetrying ? 'status' : infoFailed ? 'alert' : undefined}
+                >
+                  {infoRetrying
+                    ? 'Lendo de novo onde seus dados ficam…'
+                    : infoFailed
+                      ? 'Não consegui localizar seus dados neste computador.'
+                      : 'Localizando seus dados neste computador…'}
                 </p>
               {/if}
               <p class="detail">
@@ -493,12 +513,21 @@
                   ? info.databaseReady
                     ? 'Seus dados ficam neste computador, sem serviço externo.'
                     : 'O banco local ainda não está pronto para uso.'
-                  : infoFailed
-                    ? 'A leitura do estado do app falhou, então não sei dizer onde seus dados ficam agora.'
-                    : 'Ainda lendo onde seus dados ficam neste computador.'}
+                  : infoRetrying
+                    ? 'Tentando ler de novo, aguarde um instante.'
+                    : infoFailed
+                      ? 'A leitura do estado do app falhou, então não sei dizer onde seus dados ficam agora.'
+                      : 'Ainda lendo onde seus dados ficam neste computador.'}
               </p>
               {#if !info && infoFailed && onRetryInfo}
-                <Button onclick={onRetryInfo}>Tentar ler de novo</Button>
+                <Button
+                  disabled={infoRetrying}
+                  onclick={() => {
+                    if (!infoRetrying) onRetryInfo();
+                  }}
+                >
+                  {infoRetrying ? 'Lendo de novo…' : 'Tentar ler de novo'}
+                </Button>
               {/if}
             </Card>
             <Card title="Comunicação interna">

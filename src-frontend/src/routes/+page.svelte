@@ -81,6 +81,10 @@
 
   let info = $state<BootstrapInfo | null>(null);
   let infoFailed = $state(false);
+  let infoRetrying = $state(false);
+  // Época da leitura do estado em andamento; evita leituras
+  // concorrentes na mesma sessão (clique repetido no Diagnóstico).
+  let infoLoadEpoch: number | null = null;
   let error = $state<string | null>(null);
   let pingResult = $state<string | null>(null);
   let pingFailed = $state(false);
@@ -1074,7 +1078,7 @@
     chats = []; messages = []; selected = ''; partial = ''; draft = ''; apiKey = '';
     hasKey = false; chatBusy = false; chatLoading = false; generating = false;
     cancelling = false; retryMessageId = ''; runId = ''; renaming = false; renameDraft = '';
-    chatError = ''; info = null; infoFailed = false; pendingSend = null;
+    chatError = ''; info = null; infoFailed = false; infoRetrying = false; pendingSend = null;
     centralMetrics = null; centralLoading = false; centralError = '';
     supervisionMetrics = null; supervisionError = '';
     pendingSummary = null; pendingLoading = false; pendingError = ''; pendingLoaded = false;
@@ -1161,6 +1165,13 @@
 
   async function loadBootstrap() {
     const epoch = ownerEpoch;
+    // Uma leitura por vez na mesma sessão: clique repetido em
+    // "Tentar ler de novo" não dispara leituras concorrentes.
+    if (infoLoadEpoch === epoch) return;
+    infoLoadEpoch = epoch;
+    // Relendo depois de uma falha, o Diagnóstico mostra "lendo de
+    // novo" com o botão desabilitado até a leitura terminar.
+    if (infoFailed) infoRetrying = true;
     try {
       const result = await invoke<BootstrapInfo>('bootstrap');
       if (epoch !== ownerEpoch) return;
@@ -1175,6 +1186,11 @@
       info = null;
       infoFailed = true;
       error = String(cause);
+    } finally {
+      if (infoLoadEpoch === epoch) infoLoadEpoch = null;
+      // Sucesso ou falha, o estado "lendo de novo" termina aqui; a
+      // sessão nova já foi limpa por clearPrivateState.
+      if (epoch === ownerEpoch) infoRetrying = false;
     }
   }
 
@@ -1825,6 +1841,7 @@
   onLock={lockOwner}
   {info}
   {infoFailed}
+  {infoRetrying}
   onRetryInfo={() => void loadBootstrap()}
   {readyEvent}
   {pingResult}

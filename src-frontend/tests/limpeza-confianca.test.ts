@@ -15,6 +15,7 @@ type DiagnosticoOverrides = {
   } | null;
   pingFailed?: boolean;
   infoFailed?: boolean;
+  infoRetrying?: boolean;
   readyEvent?: boolean;
   onRetryInfo?: () => void;
 };
@@ -37,6 +38,7 @@ function renderDiagnostico(pingResult: string | null, overrides: DiagnosticoOver
             }
           : overrides.info,
       infoFailed: overrides.infoFailed ?? false,
+      infoRetrying: overrides.infoRetrying ?? false,
       onRetryInfo: overrides.onRetryInfo,
       readyEvent: overrides.readyEvent ?? true,
       pingResult,
@@ -116,6 +118,33 @@ describe('Diagnóstico em Ajustes sem jargão', () => {
     expect(view.queryByText('abrindo')).toBeNull();
     view.getByRole('button', { name: 'Tentar ler de novo' }).click();
     expect(onRetryInfo).toHaveBeenCalledTimes(1);
+  });
+
+  it('relendo depois da falha, mostra lendo de novo e trava o botão', () => {
+    const onRetryInfo = vi.fn();
+    const view = renderDiagnostico(null, {
+      info: null,
+      infoFailed: true,
+      infoRetrying: true,
+      readyEvent: false,
+      onRetryInfo
+    });
+    // Os dois cartões dizem que a nova leitura está em andamento, sem
+    // manter o "não leu"/"atenção" da falha anterior.
+    expect(view.getAllByText('lendo de novo')).toHaveLength(2);
+    expect(view.queryByText('não leu')).toBeNull();
+    expect(view.queryByText('atenção')).toBeNull();
+    expect(view.getByRole('status').textContent).toContain(
+      'Lendo de novo onde seus dados ficam…'
+    );
+    expect(view.queryByRole('alert')).toBeNull();
+    // Botão desabilitado durante a nova leitura; clique repetido não
+    // chama a leitura de novo.
+    const botao = view.getByRole('button', { name: 'Lendo de novo…' });
+    expect((botao as HTMLButtonElement).disabled).toBe(true);
+    botao.click();
+    botao.click();
+    expect(onRetryInfo).not.toHaveBeenCalled();
   });
 
   it('estado lido encerra o abrindo mesmo sem o evento de abertura', () => {

@@ -106,9 +106,11 @@ protocol-relative comum; e a rota de streaming
 código (`NVIDIA HTTP <código>`), virando a mesma orientação
 por faixa da classificação, sem texto do provedor.
 
-Segue aberto na #169: N1 (harness `tauri/test` para executar o
-ramo do command). Com o M3 restante, a adoção de `ipc_message`
-nos comandos IPC fecha, sem fechar a issue.
+Na época desta etapa, seguia aberto na #169 o N1 (harness
+`tauri/test` para executar o ramo do command), fechado depois
+pela seção "N1 da #169" ao fim deste documento. Com o M3
+restante, a adoção de `ipc_message` nos comandos IPC fecha,
+sem fechar a issue.
 
 ## Menores da auditoria da PR #196
 
@@ -163,8 +165,9 @@ nos comandos IPC fecha, sem fechar a issue.
   indistinguível de userinfo com `)`, como já valia para a
   vírgula colada.
 
-Segue aberto na #169: N1 (harness `tauri/test` para executar o
-ramo do command).
+Na época desta etapa, seguia aberto na #169 o N1 (harness
+`tauri/test` para executar o ramo do command), fechado pela
+seção seguinte.
 
 ## N1 da #169 — ramo da leitura pontual executado em teste
 

@@ -222,13 +222,12 @@ describe('PendingSummary', () => {
 
 describe('AttentionInbox', () => {
   it('contratação proposta aparece no total e no filtro do chat, sem sumir', async () => {
-    invokeMock.mockResolvedValue(
-      summary({ executionReviewsPending: 2, hiringRequestsPending: 1 })
-    );
-    const view = render(AttentionInbox);
-    await waitFor(() =>
-      expect(view.getByText(/pendências aguardando você, somando todas as filas/)).toBeTruthy()
-    );
+    const view = render(AttentionInbox, {
+      props: {
+        summary: summary({ executionReviewsPending: 2, hiringRequestsPending: 1 })
+      }
+    });
+    expect(view.getByText(/pendências aguardando você, somando todas as filas/)).toBeTruthy();
     expect(view.container.querySelector('.summary strong')?.textContent).toBe('3');
     expect(view.getByText('1 contratação proposta aguardando sua decisão')).toBeTruthy();
     expect(
@@ -242,5 +241,55 @@ describe('AttentionInbox', () => {
     );
     expect(view.getByText(/1 item nesta visão, de 3 no total/)).toBeTruthy();
     expect(view.queryByText(/resultados aguardando sua revisão/)).toBeNull();
+  });
+
+  it('consome a fonte única sem buscar o resumo por conta própria', async () => {
+    const onRefresh = vi.fn();
+    const shared = summary({ executionReviewsPending: 2, hiringRequestsPending: 1 });
+    const view = render(AttentionInbox, {
+      props: { summary: shared, onRefresh }
+    });
+    // Nenhuma leitura própria: o número exibido é o do mesmo resumo
+    // que alimenta o contador do menu, sem invoke duplicado.
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(view.container.querySelector('.summary strong')?.textContent).toBe(
+      String(pendingTotal(shared))
+    );
+    // Atualizar reconfere pela mesma função da fonte única.
+    await fireEvent.click(view.getByRole('button', { name: 'Atualizar' }));
+    expect(onRefresh).toHaveBeenCalledOnce();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('falha da fonte única mantém o último resumo e avisa, sem inventar zero', () => {
+    const view = render(AttentionInbox, {
+      props: { summary: summary({ memoryCandidatesPending: 2 }), failed: true }
+    });
+    expect(view.container.querySelector('.summary strong')?.textContent).toBe('2');
+    expect(view.getByRole('alert').textContent).toContain(
+      'Não foi possível consultar suas pendências.'
+    );
+    view.unmount();
+
+    // Sem resumo conhecido, a falha aparece como falha, nunca como
+    // zero pendências.
+    const semResumo = render(AttentionInbox, { props: { failed: true } });
+    expect(semResumo.getByRole('alert').textContent).toContain(
+      'Não foi possível consultar suas pendências.'
+    );
+    expect(semResumo.container.querySelector('.summary strong')).toBeNull();
+    expect(semResumo.queryByText(/Nenhuma pendência/)).toBeNull();
+  });
+
+  it('sem resumo ainda, mostra consultando e trava o Atualizar na leitura', () => {
+    const onRefresh = vi.fn();
+    const view = render(AttentionInbox, {
+      props: { loading: true, onRefresh }
+    });
+    expect(view.getByRole('status').textContent).toContain('Consultando pendências');
+    const button = view.getByRole('button', { name: 'Atualizar' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    button.click();
+    expect(onRefresh).not.toHaveBeenCalled();
   });
 });

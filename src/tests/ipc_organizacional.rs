@@ -1576,17 +1576,35 @@ async fn segunda_organizacao_pessoal_nao_e_codigo_ou_nome_duplicado() {
 
     // Nome diferente não destrava: a mensagem não pode mandar usar
     // outro código ou nome.
-    let second_personal = app
+    let second_personal_error = app
         .owner_create_company_with_kind("Outra vida", "personal")
         .await
-        .unwrap_err()
-        .ipc_message("empresas");
+        .unwrap_err();
+    let second_personal = second_personal_error.ipc_message("empresas");
     assert_eq!(
         second_personal,
         "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
     );
     assert_sem_detalhe_interno(&second_personal);
     assert!(!second_personal.contains("idx_companies_one_personal"));
+
+    // A2 (auditoria da PR #234): o mesmo erro real fora da área de
+    // empresas não ganha a orientação da organização pessoal; cai
+    // na genérica da área, sem vazar índice, tabela ou coluna.
+    for area in ["departamentos", "cargos", "funcionários", "propostas"] {
+        let fora_de_empresas = second_personal_error.ipc_message(area);
+        assert_eq!(
+            fora_de_empresas,
+            format!("Não foi possível concluir a operação de {area}. Tente novamente."),
+            "{area}"
+        );
+        assert_sem_detalhe_interno(&fora_de_empresas);
+        assert!(
+            !fora_de_empresas.contains("idx_companies_one_personal"),
+            "{area}"
+        );
+        assert!(!fora_de_empresas.contains("companies"), "{area}");
+    }
 
     // Duplicidade real de nome empresarial mantém a orientação M2.
     app.owner_create_company("Empresa A2")
@@ -1613,24 +1631,64 @@ async fn segunda_organizacao_pessoal_nao_e_codigo_ou_nome_duplicado() {
 /// sem barrar mensagem de domínio legítima em pt-BR.
 #[test]
 fn ipc_message_m1_169_marcadores_unix_sql_e_sqlite() {
+    // A1 (auditoria da PR #234): cada marcador novo da #234 tem
+    // caso próprio abaixo, isolado dos demais sempre que o
+    // fragmento permite (sobreposições inevitáveis: `.sqlite3`
+    // contém `.sqlite`, `%LOCALAPPDATA%` contém `appdata` e
+    // `is not a database` contém `not a database`).
     for contaminada in [
+        // Caminhos Unix novos.
         "falha ao gravar em /etc/tina/arquivo",
         "falha ao gravar em /opt/tina/dados",
         "falha ao gravar em /usr/local/tina/arquivo",
         "falha ao gravar em /root/dados/arquivo",
+        "falha ao gravar em /mnt/dados/arquivo",
+        "falha ao gravar em /media/usuario/dados",
+        "falha ao gravar em /srv/tina/dados",
+        "falha ao ler /proc/123/status",
+        "falha ao gravar em /dev/sda",
+        "falha ao ler /sys/kernel/dados",
+        "falha ao gravar em /private/dados/arquivo",
+        "falha ao gravar em /Volumes/Disco/dados",
+        // Forma relativa, URI de arquivo e ambiente de caminho.
         "falha ao gravar em ../dados/arquivo",
-        "falha em file:///etc/tina/arquivo",
+        "falha em file:///dados/arquivo",
         "falha em $HOME/dados/arquivo",
-        "falha em %USERPROFILE%\\dados\\arquivo",
-        "REPLACE INTO employees VALUES (?)",
-        "INSERT INTO employees VALUES (?) ON CONFLICT DO NOTHING",
-        "SELECT*FROM employees",
-        "no such index: idx_employees",
-        "attempt to write a readonly database",
-        "database disk image is malformed",
-        "unable to open database file",
+        "falha em ${HOME}/dados/arquivo",
+        "falha em %USERPROFILE%/dados/arquivo",
+        "falha em %LOCALAPPDATA%/tina/dados",
+        "falha em %TEMP%/tina/arquivo",
+        // Extensões internas novas.
         "falha no arquivo de migração 047.sql",
         "falha no arquivo dados.sqlite3",
+        // Fragmentos SQL novos.
+        "SELECT*FROM employees",
+        "REPLACE INTO employees VALUES (?)",
+        "fragmento ON CONFLICT DO NOTHING",
+        "fragmento UNION SELECT",
+        "fragmento UNION ALL registros",
+        "fragmento GROUP BY departamento",
+        "fragmento ORDER BY nome",
+        // Textos crus do SQLite novos.
+        "no such index: idx_employees",
+        "no such trigger: trg_employees",
+        "no such view: vw_employees",
+        "no such module: fts5",
+        "falha readonly database ao gravar",
+        "attempt to write a readonly file",
+        "disk image is malformed",
+        "database disk image corrompida",
+        "arquivo is not a database",
+        "arquivo not a database",
+        "foreign key mismatch",
+        "datatype mismatch",
+        "database schema has changed",
+        "malformed database schema",
+        "unable to open database file",
+        "database or disk is full",
+        "error returned from database",
+        "table already exists: companies",
+        "index already exists: idx_companies",
     ] {
         for msg in [
             TinaError::Validation(contaminada.into()).ipc_message("funcionários"),

@@ -292,4 +292,22 @@ describe('AttentionInbox', () => {
     button.click();
     expect(onRefresh).not.toHaveBeenCalled();
   });
+
+  it('sem leitura em curso, não promete consulta e convida a atualizar', async () => {
+    const onRefresh = vi.fn();
+    // Sem resumo, sem falha e sem loading: nada está sendo consultado,
+    // então o estado não pode dizer "Consultando" nem inventar zero
+    // ou "nenhuma pendência"; convida a atualizar, com o botão livre.
+    const view = render(AttentionInbox, { props: { onRefresh } });
+    expect(view.queryByText(/Consultando pendências/)).toBeNull();
+    expect(view.getByRole('status').textContent).toContain(
+      'Pendências ainda não consultadas. Use Atualizar para consultar agora.'
+    );
+    expect(view.queryByText(/Nenhuma pendência/)).toBeNull();
+    expect(view.container.querySelector('.summary strong')).toBeNull();
+    const button = view.getByRole('button', { name: 'Atualizar' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    await fireEvent.click(button);
+    expect(onRefresh).toHaveBeenCalledOnce();
+  });
 });

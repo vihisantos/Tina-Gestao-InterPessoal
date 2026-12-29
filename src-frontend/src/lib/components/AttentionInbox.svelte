@@ -10,8 +10,10 @@
   // recebe o mesmo estado que alimenta o contador do menu e o resumo
   // do chat (na tela principal), e o botão Atualizar chama a mesma
   // reconferência dessa fonte. Assim menu e Caixa nunca mostram
-  // números de leituras diferentes, nem quando uma leitura falha:
-  // os dois seguem com o último resumo conhecido e o mesmo aviso.
+  // números de leituras diferentes. Se uma leitura falhar, os dois
+  // seguem com o último resumo conhecido, cada um do seu jeito: o
+  // menu só preserva o contador, sem aviso; a Caixa mostra um aviso
+  // próprio, sem o detalhe do erro (o detalhe aparece no chat).
   let {
     summary = null,
     loading = false,
@@ -47,8 +49,10 @@
   </header>
 
   <div class="summary" aria-live="polite">
-    {#if !summary && !failed}
+    {#if !summary && !failed && loading}
       <p role="status">Consultando pendências…</p>
+    {:else if !summary && !failed}
+      <p role="status">Pendências ainda não consultadas. Use Atualizar para consultar agora.</p>
     {:else if failed && !summary}
       <p role="alert">{error}</p>
     {:else if summary}

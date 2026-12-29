@@ -527,8 +527,9 @@
   function goView(next: View) {
     if (next === 'central') openCentral();
     else view = next;
-    // Abrir a Caixa reconfere as filas, pro contador do menu e a tela
-    // não contarem momentos diferentes.
+    // Abrir a Caixa reconfere as filas pela mesma fonte do contador
+    // do menu: a Caixa consome este estado, sem leitura própria, e
+    // os dois números nunca vêm de consultas diferentes.
     if (next === 'inbox') refreshPending();
     closeSidebarOnMobile();
   }
@@ -1805,7 +1806,7 @@
         {:else if view === 'org-chart'}
           <OrganizationChart />
         {:else if view === 'inbox'}
-          <AttentionInbox />
+          <AttentionInbox summary={pendingSummary} loading={pendingLoading} failed={pendingError !== ''} onRefresh={refreshPending} />
         {:else if view === 'tools'}
           <ToolsDirectory />
         {:else if view === 'tarefas'}

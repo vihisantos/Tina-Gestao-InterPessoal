@@ -1,43 +1,37 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import {
-    chatPendingSummary,
     pendingItems,
     pendingTotal,
     type ChatPendingSummary,
     type PendingCategory
   } from '../chat/pending';
 
+  // Fonte única: a Caixa não busca o resumo por conta própria. Ela
+  // recebe o mesmo estado que alimenta o contador do menu e o resumo
+  // do chat (na tela principal), e o botão Atualizar chama a mesma
+  // reconferência dessa fonte. Assim menu e Caixa nunca mostram
+  // números de leituras diferentes, nem quando uma leitura falha:
+  // os dois seguem com o último resumo conhecido e o mesmo aviso.
+  let {
+    summary = null,
+    loading = false,
+    failed = false,
+    onRefresh
+  }: {
+    summary?: ChatPendingSummary | null;
+    loading?: boolean;
+    failed?: boolean;
+    onRefresh?: () => void;
+  } = $props();
+
   type Filter = 'all' | PendingCategory;
-  let summary = $state<ChatPendingSummary | null>(null);
-  let loading = $state(true);
-  let error = $state('');
   let filter = $state<Filter>('all');
-  let request = 0;
 
   let items = $derived(summary ? pendingItems(summary) : []);
   let total = $derived(summary ? pendingTotal(summary) : 0);
   let visibleItems = $derived(items.filter(item => filter === 'all' || item.category === filter));
   let visibleTotal = $derived(visibleItems.reduce((total, item) => total + item.count, 0));
-
-  async function refresh() {
-    const current = ++request;
-    loading = true;
-    error = '';
-    try {
-      const result = await chatPendingSummary();
-      if (current === request) summary = result;
-    } catch {
-      if (current === request) error = 'Não foi possível consultar suas pendências.';
-    } finally {
-      if (current === request) loading = false;
-    }
-  }
-
-  onMount(() => {
-    void refresh();
-    return () => { request++; };
-  });
+  const error = 'Não foi possível consultar suas pendências.';
 </script>
 
 <section class="inbox" aria-label="Caixa de entrada de atenção">
@@ -49,13 +43,13 @@
         abaixo, incluindo propostas, planos e contratações que você decide no chat.
       </p>
     </div>
-    <button type="button" onclick={refresh} disabled={loading}>Atualizar</button>
+    <button type="button" onclick={onRefresh} disabled={loading}>Atualizar</button>
   </header>
 
   <div class="summary" aria-live="polite">
-    {#if loading && !summary}
+    {#if !summary && !failed}
       <p role="status">Consultando pendências…</p>
-    {:else if error && !summary}
+    {:else if failed && !summary}
       <p role="alert">{error}</p>
     {:else if summary}
       <strong>{total}</strong>
@@ -73,7 +67,7 @@
     </select>
   </label>
 
-  {#if error && summary}
+  {#if failed && summary}
     <p class="error" role="alert">{error}</p>
   {/if}
   {#if !loading && summary && visibleItems.length === 0}

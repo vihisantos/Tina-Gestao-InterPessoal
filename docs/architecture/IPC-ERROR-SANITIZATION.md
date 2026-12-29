@@ -225,9 +225,14 @@ a issue:
   cargo — sem tabela, coluna, índice ou texto do SQLite. A
   classificação exige que a coluna violada case com a área da
   operação; unicidade de outra entidade dentro da mesma
-  transação é invariante interna e continua genérica, assim
-  como a segunda organização pessoal mantém a orientação
-  própria da regra de uma por instalação. Funcionário duplicado bate antes no
+  transação é invariante interna e continua genérica. A segunda
+  organização pessoal mantém a orientação própria da regra de
+  uma por instalação só na área de empresas, com precedência
+  sobre o nome duplicado nessa área; fora dela, a mesma
+  unicidade cai na específica da área quando a coluna casa, ou
+  na genérica (menor A2 da auditoria da PR #234). O teste de
+  marcadores cobre cada fragmento novo com caso próprio
+  (menor A1 da mesma auditoria). Funcionário duplicado bate antes no
   trigger de identidade (migration 024), cuja mensagem estática
   conhecida também classifica para a mesma orientação. Cargo e
   funcionário duplicados ganharam teste executando o caminho real do dono,

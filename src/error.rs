@@ -465,8 +465,12 @@ fn plan_state_label(state: &str) -> Option<&'static str> {
 /// organizacionais, classificada pela constraint violada sem expor
 /// tabela, coluna, índice ou texto do SQLite:
 ///
-/// - organização pessoal duplicada (índice de uma por instalação):
-///   trocar o nome não destrava, então a orientação nomeia a regra;
+/// - organização pessoal duplicada (índice de uma por instalação),
+///   só na área de empresas: trocar o nome não destrava, então a
+///   orientação nomeia a regra e tem precedência sobre o nome
+///   duplicado nessa área; fora dela, a mesma unicidade é
+///   invariante interna da transação e cai na específica da área
+///   quando a coluna casa, ou na genérica;
 /// - código/nome duplicado nas unicidades organizacionais conhecidas
 ///   (empresa, departamento, cargo e funcionário): orientação de
 ///   usar outro código ou nome;
@@ -482,8 +486,13 @@ fn unique_violation_message(
     // O SQLite nomeia as colunas do índice parcial, não o índice:
     // a organização pessoal duplicada viola só `installation_id`,
     // enquanto o nome duplicado viola `installation_id` + `name`.
-    if detail.contains("idx_companies_one_personal")
-        || (detail.contains("companies.installation_id") && !detail.contains("companies.name"))
+    // A2 (auditoria da PR #234): a orientação da organização
+    // pessoal só vale na área de empresas, onde a criação acontece;
+    // fora dela não rotula unicidade interna de outra transação.
+    if operation == "empresas"
+        && (detail.contains("idx_companies_one_personal")
+            || (detail.contains("companies.installation_id")
+                && !detail.contains("companies.name")))
     {
         "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
             .to_string()
@@ -758,4 +767,92 @@ fn mask_http_urls(bytes: &[u8]) -> Vec<u8> {
         }
     }
     masked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt;
+
+    /// Erro de unicidade sintético para classificar detalhe que o
+    /// SQLite real não produz numa violação só (índice da
+    /// organização pessoal junto de outra coluna): é o único jeito
+    /// determinístico de provar precedência e queda para a
+    /// específica da área fora de empresas.
+    #[derive(Debug)]
+    struct ErroUnicidadeFalso {
+        constraint: &'static str,
+        message: &'static str,
+    }
+
+    impl fmt::Display for ErroUnicidadeFalso {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{}", self.message)
+        }
+    }
+
+    impl std::error::Error for ErroUnicidadeFalso {}
+
+    impl sqlx::error::DatabaseError for ErroUnicidadeFalso {
+        fn message(&self) -> &str {
+            self.message
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn constraint(&self) -> Option<&str> {
+            Some(self.constraint)
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::UniqueViolation
+        }
+    }
+
+    /// A2 (auditoria da PR #234): dentro de empresas a orientação
+    /// da organização pessoal tem precedência sobre o nome
+    /// duplicado; fora de empresas ela não aparece — cai na
+    /// específica da área quando a coluna casa e na genérica
+    /// quando não casa, sem expor índice, tabela ou coluna.
+    #[test]
+    fn duplicidade_organizacao_pessoal_so_em_empresas_com_precedencia() {
+        let pessoal_e_nome = ErroUnicidadeFalso {
+            constraint: "idx_companies_one_personal",
+            message: "UNIQUE constraint failed: companies.installation_id, companies.name",
+        };
+        assert_eq!(
+            unique_violation_message(&pessoal_e_nome, "empresas", &|| "genérica".to_string()),
+            "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
+        );
+        for area in ["departamentos", "cargos", "funcionários"] {
+            let msg =
+                unique_violation_message(&pessoal_e_nome, area, &|| format!("genérica de {area}"));
+            assert_eq!(msg, format!("genérica de {area}"), "{area}");
+            assert!(!msg.contains("idx_companies_one_personal"), "{area}");
+            assert!(!msg.contains("companies"), "{area}");
+        }
+
+        // Fora de empresas, a específica da área continua valendo
+        // quando a coluna violada casa com ela.
+        let pessoal_e_codigo = ErroUnicidadeFalso {
+            constraint: "idx_companies_one_personal",
+            message: "UNIQUE constraint failed: departments.code",
+        };
+        assert_eq!(
+            unique_violation_message(&pessoal_e_codigo, "departamentos", &|| {
+                "genérica".to_string()
+            }),
+            "Já existe um departamento com esse código nesta empresa. Use outro código e tente novamente."
+        );
+    }
 }

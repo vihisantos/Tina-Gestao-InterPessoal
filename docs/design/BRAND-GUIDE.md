@@ -340,7 +340,9 @@ aparecer em uma segunda tela, ele deve virar componente antes de ser copiado.
   interruptor fingindo funcionar. Diagnóstico mora na seção Diagnóstico
   do modal (Ambiente desktop, Banco local e Comunicação interna), com
   selos honestos: o do banco distingue "verificando" (ainda lendo),
-  "não leu" (a leitura do estado falhou, com botão pra tentar de novo),
+  "não leu" (a leitura do estado falhou, com botão pra tentar de novo;
+  durante a nova leitura o selo vira "lendo de novo" e o botão fica
+  desabilitado, pra clique repetido não disparar leituras concorrentes),
   "não pronto" (estado já conhecido) e "pronto", e o caminho do banco
   quebra nas pastas sem partir o nome do arquivo no meio; o selo do app
   sai de "abrindo" quando o estado já foi lido, mesmo se o evento de

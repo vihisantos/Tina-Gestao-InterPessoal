@@ -215,7 +215,7 @@ impl crate::TinaApp {
             let _guard = self
                 .chat_generation
                 .try_lock()
-                .map_err(|_| TinaError::Other("já existe uma geração ativa".into()))?;
+                .map_err(|_| TinaError::GenerationBusy)?;
             let marker = self.owner_access.session_marker()?;
             let check_session = || {
                 self.require_owner(Operation::Write)?;

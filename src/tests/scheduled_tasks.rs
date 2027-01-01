@@ -703,11 +703,7 @@ async fn conversa_ocupada_volta_para_fila_e_depois_completa() {
     due_once_task(&app, None).await;
     let first = app
         .dispatch_due_scheduled_tasks_with(
-            |_| async {
-                Err(crate::error::TinaError::Other(
-                    "já existe uma geração ativa".into(),
-                ))
-            },
+            |_| async { Err(crate::error::TinaError::GenerationBusy) },
             |_| {},
         )
         .await
@@ -724,6 +720,30 @@ async fn conversa_ocupada_volta_para_fila_e_depois_completa() {
         .unwrap();
     assert_eq!(second.dispatched.len(), 1);
     assert_eq!(second.dispatched[0].status, "completed");
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn texto_de_ocupado_sem_tipo_nao_volta_para_fila() {
+    // O reconhecimento de "geração ocupada" é pelo tipo do erro,
+    // nunca por substring: um erro genérico com o mesmo texto é
+    // falha registrada, não fila.
+    let (app, path, _installation, _employee) = app_with_employee("dispatch-busy-texto").await;
+    due_once_task(&app, None).await;
+    let outcome = app
+        .dispatch_due_scheduled_tasks_with(
+            |_| async {
+                Err(crate::error::TinaError::Other(
+                    "já existe uma geração ativa".into(),
+                ))
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(outcome.deferred.is_empty());
+    assert_eq!(outcome.dispatched.len(), 1);
+    assert_eq!(outcome.dispatched[0].status, "failed");
     cleanup(&path);
 }
 
@@ -773,8 +793,14 @@ async fn tina_ocupada_nao_duplica_conversa_nem_mensagem() {
     for _ in 0..3 {
         let error = app.execute_scheduled_job(&job).await.unwrap_err();
         assert!(
-            error.to_string().contains("existe uma gera"),
-            "ocupado precisa ser reconhecido como fila: {error}"
+            matches!(error, crate::error::TinaError::GenerationBusy),
+            "ocupado precisa ser reconhecido como fila pelo tipo: {error}"
+        );
+        assert_eq!(error.to_string(), "já existe uma geração ativa");
+        assert_eq!(
+            error.ipc_message("chat"),
+            "já existe uma geração ativa",
+            "a mensagem ao usuário não muda com o erro tipado"
         );
     }
     let sessions = app.owner_list_chats().await.unwrap();
@@ -816,11 +842,7 @@ async fn queued_adiada_alem_da_tolerancia_vira_skipped_sem_executar() {
     due_once_task(&app, None).await;
     let first = app
         .dispatch_due_scheduled_tasks_with(
-            |_| async {
-                Err(crate::error::TinaError::Other(
-                    "já existe uma geração ativa".into(),
-                ))
-            },
+            |_| async { Err(crate::error::TinaError::GenerationBusy) },
             |_| {},
         )
         .await

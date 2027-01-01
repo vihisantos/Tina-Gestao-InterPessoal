@@ -165,11 +165,64 @@ fn staging_db_path(data_dir: &Path, kind: &str) -> PathBuf {
 /// Remove um banco de staging e os sidecars que o SQLite possa ter
 /// criado ao lado dele (`-wal`, `-shm`, `-journal`). Só deve ser
 /// chamado para arquivo que esta operação criou.
-fn remove_staging_db(path: &Path) {
+///
+/// Arquivo já ausente não é erro (sidecar nem sempre existe). Qualquer
+/// outra falha de remoção é devolvida, nunca ignorada em silêncio: o
+/// staging é cópia em texto puro e um resíduo que fica precisa ser
+/// nomeado para remoção manual. A mensagem cita só o nome do resíduo
+/// (sem caminho e sem extensão), para atravessar a sanitização IPC
+/// sem expor a estrutura de disco da instalação.
+fn remove_staging_db(path: &Path) -> Result<()> {
+    let mut residues: Vec<String> = Vec::new();
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut candidate = path.as_os_str().to_os_string();
         candidate.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(candidate));
+        let candidate = PathBuf::from(candidate);
+        match std::fs::remove_file(&candidate) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                // Nome base sem extensão/sidecar: identifica o resíduo
+                // no diretório de dados sem vazar caminho na mensagem.
+                let name = candidate
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "arquivo temporário do backup".to_string());
+                let base = name.split(".db").next().unwrap_or(&name).to_string();
+                if !residues.contains(&base) {
+                    residues.push(base);
+                }
+            }
+        }
+    }
+    if residues.is_empty() {
+        Ok(())
+    } else {
+        Err(validation(format!(
+            "não foi possível remover o arquivo temporário do backup ({}) do diretório de dados; apague esse resíduo manualmente",
+            residues.join(", ")
+        )))
+    }
+}
+
+/// Combina o desfecho principal com o da limpeza do staging sem
+/// mascarar nenhum dos dois: erro principal continua sendo o erro
+/// (com a falha de limpeza acrescentada), e sucesso principal com
+/// limpeza falhada vira erro, em vez de sucesso silencioso com
+/// resíduo em texto puro no diretório de dados.
+fn with_staging_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(error), Err(cleanup_error)) => {
+            let cleanup_message = match &cleanup_error {
+                TinaError::Validation(message) => message.clone(),
+                other => other.to_string(),
+            };
+            Err(validation(format!(
+                "{error}; além disso, {cleanup_message}"
+            )))
+        }
     }
 }
 
@@ -415,9 +468,13 @@ async fn vacuum_into(pool: &SqlitePool, snapshot_path: &Path) -> Result<()> {
         .await;
     if executed.is_err() || !snapshot_path.is_file() {
         // O caminho não existia antes (conferido acima): qualquer
-        // resíduo parcial é desta operação e sai daqui.
-        remove_staging_db(snapshot_path);
-        return Err(validation("não foi possível gerar o snapshot do banco"));
+        // resíduo parcial é desta operação e sai daqui. Se a remoção
+        // falhar, o erro do snapshot continua nomeado e o resíduo
+        // também, sem um mascarar o outro.
+        return with_staging_cleanup(
+            Err(validation("não foi possível gerar o snapshot do banco")),
+            remove_staging_db(snapshot_path),
+        );
     }
     Ok(())
 }
@@ -491,6 +548,15 @@ pub async fn export_backup(
     password: &str,
 ) -> Result<BackupExportOutcome> {
     validate_backup_password(password)?;
+    // Mesmo alinhamento da validação: sem diretório de dados não há
+    // onde gerar o snapshot dentro dos dados, e a exportação recusa
+    // em vez de cair em caminho relativo ao diretório de trabalho
+    // (ou no temporário do sistema). Recusa antes de qualquer escrita.
+    if config.data_dir.as_os_str().is_empty() {
+        return Err(validation(
+            "diretório de dados da instalação não configurado para exportar o backup",
+        ));
+    }
     if destination.exists() {
         return Err(validation(
             "já existe um arquivo nesse destino; escolha outro nome para o backup",
@@ -504,9 +570,7 @@ pub async fn export_backup(
 
     // Snapshot consistente dentro do diretório de dados (onde o banco já
     // vive), nunca no temporário do sistema; validado antes de cifrar.
-    if !config.data_dir.as_os_str().is_empty() {
-        std::fs::create_dir_all(&config.data_dir)?;
-    }
+    std::fs::create_dir_all(&config.data_dir)?;
     let snapshot_path = staging_db_path(&config.data_dir, "snapshot");
     let mut snapshot_created = false;
     let snapshot_result = async {
@@ -519,10 +583,15 @@ pub async fn export_backup(
         Ok::<(i64, Vec<u8>), TinaError>((schema_version, db_bytes))
     }
     .await;
-    if snapshot_created {
-        remove_staging_db(&snapshot_path);
-    }
-    let (schema_version, db_bytes) = snapshot_result?;
+    // Limpeza do snapshot antes de gravar o destino: se a remoção
+    // falhar, a exportação falha nomeando o resíduo em vez de
+    // declarar sucesso com cópia em texto puro sobrando nos dados.
+    let cleanup = if snapshot_created {
+        remove_staging_db(&snapshot_path)
+    } else {
+        Ok(())
+    };
+    let (schema_version, db_bytes) = with_staging_cleanup(snapshot_result, cleanup)?;
 
     let exported_config = ExportedConfig {
         installation_id: config.installation_id.clone(),
@@ -790,10 +859,12 @@ async fn validate_backup_items(
         }
         Err(error) => Err(error),
     };
-    if created {
-        remove_staging_db(&staging);
-    }
-    let schema_version = result?;
+    let cleanup = if created {
+        remove_staging_db(&staging)
+    } else {
+        Ok(())
+    };
+    let schema_version = with_staging_cleanup(result, cleanup)?;
     if schema_version != manifest.schema_version {
         return Err(validation(
             "a versão de schema do manifesto não confere com o banco do backup",
@@ -1245,7 +1316,7 @@ mod tests {
         for suffix in ["-wal", "-shm", "-journal"] {
             std::fs::write(dir.join(format!("novo.db{suffix}")), b"sidecar").unwrap();
         }
-        remove_staging_db(&fresh);
+        remove_staging_db(&fresh).unwrap();
         assert!(!fresh.exists());
         for suffix in ["-wal", "-shm", "-journal"] {
             assert!(!dir.join(format!("novo.db{suffix}")).exists());
@@ -1301,6 +1372,184 @@ mod tests {
             std::fs::read(data_dir.join(DB_ENTRY)).unwrap(),
             b"banco-ativo"
         );
+    }
+
+    fn residues_containing(data_dir: &Path, marker: &str) -> Vec<String> {
+        std::fs::read_dir(data_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(marker))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn export_recusa_data_dir_vazio_sem_escrever_nada() {
+        // M1/M2 da auditoria da #249: a exportação recusa `data_dir`
+        // vazio igual à validação, em vez de gerar o snapshot em
+        // caminho relativo ao diretório de trabalho. A recusa vem
+        // antes de qualquer escrita: nem o diretório do destino nasce.
+        let dir = temp_dir("export-data-dir-vazio");
+        let installation_id = format!("backup-installation-{}", uuid::Uuid::new_v4());
+        let database = Database::open(&dir.join(DB_ENTRY)).await.unwrap();
+        sqlx::query(
+            "INSERT INTO installations (id, name, root_path, version, owner_uuid) \
+             VALUES (?, 'Tina', ?, '0.1.0', 'proprietario-do-banco')",
+        )
+        .bind(&installation_id)
+        .bind(dir.to_string_lossy().as_ref())
+        .execute(database.pool())
+        .await
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.data_dir = PathBuf::new();
+        config.installation_id = installation_id;
+        config.owner_uuid = "proprietario-do-banco".to_string();
+        let destination = dir.join("nao-criar").join("backup.tina-backup");
+
+        let error = export_backup(database.pool(), &config, &destination, SENHA)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("diretório de dados da instalação não configurado para exportar"),
+            "{error}"
+        );
+        assert!(!destination.exists());
+        assert!(!dir.join("nao-criar").exists());
+    }
+
+    #[tokio::test]
+    async fn validate_recusa_data_dir_vazio() {
+        // M2 da auditoria da #249: teste direto da recusa que a
+        // validação já fazia, sem staging em caminho relativo.
+        let dir = temp_dir("validate-data-dir-vazio");
+        let installation_id = format!("backup-installation-{}", uuid::Uuid::new_v4());
+        let db_bytes = seeded_db_bytes(&dir, &installation_id, "proprietario-do-banco").await;
+        let backup = crafted_backup(
+            &dir,
+            &db_bytes,
+            &installation_id,
+            "proprietario-do-banco",
+            current_schema_version(),
+        );
+        let error = validate_backup(&backup, SENHA, Path::new(""))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("diretório de dados da instalação não configurado para validar"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_snapshot_removido_no_sucesso_e_no_erro() {
+        // M2 da auditoria da #249: limpeza do snapshot da exportação
+        // provada direto, no sucesso e no erro depois do snapshot
+        // (identidade divergente), sem resíduo e sem destino no erro.
+        let dir = temp_dir("export-snapshot-limpeza");
+        let installation_id = format!("backup-installation-{}", uuid::Uuid::new_v4());
+        let database = Database::open(&dir.join(DB_ENTRY)).await.unwrap();
+        sqlx::query(
+            "INSERT INTO installations (id, name, root_path, version, owner_uuid) \
+             VALUES (?, 'Tina', ?, '0.1.0', 'proprietario-do-banco')",
+        )
+        .bind(&installation_id)
+        .bind(dir.to_string_lossy().as_ref())
+        .execute(database.pool())
+        .await
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.data_dir = dir.clone();
+        config.database_path = dir.join(DB_ENTRY);
+        config.installation_id = installation_id;
+        config.owner_uuid = "proprietario-do-banco".to_string();
+
+        let destination = dir.join("ok.tina-backup");
+        export_backup(database.pool(), &config, &destination, SENHA)
+            .await
+            .unwrap();
+        assert!(destination.is_file());
+        assert!(residues_containing(&dir, "tina-backup-snapshot").is_empty());
+
+        config.owner_uuid = "proprietario-divergente".to_string();
+        let failed_destination = dir.join("falha.tina-backup");
+        assert!(
+            export_backup(database.pool(), &config, &failed_destination, SENHA)
+                .await
+                .is_err()
+        );
+        assert!(!failed_destination.exists());
+        assert!(residues_containing(&dir, "tina-backup-snapshot").is_empty());
+    }
+
+    #[test]
+    fn remove_staging_db_falha_e_nomeada_sem_apagar_alheio() {
+        // M3 da auditoria da #249: falha de remoção não é mais
+        // ignorada em silêncio. Ausente não é erro; presente mas
+        // irremovível como arquivo (diretório no caminho) devolve
+        // erro nomeando o resíduo, sem remoção recursiva do que não
+        // é arquivo desta operação, e os sidecars removíveis saem.
+        let dir = temp_dir("remove-staging-erro");
+        remove_staging_db(&dir.join(".tina-backup-validate-ausente.db")).unwrap();
+
+        let staging = dir.join(".tina-backup-validate-preso.db");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(dir.join(".tina-backup-validate-preso.db-wal"), b"sidecar").unwrap();
+        let error = remove_staging_db(&staging).unwrap_err();
+        assert!(
+            error.to_string().contains(".tina-backup-validate-preso"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("apague esse resíduo"), "{error}");
+        // A orientação atravessa a sanitização IPC (sem caminho).
+        assert!(
+            error.ipc_message("backup").contains("resíduo"),
+            "{}",
+            error.ipc_message("backup")
+        );
+        assert!(staging.is_dir());
+        assert!(!dir.join(".tina-backup-validate-preso.db-wal").exists());
+    }
+
+    #[test]
+    fn with_staging_cleanup_nao_mascara_erro_principal() {
+        // M3: erro principal e falha de limpeza aparecem juntos;
+        // sucesso com limpeza falhada vira erro; limpeza ok não
+        // muda o desfecho principal.
+        let combined = with_staging_cleanup::<()>(
+            Err(validation("erro principal do backup")),
+            Err(validation("resíduo temporário ficou nos dados")),
+        )
+        .unwrap_err();
+        assert!(
+            combined.to_string().contains("erro principal"),
+            "{combined}"
+        );
+        assert!(
+            combined.to_string().contains("resíduo temporário"),
+            "{combined}"
+        );
+
+        let success_with_residue = with_staging_cleanup(
+            Ok(()),
+            Err(validation("resíduo temporário ficou nos dados")),
+        )
+        .unwrap_err();
+        assert!(
+            success_with_residue.to_string().contains("resíduo"),
+            "{success_with_residue}"
+        );
+
+        assert!(with_staging_cleanup(Ok(7), Ok(())).unwrap() == 7);
+        let principal_only =
+            with_staging_cleanup::<()>(Err(validation("erro principal do backup")), Ok(()))
+                .unwrap_err();
+        assert!(principal_only.to_string().contains("erro principal"));
+        assert!(!principal_only.to_string().contains("além disso"));
     }
 
     fn swap_fixture(name: &str, with_previous_config: bool) -> (PathBuf, PathBuf, Option<PathBuf>) {

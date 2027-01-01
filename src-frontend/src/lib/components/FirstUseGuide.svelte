@@ -988,4 +988,92 @@
       font-size: 1.35rem;
     }
   }
+  /* Janela estreita E baixa (ex.: 320x640): cabeçalho alto e barra em
+     três linhas deixavam só uma faixa de conteúdo visível acima da
+     barra. Compacta cabeçalho, espaçamentos e barra para a etapa
+     ganhar altura útil, sem mudar a estrutura: a barra continua fixa
+     no rodapé da seção já no topo, o selo segue item do fluxo na
+     própria linha e o gradiente continua esmaecendo o corte. */
+  @media (max-width: 640px) and (max-height: 760px) {
+    .panel {
+      gap: 0.55rem;
+      padding: 0.7rem 0.9rem 0.6rem;
+    }
+    header {
+      gap: 0.3rem;
+    }
+    .mascot {
+      width: 2.4rem;
+      height: 2.4rem;
+    }
+    h1 {
+      font-size: 1.12rem;
+      line-height: 1.25;
+    }
+    .intro {
+      font-size: 0.86rem;
+      line-height: 1.4;
+    }
+    .steps {
+      margin-top: 0.25rem;
+      gap: 0.3rem 0.55rem;
+    }
+    .steps li {
+      gap: 0.3rem;
+      font-size: 0.78rem;
+    }
+    .step-dot {
+      width: 1.15rem;
+      height: 1.15rem;
+      font-size: 0.68rem;
+    }
+    section {
+      gap: 0.65rem;
+    }
+    h2 {
+      font-size: 1.05rem;
+    }
+    section p {
+      line-height: 1.45;
+    }
+    form {
+      gap: 0.65rem;
+    }
+    fieldset {
+      padding: 0.6rem 0.75rem;
+      gap: 0.45rem 1rem;
+    }
+    .field {
+      gap: 0.3rem;
+    }
+    .field input,
+    .field textarea {
+      padding: 0.55rem 0.7rem;
+    }
+    .recommendation {
+      padding: 0.7rem;
+    }
+    .actions {
+      gap: 0.4rem;
+      padding-block: 0.5rem 0.15rem;
+    }
+    .primary,
+    .secondary,
+    .ghost {
+      padding: 0.55rem 1rem;
+    }
+    .main-actions::before {
+      height: 1.75rem;
+    }
+    .main-actions::after {
+      padding: 0.18rem 0.6rem;
+      font-size: 0.74rem;
+    }
+    footer {
+      padding-top: 0.35rem;
+    }
+    .ghost.small {
+      padding: 0.25rem 0.5rem;
+    }
+  }
 </style>

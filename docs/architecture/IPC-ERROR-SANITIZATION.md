@@ -124,14 +124,17 @@ sem fechar a issue.
   autoridade) e a forma percent-encoded dos dois-pontos
   (`//usuario%3Asenha@host`). Link protocol-relative comum e
   texto com `//` sem credencial continuam atravessando.
-- **M3 (ressalva)**: `src-tauri/src/validate_bootstrap.rs` é
-  arquivo morto — sem declaração `mod` em `main.rs` e sem
-  registro no `invoke_handler`, não compila nem é comando IPC
-  alcançável. Ele ainda tem `to_string()` cru e expõe caminhos
-  no retorno, então a afirmação de adoção fechada vale para os
-  comandos IPC registrados, não para esse arquivo. Não ligá-lo
-  sem antes sanitizar os erros e retirar os caminhos do
-  retorno (ou removê-lo numa limpeza separada).
+- **M3 (ressalva, resolvida na limpeza da PR #239)**:
+  `validate_bootstrap.rs` era arquivo morto — sem declaração
+  `mod` em `main.rs` e sem registro no `invoke_handler`, não
+  compilava nem era comando IPC alcançável, mas ainda tinha
+  `to_string()` cru e expunha caminhos no retorno. O arquivo
+  foi removido nessa limpeza, então a adoção de `ipc_message`
+  fica fechada para os comandos IPC registrados, sem restar
+  arquivo com erro cru fora da sanitização. Isso entrega só a
+  ressalva M3: a #169 segue aberta pelo resíduo C2 registrado
+  e pela conferência item a item com evidência, sem promessa
+  de fechamento neste merge.
 
 ## Menores da auditoria da PR #199
 

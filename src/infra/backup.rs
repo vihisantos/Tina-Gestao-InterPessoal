@@ -210,6 +210,16 @@ fn remove_staging_db(path: &Path) -> Result<()> {
 /// (com a falha de limpeza acrescentada), e sucesso principal com
 /// limpeza falhada vira erro, em vez de sucesso silencioso com
 /// resíduo em texto puro no diretório de dados.
+///
+/// Erro principal interno (I/O, banco e demais variantes que a
+/// sanitização IPC genericiza) não entra com o texto cru na
+/// combinação: embutido numa `Validation`, ele faria a sanitização
+/// substituir a mensagem inteira pela genérica e o nome do resíduo
+/// se perderia na tela (menor m1 da auditoria da #251). Nesses casos
+/// o principal entra só pela sua forma segura de IPC (genérica ou
+/// orientação conhecida, sem caminho nem detalhe interno) e a falha
+/// de limpeza, que já nomeia o resíduo só pelo nome base, atravessa
+/// junto. Erro principal de domínio limpo mantém o texto de hoje.
 fn with_staging_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
     match (result, cleanup) {
         (result, Ok(())) => result,
@@ -217,10 +227,37 @@ fn with_staging_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> 
         (Err(error), Err(cleanup_error)) => {
             let cleanup_message = match &cleanup_error {
                 TinaError::Validation(message) => message.clone(),
-                other => other.to_string(),
+                // Limpeza fora de `Validation` não vem de
+                // `remove_staging_db`; só a forma segura de IPC
+                // pode acompanhar a combinação, nunca o texto cru.
+                other => other.ipc_message("backup"),
+            };
+            let principal = match &error {
+                TinaError::Database(_)
+                | TinaError::Migration(_)
+                | TinaError::MigrationChecksumConflict(_)
+                | TinaError::Io(_)
+                | TinaError::Config(_)
+                | TinaError::TomlParse(_)
+                | TinaError::TomlWrite(_)
+                | TinaError::Inference(_)
+                | TinaError::ToolError(_)
+                | TinaError::Delegation(_)
+                | TinaError::Memory(_)
+                | TinaError::Event(_) => error.ipc_message("backup"),
+                // Domínio contaminado com detalhe interno também
+                // genericiza no IPC; sem trocar o principal pela
+                // forma segura, o resíduo sumiria junto.
+                _ if error.ipc_message("backup")
+                    == "Não foi possível concluir a operação de backup. Tente novamente." =>
+                {
+                    error.ipc_message("backup")
+                }
+                _ => error.to_string(),
             };
             Err(validation(format!(
-                "{error}; além disso, {cleanup_message}"
+                "{}; além disso, {cleanup_message}",
+                principal.trim_end_matches('.')
             )))
         }
     }
@@ -1550,6 +1587,53 @@ mod tests {
                 .unwrap_err();
         assert!(principal_only.to_string().contains("erro principal"));
         assert!(!principal_only.to_string().contains("além disso"));
+    }
+
+    #[test]
+    fn with_staging_cleanup_erro_interno_preserva_residuo_na_tela() {
+        // Menor m1 da auditoria da #251: erro principal interno
+        // (I/O ou banco) combinado com falha de limpeza não pode
+        // embutir o texto interno na `Validation`, senão a
+        // sanitização IPC troca tudo pela mensagem genérica e o
+        // nome do resíduo some da tela. O resíduo (só nome base,
+        // sem caminho nem extensão) precisa atravessar, sem vazar
+        // detalhe interno.
+        let dir = temp_dir("cleanup-erro-interno");
+        let staging = dir.join(".tina-backup-validate-preso-interno.db");
+        std::fs::create_dir(&staging).unwrap();
+        let cleanup = || remove_staging_db(&staging);
+
+        let internos: Vec<TinaError> = vec![
+            TinaError::Io(std::io::Error::other(
+                "falha em /home/usuario/dados/tina.db segredo-interno",
+            )),
+            TinaError::Database(sqlx::Error::Io(std::io::Error::other(
+                "falha em /home/usuario/dados/tina.db segredo-interno",
+            ))),
+            // Domínio contaminado com detalhe interno genericiza
+            // no IPC do mesmo jeito e também não pode levar o
+            // resíduo junto.
+            validation("erro de I/O: /home/usuario/dados/tina.db segredo-interno"),
+        ];
+        for principal in internos {
+            let combined = with_staging_cleanup::<()>(Err(principal), cleanup()).unwrap_err();
+            let tela = combined.ipc_message("backup");
+            assert!(
+                tela.contains(".tina-backup-validate-preso-interno"),
+                "{tela}"
+            );
+            assert!(tela.contains("apague esse resíduo"), "{tela}");
+            for vazamento in [
+                "/home/",
+                ".db",
+                "segredo-interno",
+                "erro de I/O",
+                "erro de banco de dados",
+            ] {
+                assert!(!tela.contains(vazamento), "{vazamento} vazou em: {tela}");
+            }
+        }
+        assert!(staging.is_dir());
     }
 
     fn swap_fixture(name: &str, with_previous_config: bool) -> (PathBuf, PathBuf, Option<PathBuf>) {

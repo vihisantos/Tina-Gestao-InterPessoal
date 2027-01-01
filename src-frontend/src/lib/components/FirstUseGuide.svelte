@@ -867,9 +867,9 @@
   }
   .main-actions::after {
     content: 'Role para ver o restante \2193';
-    left: 50%;
-    bottom: calc(100% + 0.45rem);
-    transform: translateX(-50%);
+    /* Dentro da barra fixa, à direita: não cobre o campo cortado. */
+    right: 0;
+    bottom: 0.55rem;
     white-space: nowrap;
     background: var(--tina-surface-pink);
     color: var(--tina-pink-deep);

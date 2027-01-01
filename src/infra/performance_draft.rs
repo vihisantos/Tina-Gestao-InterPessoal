@@ -781,7 +781,7 @@ impl crate::TinaApp {
             let _guard = self
                 .chat_generation
                 .try_lock()
-                .map_err(|_| TinaError::Other("já existe uma geração ativa".into()))?;
+                .map_err(|_| TinaError::GenerationBusy)?;
             // Cliente e chave nascem preguiçosamente na primeira
             // inferência, como na extração de memória: recusas
             // anteriores (sessão, período, escopo, funcionário

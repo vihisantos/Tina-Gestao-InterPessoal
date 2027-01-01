@@ -152,18 +152,6 @@ fn archive_scope_denial_as_generic(result: Result<()>) -> Result<()> {
     }
 }
 
-/// A geração é uma por vez (cadeado do chat): esse erro não é falha
-/// da tarefa programada, é fila. A ocorrência volta para `queued`.
-/// Marcador ASCII comum aos produtores do erro de geração ocupada
-/// (chat da Tina e executor do funcionário, em módulos distintos).
-/// ASCII de propósito: casa com as variantes acentuadas do texto sem
-/// depender da codificação de cada literal.
-const GENERATION_BUSY_MARKER: &str = "existe uma gera";
-
-fn is_generation_busy(error: &TinaError) -> bool {
-    error.to_string().contains(GENERATION_BUSY_MARKER)
-}
-
 /// ID determinístico da mensagem de uma ocorrência no chat: repetir o
 /// disparo da mesma ocorrência (ex.: depois de voltar para a fila)
 /// nunca duplica a mensagem no histórico.
@@ -793,10 +781,11 @@ impl TinaApp {
                             .await?;
                             outcome.dispatched.push(run);
                         }
-                        Err(error) if is_generation_busy(&error) => {
+                        Err(TinaError::GenerationBusy) => {
                             // Outra conversa em andamento: não é falha
                             // da tarefa. Volta para a fila e a próxima
-                            // verificação tenta de novo.
+                            // verificação tenta de novo. O reconhecimento
+                            // é pelo tipo do erro, nunca pelo texto.
                             let run = scheduled::requeue_dispatch(pool, &installation, &job.run_id)
                                 .await?;
                             outcome.deferred.push(run);
@@ -888,7 +877,7 @@ impl TinaApp {
                     let _generation_guard = self
                         .chat_generation
                         .try_lock()
-                        .map_err(|_| TinaError::Other("já existe uma geração ativa".into()))?;
+                        .map_err(|_| TinaError::GenerationBusy)?;
                     self.require_owner(Operation::Write)?;
                     infra::chat::create_session_with_message_with_id(
                         self.database.pool(),
@@ -1293,7 +1282,7 @@ impl TinaApp {
         let _guard = self
             .chat_generation
             .try_lock()
-            .map_err(|_| TinaError::Other("jÃƒÂ¡ existe uma geraÃƒÂ§ÃƒÂ£o ativa".into()))?;
+            .map_err(|_| TinaError::GenerationBusy)?;
         infra::chat::append_message_with_id(
             self.database.pool(),
             &self.config.installation_id,
@@ -1378,7 +1367,7 @@ impl TinaApp {
         let _guard = self
             .chat_generation
             .try_lock()
-            .map_err(|_| TinaError::Other("jÃƒÂ¡ existe uma geraÃƒÂ§ÃƒÂ£o ativa".into()))?;
+            .map_err(|_| TinaError::GenerationBusy)?;
         self.require_owner(Operation::Write)?;
         #[cfg(not(windows))]
         {

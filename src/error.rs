@@ -73,6 +73,14 @@ pub enum TinaError {
     #[error("hierarquia inválida: {0}")]
     Hierarchy(String),
 
+    /// Já existe uma geração ativa: a geração é uma por vez
+    /// (cadeado do chat). Quem chama decide se isso é fila — a
+    /// tarefa programada volta para `queued` — ou recusa imediata
+    /// ao usuário, como no uso manual. A identificação é pelo
+    /// tipo, nunca pelo texto da mensagem.
+    #[error("já existe uma geração ativa")]
+    GenerationBusy,
+
     /// Erro genérico.
     #[error("{0}")]
     Other(String),
@@ -149,6 +157,10 @@ impl TinaError {
             {
                 unique_violation_message(db.as_ref(), operation, &generic)
             }
+            // Mensagem estática e segura, idêntica à que o
+            // `Other` equivalente expunha: atravessa como está,
+            // sem detalhe interno para sanitizar.
+            TinaError::GenerationBusy => self.to_string(),
             TinaError::Inference(message) => inference_ipc_message(message).unwrap_or_else(generic),
             TinaError::ToolError(message) => tool_ipc_message(message).unwrap_or_else(generic),
             // Única orientação de configuração conhecida e segura do

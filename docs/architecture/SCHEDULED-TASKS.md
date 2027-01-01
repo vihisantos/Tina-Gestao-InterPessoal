@@ -167,7 +167,5 @@ Tina fechada.
   parede de São Paulo.
 - Cancelar uma execução programada em andamento pela tela (hoje ela
   termina ou falha; o histórico registra o desfecho).
-- Erro tipado de geração ocupada no lugar do marcador de texto comum
-  aos produtores (chat da Tina e executor do funcionário).
 
 Refs #26, Refs #30.

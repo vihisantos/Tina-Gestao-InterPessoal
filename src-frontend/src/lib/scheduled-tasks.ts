@@ -117,6 +117,46 @@ export function listEmployeesForSchedule(): Promise<EmployeeDirectoryEntry[]> {
   return invoke<EmployeeDirectoryEntry[]>('list_employee_directory');
 }
 
+/**
+ * Converte o valor de um campo `datetime-local` da tarefa única para o
+ * instante UTC que o backend guarda.
+ *
+ * O valor digitado é horário de parede de America/Sao_Paulo (UTC-3
+ * fixo, sem horário de verão), o mesmo fuso registrado da tarefa e já
+ * usado pela diária/semanal. A conversão NÃO usa o fuso do PC: em um
+ * PC em outro fuso, "09:00" continua sendo 09:00 em São Paulo
+ * (12:00 UTC), e a lista mostra o mesmo horário digitado.
+ *
+ * Retorna `null` para valor vazio ou inválido (ex.: 30 de fevereiro),
+ * para o backend recusar a criação como já faz sem `runAt`.
+ */
+export function saoPauloWallClockToUtcIso(value: string): string | null {
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(
+      value.trim()
+    );
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second = '0', fraction = '0'] = match;
+  const parts = [year, month, day, hour, minute, second].map(Number);
+  const millis = Number(fraction.padEnd(3, '0'));
+  const wallAsUtc = Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5], millis);
+  const check = new Date(wallAsUtc);
+  // Date.UTC transborda datas inválidas (30/02 vira março); conferir os
+  // componentes rejeita o que o campo nunca deveria entregar.
+  if (
+    check.getUTCFullYear() !== parts[0] ||
+    check.getUTCMonth() !== parts[1] - 1 ||
+    check.getUTCDate() !== parts[2] ||
+    check.getUTCHours() !== parts[3] ||
+    check.getUTCMinutes() !== parts[4] ||
+    check.getUTCSeconds() !== parts[5]
+  ) {
+    return null;
+  }
+  // São Paulo é UTC-3 fixo: o instante UTC é o horário de parede + 3h.
+  return new Date(wallAsUtc + 3 * 60 * 60 * 1000).toISOString();
+}
+
 /** Instante UTC formatado no fuso registrado da tarefa. */
 export function formatInScheduleTimezone(isoUtc: string | null): string {
   if (!isoUtc) return '—';
@@ -134,7 +174,7 @@ export function formatInScheduleTimezone(isoUtc: string | null): string {
 
 export function scheduleLabel(task: ScheduledTask): string {
   if (task.scheduleKind === 'once') {
-    return `Uma vez, em ${formatInScheduleTimezone(task.nextRunAt ?? task.lastRunAt)}`;
+    return `Uma vez, em ${formatInScheduleTimezone(task.nextRunAt ?? task.lastRunAt)} (horário de São Paulo)`;
   }
   if (task.scheduleKind === 'daily') {
     return `Todo dia às ${task.timeOfDay ?? ''} (horário de São Paulo)`;

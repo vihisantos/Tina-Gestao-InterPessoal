@@ -12,6 +12,7 @@
     pauseScheduledTask,
     removeScheduledTask,
     resumeScheduledTask,
+    saoPauloWallClockToUtcIso,
     scheduleLabel,
     scheduledTaskRuns,
     RUN_STATUS_LABELS,
@@ -145,10 +146,11 @@
         instruction: instruction.trim(),
         employeeId: employeeId || null,
         scheduleKind: kind,
-        // O campo datetime-local é horário de parede; o backend guarda
-        // o instante UTC. A conversão usa o fuso do PC, e a lista
-        // mostra o horário convertido para São Paulo.
-        runAt: kind === 'once' && runAtLocal ? new Date(runAtLocal).toISOString() : null,
+        // O campo datetime-local é horário de parede de São Paulo
+        // (UTC-3 fixo), como na diária/semanal e no fuso registrado da
+        // tarefa; o backend guarda o instante UTC. A conversão não usa
+        // o fuso do PC, então a lista mostra o horário digitado.
+        runAt: kind === 'once' ? saoPauloWallClockToUtcIso(runAtLocal) : null,
         timeOfDay: kind === 'once' ? null : timeOfDay,
         weekday: kind === 'weekly' ? weekday : null
       });
@@ -232,7 +234,7 @@
         </label>
         {#if kind === 'once'}
           <label>
-            Data e horário
+            Data e horário (São Paulo)
             <input type="datetime-local" bind:value={runAtLocal} />
           </label>
         {:else}

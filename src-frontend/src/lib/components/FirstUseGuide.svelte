@@ -842,16 +842,14 @@
   /* Affordance de rolagem: gradiente esmaecendo o conteúdo cortado
      atrás da barra fixa e selo com texto (não depende só de cor).
      Some ao chegar ao fim; sem animação para quem pede menos movimento. */
-  .main-actions::before,
-  .main-actions::after {
+  .main-actions::before {
     position: absolute;
     pointer-events: none;
     opacity: 0;
     visibility: hidden;
   }
   @media (prefers-reduced-motion: no-preference) {
-    .main-actions::before,
-    .main-actions::after {
+    .main-actions::before {
       transition:
         opacity 0.18s ease,
         visibility 0.18s ease;
@@ -865,12 +863,18 @@
     height: 2.75rem;
     background: linear-gradient(to bottom, transparent, var(--tina-surface));
   }
+  /* O selo é item do fluxo da barra (não absoluto): fica à direita
+     dos botões e, em largura estreita, quebra para a própria linha
+     em vez de sobrepor botão ou texto das ações. Sem conteúdo
+     abaixo ele sai do fluxo e a barra volta à altura normal. */
   .main-actions::after {
     content: 'Role para ver o restante \2193';
-    /* Dentro da barra fixa, à direita: não cobre o campo cortado. */
-    right: 0;
-    bottom: 0.55rem;
-    white-space: nowrap;
+    display: none;
+    pointer-events: none;
+    flex: 0 1 auto;
+    margin-left: auto;
+    max-width: 100%;
+    text-align: center;
     background: var(--tina-surface-pink);
     color: var(--tina-pink-deep);
     border: 1px solid var(--tina-border-strong);
@@ -880,10 +884,12 @@
     font-size: 0.8rem;
     font-weight: 700;
   }
-  section.has-more-below .main-actions::before,
-  section.has-more-below .main-actions::after {
+  section.has-more-below .main-actions::before {
     opacity: 1;
     visibility: visible;
+  }
+  section.has-more-below .main-actions::after {
+    display: block;
   }
   .primary,
   .secondary,

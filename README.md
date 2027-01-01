@@ -235,6 +235,8 @@ Para funcionalidades de inferência via NVIDIA NIM, também será necessária a 
 
 Numa instalação limpa, depois de criar a conta e guardar o kit de recuperação, a Tina abre um **primeiro uso guiado** num fluxo só: colar e testar a chave NVIDIA (o mesmo formulário de Ajustes), criar a primeira organização, criar o primeiro funcionário e aprovar o modelo recomendado para ele, terminando no chat. Cada etapa pode ser pulada para fazer depois, e fechar o app no meio retoma da etapa que falta, porque o ponto de retomada é derivado dos dados reais. Quem já tem conversa, organização ou funcionário nunca vê o fluxo.
 
+O cartão de cada etapa cabe na janela: as ações da etapa (continuar, pular e equivalentes) ficam fixas no rodapé do cartão, sempre visíveis, e a rolagem é só do conteúdo da etapa, nunca da página. Em telas estreitas, como no celular, um campo da etapa pode ficar abaixo da dobra interna e exigir essa rolagem do conteúdo para ser alcançado, mas os botões de ação continuam à vista.
+
 ---
 
 ## Instalação e desenvolvimento

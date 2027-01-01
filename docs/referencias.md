@@ -28,9 +28,9 @@ Nenhuma referência autoriza reutilização de código nesta entrega documental.
 | Referência | Proprietário | Tipo / Execução | Fonte primária | Licença vigente | Limite comercial | Data |
 |---|---|---|---|---|---|---|
 | **OpenBot** | `openbot-hub` (antes `nightly-labs`) | Desktop *local-first* | https://github.com/openbot-hub/openbot | **PolyForm Noncommercial 1.0.0** (`0.1.11` e anteriores: Apache-2.0) | Uso comercial exige licença separada do titular | 2027-01-01 |
-| **Grok Bot / Team Bots** | xAI | SaaS / computador em nuvem | https://grok.com/ e https://x.ai/ | **Proprietária** (produto comercial) | Código fechado; sem direito de cópia ou redistribuição | 2027-01-01 |
-| **Muse** | Meta | SaaS / *Secure VM* em nuvem | https://www.meta.ai/ e Meta Newsroom (`about.fb.com`) | **Proprietária** (produto comercial) | Código fechado; sem direito de cópia ou redistribuição | 2027-01-01 |
-| **Dots** | OpenAI | SaaS / computador em nuvem no ChatGPT | https://chatgpt.com/dots/ | **Proprietária** (produto comercial) | Código fechado; vinculado a planos elegíveis do ChatGPT | 2027-01-01 |
+| **Grok Bot / Team Bots** | xAI | SaaS / computador em nuvem | [Grok Bot 1.0](https://x.ai/news/grok-bot-1-0), [Team Bots (docs)](https://docs.grok.com/grok-bot/team-bots), [Enterprise](https://x.ai/news/grok-bot-for-enterprise) | **Proprietária** (produto comercial) | Código fechado; sem direito de cópia ou redistribuição | 2027-01-01 |
+| **Muse** | Meta | SaaS / *Secure VM* em nuvem | [Introducing Muse](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/) (Meta Newsroom) | **Proprietária** (produto comercial) | Código fechado; sem direito de cópia ou redistribuição | 2027-01-01 |
+| **Dots** | OpenAI | SaaS / computador em nuvem no ChatGPT | [Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot) (OpenAI Help Center) e https://chatgpt.com/dots/ | **Proprietária** (produto comercial) | Código fechado; vinculado a planos elegíveis do ChatGPT | 2027-01-01 |
 | **Nod** | `n8n-io` (n8n Labs) | Desktop *local-first* (Windows/macOS/Linux) | https://github.com/n8n-io/nod | **Apache-2.0** (componentes bundled mantêm termos próprios) | Permissiva com preservação de avisos; não confundir com `n8n-io/n8n` (*Sustainable Use License*) | 2027-01-01 |
 
 ---
@@ -87,29 +87,31 @@ Verificado diretamente em `LICENSE` (`2027-01-01`): **`PolyForm Noncommercial Li
 
 ## 2. Grok Bot e Team Bots — xAI
 
-- **Projeto:** Grok Bot (lançamento beta anunciado em agosto/2026) e Team Bots (setembro/2026; Grok Bot 1.0 em novembro/2026)
+- **Projeto:** Grok Bot e Team Bots (marcos com fonte primária verificada nesta rodada: *Grok Bot for Enterprise* em 2026-09-03 e Grok Bot 1.0 em 2026-11-11; datas iniciais do beta e dos Team Bots marcadas como não verificadas abaixo)
 - **Proprietário:** xAI
-- **Fontes primárias oficiais:**
+- **Fontes primárias oficiais (links profundos abertos e conferidos em 2027-01-01):**
+  - Anúncio da versão 1.0 (2026-11-11): https://x.ai/news/grok-bot-1-0
+  - Anúncio *Grok Bot for Enterprise* (2026-09-03): https://x.ai/news/grok-bot-for-enterprise
+  - Documentação oficial dos Team Bots (atualizada em 2026-11-23): https://docs.grok.com/grok-bot/team-bots
   - Portal do produto: https://grok.com/ *(HTTP 200 verificado em 2027-01-01)*
-  - Portal institucional / documentação xAI: https://x.ai/ *(acesso automatizado HEAD retornou 403 em 2027-01-01; mantido como domínio institucional oficial)*
 - **Estado:** pesquisado
 - **Data da verificação:** 2027-01-01
 
 ### O que a fonte confirma
 
-Conforme páginas oficiais e comunicados de produto da xAI (`grok.com` / `x.ai`):
-- **Colegas autônomos (*always-on*):** agentes que rodam em computador próprio na nuvem (navegador, sistema de arquivos e terminal) e trabalham de forma contínua, acionando humanos quando precisam de aprovação ou julgamento.
-- **Rotinas ensináveis:** um fluxo demonstrado uma vez pode ser salvo como rotina e reexecutado de forma agendada.
-- **Team Bots (compartilhados):** agentes vinculados a um papel ou objetivo de time, reunindo contexto compartilhado (arquivos, instruções, skills), plugins/credenciais e memória, enquanto **conversas individuais permanecem privadas por usuário**.
-- **Controle por papel:** apenas proprietários e *Managers* designados podem alterar as configurações centrais de um Team Bot.
-- **Integração com canais de colaboração:** menções (`@bot`), mensagens diretas e comunicação entre bots em Slack e Microsoft Teams.
-- **Foco corporativo:** anúncio *Grok Bot for Enterprise* descreve controles de acesso, rede e auditoria para uso organizacional.
+Conforme os comunicados e a documentação oficiais da xAI linkados acima (cada item cita a página que o sustenta):
+- **Colegas autônomos (*always-on*):** agentes que rodam em computador próprio na nuvem e trabalham de forma contínua, acionando humanos quando precisam de decisão ([Enterprise](https://x.ai/news/grok-bot-for-enterprise); a 1.0 reforça o acionamento quando uma decisão exige julgamento humano: [Grok Bot 1.0](https://x.ai/news/grok-bot-1-0)).
+- **Rotinas ensináveis:** um fluxo demonstrado uma vez pode ser salvo como rotina, receber correções e ser reexecutado pelo Bot ([Enterprise](https://x.ai/news/grok-bot-for-enterprise)).
+- **Team Bots (compartilhados):** um mesmo Bot compartilhado com o time, com um único conjunto de apps, segredos, skills e arquivos e memória de time, enquanto **a conversa de cada pessoa permanece privada**, inclusive para proprietário e *Managers* ([Team Bots, docs](https://docs.grok.com/grok-bot/team-bots); compartilhamento com pessoas/grupos específicos em [Grok Bot 1.0](https://x.ai/news/grok-bot-1-0)).
+- **Controle por papel:** apenas o proprietário e *Managers* designados podem alterar as configurações de um Team Bot e revisar o que ele aprende para o time ([Team Bots, docs](https://docs.grok.com/grok-bot/team-bots)).
+- **Integração com canais de colaboração:** uso em Slack (menção em canal/thread ou DM) e Microsoft Teams (menção, grupo ou mensagem), além de participação em chamadas ([Team Bots, docs](https://docs.grok.com/grok-bot/team-bots); [Grok Bot 1.0](https://x.ai/news/grok-bot-1-0)); Bots também trocam mensagens e compartilham contexto entre si ([Enterprise](https://x.ai/news/grok-bot-for-enterprise)).
+- **Foco corporativo:** o anúncio *Grok Bot for Enterprise* (2026-09-03) descreve controles de acesso, rede e auditoria para governar Bots em escala organizacional ([Enterprise](https://x.ai/news/grok-bot-for-enterprise)); Team Bots exigem plano Team ou Enterprise ([Team Bots, docs](https://docs.grok.com/grok-bot/team-bots)).
 
 ### Não verificado / hipóteses
 
 - Tabela de preços atual, SLAs, política exata de retenção de dados e detalhes técnicos internos do isolamento da VM em nuvem **não foram verificados** nesta rodada.
 - Comportamento offline/local não existe documentado — a arquitetura confirmada depende da nuvem da xAI.
-- URLs profundas de posts individuais de blog e da central de ajuda devem ser confirmadas manualmente antes de qualquer citação específica adicional.
+- **Datas iniciais não verificadas por fonte primária nesta rodada:** o lançamento beta inicial do Grok Bot e a data de estreia dos Team Bots não foram confirmados em página oficial aberta em 2027-01-01 (a 1.0 apenas indica que os Team Bots já existiam antes de 2026-11-11). Não citar mês de lançamento inicial sem nova verificação primária.
 
 ### Adaptação para a Tina, diferenças e riscos
 
@@ -133,29 +135,33 @@ Produto comercial de **licença proprietária** (xAI). Não há licença open-so
 ## 3. Muse — Meta
 
 - **Projeto correto identificado:** **Meta Muse** (agente pessoal de IA anunciado pela Meta em setembro/2026)  
-  *(Nota de desambiguação: existem projetos comunitários homônimos no GitHub — como `Atlas-Agents-Hub/muse-hub`, `EtienneLescot/muse-desktop`, `fuzionix/muse-os` e `nano-muse/nanoMuse` — que **não** são o produto oficial da Meta.)*
+  *(Nota de desambiguação: existem projetos comunitários homônimos no GitHub — como `Atlas-Agents-Hub/muse-hub`, `EtienneLescot/muse-desktop`, `fuzionix/muse-os` e `nano-muse/nanoMuse` — que **não** são o produto oficial da Meta. **Fora de referência:** esses quatro repositórios não foram auditados em licença ou segurança, não são linkados aqui de propósito para não promovê-los e não devem virar referência da Tina sem auditoria própria registrada; servem só como alerta de homônimo.)*
 - **Proprietário:** Meta
-- **Fontes primárias oficiais:**
-  - Portal Meta AI: https://www.meta.ai/ *(HEAD automatizado encerrou TLS em 2027-01-01; mantido como portal oficial)*
-  - Meta Newsroom (`about.fb.com`) e Meta Help Center (`meta.com`): comunicados oficiais *"Introducing Muse"* e guias de uso do *Muse Secure VM*.
+- **Fontes primárias oficiais (links profundos do Meta Newsroom abertos e conferidos em 2027-01-01):**
+  - Lançamento e *Muse Secure VM* (2026-09-08): https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/
+  - Voz e avatar em tempo real (2026-11-05): https://about.fb.com/news/2026/11/introducing-muse-ai-voice-expressive-avatars/
+  - Imagem e vídeo (2026-12-16): https://about.fb.com/news/2026/12/introducing-muse-image-2-muse-video-2-new-ai-features/
+  - *Muse Network* (2026-12-21): https://about.fb.com/news/2026/12/muse-network-connect-your-muses-and-get-more-done-together/
+  - Portal Meta AI: https://www.meta.ai/ *(HEAD automatizado encerrou TLS em 2027-01-01; mantido apenas como portal, sem sustentar afirmação específica)*
 - **Estado:** pesquisado
 - **Data da verificação:** 2027-01-01
 
 ### O que a fonte confirma
 
-Conforme comunicados oficiais da Meta (`about.fb.com` / `meta.com`):
-- **Execução de tarefas multi-etapas:** vai além de responder perguntas, transformando objetivos em planos de ação (agenda, e-mails, orçamento, reservas, comparação de preços e compras com **aprovação prévia** do usuário).
-- **Muse Secure VM:** arquitetura de máquina virtual dedicada e isolada que abriga o agente, os dados pessoais do usuário e um navegador próprio.
-- **Conectores:** integração com aplicativos e serviços externos com controle explícito do usuário sobre quais dados e apps cada Muse pode acessar.
-- **Artefatos e mídia:** leitura, resumo, edição e geração de documentos, PDFs, planilhas e mídia (recursos como *Muse Image* / *Muse Video*).
-- **Voz e avatar em tempo real:** interação falada contínua (*Muse Realtime Voice* / *Muse Realtime Avatar*).
-- **Muse Network:** conexão opcional entre agentes pessoais de pessoas confiáveis (amigos, família, colegas) para coordenar planos compartilhados.
+Conforme os comunicados oficiais da Meta linkados acima (cada item cita a página que o sustenta):
+- **Execução de tarefas multi-etapas:** vai além de responder perguntas, transformando objetivos em plano e coordenando tempo e recursos, com exemplos oficiais como enviar e-mail, reservar viagem e comprar com **aprovação prévia** antes de ações sensíveis ([Introducing Muse](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/)).
+- **Muse Secure VM:** máquina virtual dedicada em nuvem que abriga o agente e os dados da pessoa, contida para que o agente de outra pessoa não a alcance, com credenciais em armazenamento seguro ([Introducing Muse](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/)).
+- **Conectores:** a pessoa escolhe quais apps o Muse conecta e quanto acesso cada um recebe, podendo alterar ou desconectar quando quiser ([Introducing Muse](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/)).
+- **Mídia:** criação e edição de imagem e vídeo dentro do Muse, com os modelos anunciados como *Muse Image 2* e *Muse Video 2* ([Muse Image/Video](https://about.fb.com/news/2026/12/introducing-muse-image-2-muse-video-2-new-ai-features/)).
+- **Voz e avatar em tempo real:** conversa falada contínua com as tecnologias nomeadas *Muse Realtime Voice* e *Muse Realtime Avatar*, com avatar expressivo opcional ([Give Your Muse a Voice](https://about.fb.com/news/2026/11/introducing-muse-ai-voice-expressive-avatars/)).
+- **Muse Network:** conexão opcional entre os Muses de pessoas de confiança (parceiro, família, amigos próximos e colegas) para coordenar planos, com controle sobre quem conectar e o que compartilhar ([Muse Network](https://about.fb.com/news/2026/12/muse-network-connect-your-muses-and-get-more-done-together/)).
 
 ### Não verificado / hipóteses
 
 - Termos completos de licença/uso por região, política detalhada de treinamento com dados e especificação técnica de auditoria do *Secure VM* **não foram verificados** nesta rodada.
 - Disponibilidade exata no Brasil e suporte a Windows nativo fora do navegador/app **não foram confirmados**.
-- Os repositórios comunitários citados na desambiguação **não foram auditados** em licença ou segurança e não são usados como referência principal.
+- Os repositórios comunitários citados na desambiguação **não foram auditados** em licença ou segurança, estão **fora de referência** e não são linkados nem usados como referência (ver nota de desambiguação). Qualquer uso futuro exigiria auditoria própria de licença/segurança e registro de proveniência.
+- **Artefatos documentais não verificados nesta rodada:** leitura/edição de documentos, PDFs e planilhas pelo Muse não foi confirmada nas páginas oficiais abertas em 2027-01-01; tratar como hipótese até fonte primária específica, sem citar como recurso confirmado.
 
 ### Adaptação para a Tina, diferenças e riscos
 
@@ -180,20 +186,21 @@ Produto comercial de **licença proprietária** (Meta). Sem código open-source 
 
 - **Projeto:** ChatGPT **dots** (agente pessoal individual chamado *dot*)
 - **Proprietário:** OpenAI
-- **Fonte primária oficial:** https://chatgpt.com/dots/ *(HTTP 200 verificado em 2027-01-01)*
-- **Documentação relacionada:** guias *"Meet dots"* e *"Getting started with your dot"* na central oficial OpenAI / ChatGPT.
+- **Fontes primárias oficiais (link profundo aberto e conferido em 2027-01-01):**
+  - Guia oficial *Getting started with your dot* (OpenAI Help Center): https://help.openai.com/en/articles/20001530-getting-started-with-your-dot
+  - Página do produto: https://chatgpt.com/dots/ *(HTTP 200 verificado em 2027-01-01)*
 - **Estado:** pesquisado
 - **Data da verificação:** 2027-01-01
 
 ### O que a fonte confirma
 
-Conforme página oficial do ChatGPT (`chatgpt.com/dots/`) e documentação pública da OpenAI:
-- **Execução contínua em segundo plano:** cada *dot* persegue objetivos multi-etapas ao longo de horas ou dias em um computador virtual e navegador próprios na nuvem, continuando mesmo com o dispositivo local desligado.
-- **Identidade personalizável:** nome, *handle* próprio (ex.: `@nome-dot`), aparência/avatar e regras personalizadas.
-- **Memória e preferências:** usa contexto de conversas anteriores, memória persistente e preferências aprendidas ao longo do tempo.
-- **Integrações externas:** conexão com aplicativos e serviços de terceiros (ex.: Slack, Google Drive, calendário e ferramentas de desenvolvimento).
-- **Postura proativa:** monitora itens de interesse, organiza agendas e avisa o usuário quando precisa de aprovação para decisões.
-- **Disponibilidade anunciada:** planos elegíveis ChatGPT Plus, Pro, Business, Enterprise e Edu (sujeito a regras regionais, etárias e de administração do workspace).
+Conforme o guia oficial da OpenAI linkado acima (cada item cita essa página):
+- **Execução contínua em segundo plano:** cada *dot* tem computador próprio em nuvem, mantém progresso entre conversas e pode pesquisar em segundo plano e sugerir ajuda sem nova mensagem ([Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)).
+- **Identidade personalizável:** nome próprio, *handle* no padrão `@yourname-dot` (que muda ao nomear o *dot*), avatar/personagem e instruções personalizadas de quando agir sozinho ou pedir aprovação ([Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)).
+- **Memória e preferências:** parte da memória do ChatGPT e cria memórias próprias, inclusive a partir de apps conectados, para usar contexto no trabalho em andamento ([Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)).
+- **Integrações externas:** apps conectados via plugins, com permissões revisáveis antes de conectar; o guia cita explicitamente Slack e e-mail como canais conectáveis ([Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)). A lista completa de integrações segue não verificada abaixo.
+- **Postura proativa:** pode revisar informações conectadas de forma proativa, rodar lembretes/tarefas recorrentes agendadas e voltar ao usuário para decisões que exigem julgamento ([Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)).
+- **Disponibilidade anunciada:** ChatGPT Plus e Pro (18+, regiões suportadas), Business em assentos Standard e Premium e workspaces elegíveis Enterprise, Edu e Healthcare, sempre sujeitos a região, elegibilidade e administração do workspace ([Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)).
 
 ### Não verificado / hipóteses
 
@@ -344,3 +351,4 @@ Fontes internas:
 | 2027-01-01 | Identificar formalmente Grok Bot / Team Bots (xAI), Meta Muse (com desambiguação de projetos comunitários), ChatGPT dots (OpenAI) e Nod (`n8n-io/nod`, `Apache-2.0`) | Registrado |
 | 2027-01-01 | Manter nuvem 24/7 fora do MVP ([#116](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/116)), descartar multi-provedor (NVIDIA NIM exclusivo) e não adotar voz/vídeo no MVP | Registrado |
 | 2027-01-01 | Ligar cada padrão adaptado às issues implementáveis da Tina e marcar explicitamente itens não verificados | Registrado |
+| 2027-01-01 | Adicionar links profundos de fonte primária por afirmação (Grok Bot/Team Bots, Muse, dots), rebaixar datas iniciais do Grok e artefatos documentais do Muse para não verificados e manter os 4 repositórios homônimos do Muse fora de referência sem link | Registrado |

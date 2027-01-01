@@ -317,3 +317,47 @@ async fn pending_summary_counts_real_queues_once_without_leaking_content() {
     drop(app);
     cleanup(&path);
 }
+
+#[tokio::test]
+async fn decisoes_manuais_com_geracao_ativa_retornam_erro_tipado() {
+    // Follow-up M1 da auditoria da PR #243: os quatro caminhos
+    // manuais que seguram o mesmo cadeado de geração (decidir e
+    // cancelar proposta, decidir e retomar plano) recusam com a
+    // variante tipada `GenerationBusy`, como o chat e o disparo
+    // programado, e não mais com `Other` de texto solto. A recusa
+    // acontece antes de tocar proposta/plano, então ids fictícios
+    // bastam e nada é criado nem decidido.
+    let (app, path) = new_app("geracao-ocupada-manual").await;
+    app.unlock_owner_for_test().unwrap();
+
+    // Outra geração em andamento segura o cadeado do chat.
+    let guard = app.chat_generation.lock().await;
+    let errors = [
+        app.owner_decide_department("sessao", "proposta", true)
+            .await
+            .unwrap_err(),
+        app.owner_cancel_proposal("sessao", "proposta")
+            .await
+            .unwrap_err(),
+        app.owner_decide_plan("sessao", "plano", "impressao", true)
+            .await
+            .unwrap_err(),
+        app.owner_resume_plan("sessao", "plano").await.unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(error, crate::error::TinaError::GenerationBusy),
+            "ocupado manual precisa ser reconhecido pelo tipo: {error}"
+        );
+        assert_eq!(error.to_string(), "já existe uma geração ativa");
+        assert_eq!(
+            error.ipc_message("chat"),
+            "já existe uma geração ativa",
+            "a mensagem exibida é a mesma do chat e do disparo"
+        );
+    }
+    drop(guard);
+
+    drop(app);
+    cleanup(&path);
+}

@@ -1565,7 +1565,7 @@ impl TinaApp {
         let _guard = self
             .chat_generation
             .try_lock()
-            .map_err(|_| TinaError::Other("há uma geração ativa".into()))?;
+            .map_err(|_| TinaError::GenerationBusy)?;
         self.require_owner(Operation::Write)?;
         let marker = self
             .owner_access
@@ -1593,7 +1593,7 @@ impl TinaApp {
         let _guard = self
             .chat_generation
             .try_lock()
-            .map_err(|_| TinaError::Other("há uma geração ativa".into()))?;
+            .map_err(|_| TinaError::GenerationBusy)?;
         self.require_owner(Operation::Write)?;
         let marker = self
             .owner_access
@@ -1635,7 +1635,7 @@ impl TinaApp {
         let _guard = self
             .chat_generation
             .try_lock()
-            .map_err(|_| TinaError::Other("há uma geração ativa".into()))?;
+            .map_err(|_| TinaError::GenerationBusy)?;
         self.require_owner(Operation::Write)?;
         let marker = self
             .owner_access
@@ -1702,7 +1702,7 @@ impl TinaApp {
         let _guard = self
             .chat_generation
             .try_lock()
-            .map_err(|_| TinaError::Other("há uma geração ativa".into()))?;
+            .map_err(|_| TinaError::GenerationBusy)?;
         self.require_owner(Operation::Write)?;
         let plan = orchestration::store::load_plan(
             self.database.pool(),

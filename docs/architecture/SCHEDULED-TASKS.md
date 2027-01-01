@@ -123,6 +123,15 @@ vale para ocorrência não reivindicada e para `queued`/`deferred`:
    fechamento do app vira `failed` com motivo na verificação
    seguinte, sem fingir conclusão.
 
+O mesmo cadeado protege as decisões manuais do chat (aprovar ou
+recusar proposta de departamento/organização, cancelar proposta,
+aprovar ou recusar plano e retomar plano): com uma geração em
+andamento, elas recusam na hora com o mesmo erro tipado de geração
+ocupada e a mesma mensagem exibida, "já existe uma geração ativa",
+sem decidir nada. A importação de backup é a exceção deliberada:
+ela recusa com orientação própria de esperar a conversa terminar
+antes de substituir a instalação.
+
 Com a sessão do proprietário bloqueada nada dispara: o disparo exige
 a mesma sessão do uso manual. Bloquear a sessão no meio de um disparo
 já começado não o cancela (como numa conversa manual em andamento);

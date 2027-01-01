@@ -160,7 +160,7 @@ pub struct ScheduledTaskRun {
     pub task_title: String,
     /// Horário previsto (UTC RFC 3339).
     pub scheduled_for: String,
-    /// Estado (`queued`/`running`/`completed`/`failed`/`skipped`).
+    /// Estado (`queued`/`running`/`completed`/`failed`/`skipped`/`cancelled`).
     pub status: String,
     /// Motivo, quando houver (perda, falha).
     pub reason: Option<String>,
@@ -1037,7 +1037,9 @@ pub async fn begin_dispatch(
 
 /// Encerra uma ocorrência em execução com o desfecho real
 /// (`completed` com resumo do resultado, ou `failed` com o motivo
-/// sanitizado). Só transiciona a partir de `running`.
+/// sanitizado). Só transiciona a partir de `running`: quem já
+/// registrou um desfecho não é sobrescrito (corrida entre conclusão
+/// natural e cancelamento — quem termina primeiro vence).
 pub async fn finish_dispatch(
     pool: &SqlitePool,
     installation_id: &str,
@@ -1046,12 +1048,55 @@ pub async fn finish_dispatch(
     reason: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<ScheduledTaskRun> {
+    finish_dispatch_as(
+        pool,
+        installation_id,
+        run_id,
+        if completed { "completed" } else { "failed" },
+        reason,
+        now,
+    )
+    .await
+}
+
+/// Encerra uma ocorrência em execução como `cancelled`: o
+/// proprietário interrompeu o trabalho em andamento e a geração
+/// parou de verdade. Status próprio (migration 047) para o
+/// histórico não confundir a decisão dele com uma falha comum.
+/// Só transiciona a partir de `running`, sem sobrescrever desfecho
+/// já registrado.
+pub async fn cancel_dispatch(
+    pool: &SqlitePool,
+    installation_id: &str,
+    run_id: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<ScheduledTaskRun> {
+    finish_dispatch_as(
+        pool,
+        installation_id,
+        run_id,
+        "cancelled",
+        Some(reason),
+        now,
+    )
+    .await
+}
+
+async fn finish_dispatch_as(
+    pool: &SqlitePool,
+    installation_id: &str,
+    run_id: &str,
+    status: &str,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ScheduledTaskRun> {
     sqlx::query(
         "UPDATE scheduled_task_runs \
          SET status = ?, reason = ?, finished_at = ? \
          WHERE installation_id = ? AND id = ? AND status = 'running'",
     )
-    .bind(if completed { "completed" } else { "failed" })
+    .bind(status)
     .bind(reason)
     .bind(fmt_utc(now))
     .bind(installation_id)
@@ -1061,6 +1106,17 @@ pub async fn finish_dispatch(
     fetch_run(pool, installation_id, run_id)
         .await?
         .ok_or_else(|| TinaError::Other("execução não encontrada ao encerrar".into()))
+}
+
+/// Execução pelo ID, escopada à instalação: execução de outra
+/// instalação é indistinguível de inexistente (`None`), sem vazar
+/// existência nem estado.
+pub async fn fetch_scheduled_task_run(
+    pool: &SqlitePool,
+    installation_id: &str,
+    run_id: &str,
+) -> Result<Option<ScheduledTaskRun>> {
+    fetch_run(pool, installation_id, run_id).await
 }
 
 /// Devolve uma ocorrência `running` para `queued` sem declarar falha:

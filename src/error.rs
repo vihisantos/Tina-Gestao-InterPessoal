@@ -81,6 +81,14 @@ pub enum TinaError {
     #[error("já existe uma geração ativa")]
     GenerationBusy,
 
+    /// A geração foi interrompida a pedido do proprietário (botão de
+    /// parar do chat ou cancelamento de uma execução programada em
+    /// andamento). Não é falha do provedor nem do trabalho: quem
+    /// chama registra o desfecho como cancelamento, nunca como
+    /// falha comum. A identificação é pelo tipo, nunca pelo texto.
+    #[error("geração cancelada")]
+    GenerationCancelled,
+
     /// Erro genérico.
     #[error("{0}")]
     Other(String),
@@ -160,7 +168,7 @@ impl TinaError {
             // Mensagem estática e segura, idêntica à que o
             // `Other` equivalente expunha: atravessa como está,
             // sem detalhe interno para sanitizar.
-            TinaError::GenerationBusy => self.to_string(),
+            TinaError::GenerationBusy | TinaError::GenerationCancelled => self.to_string(),
             TinaError::Inference(message) => inference_ipc_message(message).unwrap_or_else(generic),
             TinaError::ToolError(message) => tool_ipc_message(message).unwrap_or_else(generic),
             // Única orientação de configuração conhecida e segura do

@@ -747,12 +747,17 @@ impl TinaApp {
             .cloned();
         let Some(signal) = signal else {
             return Err(TinaError::Validation(
-                "Esta execução não está ativa neste processo e não pode ser                  cancelada pela tela. Se ela foi interrompida pelo fechamento                  do app, a próxima verificação registra o desfecho no histórico."
+                "Esta execução não está ativa neste processo e não pode ser \
+                 cancelada pela tela. Se ela foi interrompida pelo fechamento \
+                 do app, a próxima verificação registra o desfecho no histórico."
                     .into(),
             ));
         };
         let _ = signal.send(true);
-        self.require_owner(Operation::Write)?;
+        // Sem reconferir a sessão depois de sinalizar: o pedido já
+        // foi aceito e o desfecho vai pousar no histórico; devolver
+        // erro aqui faria a tela mostrar falha de um cancelamento
+        // que está a caminho.
         Ok(run)
     }
 

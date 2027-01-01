@@ -67,9 +67,13 @@ recuperação** — o arquivo é ilegível sem ela, sem falsa promessa.
 
 ## Validar (sem importar)
 
-`validate_backup(arquivo, senha)` confere, sem tocar instalação alguma:
-senha e autenticidade (GCM), checksums dos itens, integridade do SQLite
-(`integrity_check` e `foreign_key_check`) em staging temporário,
+`validate_backup(arquivo, senha, diretório de dados)` confere, sem
+importar nada: senha e autenticidade (GCM), checksums dos itens,
+integridade do SQLite (`integrity_check` e `foreign_key_check`) sobre o
+banco candidato em staging dentro do diretório de dados da instalação
+(`.tina-backup-validate-*.db`, nome oculto e único, escrita sem
+sobrescrever, removido ao fim em sucesso ou erro — nunca no diretório
+temporário do sistema),
 compatibilidade de schema (backup de versão mais nova do app é recusado com
 orientação de atualizar; backup antigo importa e as migrations avançam na
 abertura normal), tabelas esperadas e identidade completa (instalação e
@@ -139,10 +143,12 @@ com erros humanizados sem detalhe interno:
   o arquivo de backup, sim, é cifrado.
 - Validação em Windows limpo (instalar, importar, entrar) entra com a tela
   e o instalador (#187); aqui os testes rodam só em bancos descartáveis.
-- A validação grava o banco candidato em staging no diretório temporário
-  do sistema e o remove ao fim; um crash no meio pode deixar essa cópia em
-  texto puro fora do diretório de dados (mover para dentro dele segue
-  follow-up).
+- Os stagings em texto puro (validação `.tina-backup-validate-*.db`,
+  snapshot da exportação e `.tina-import-*` da importação) vivem dentro
+  do diretório de dados e são removidos ao fim de cada operação; um
+  crash no meio ainda pode deixar esse resíduo dentro dos dados —
+  apagável à mão, nunca confundido com o `tina.db` ativo —, mas não
+  mais fora deles, como no temporário do sistema.
 - A importação pela tela fecha o banco e exige reinício; se o proprietário
   não reiniciar, o app fica sem banco até fechar e reabrir.
 - `installations.root_path` dentro do banco mantém o caminho da máquina de

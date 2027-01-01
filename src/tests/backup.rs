@@ -88,8 +88,19 @@ async fn export_validate_import_roundtrip_recovers_installation() {
     assert!(!as_text.contains(&config.installation_id));
     assert!(!as_text.contains("modelo-de-teste"));
 
-    let manifest = validate_backup(&backup_path, SENHA_BACKUP).await.unwrap();
+    let manifest = validate_backup(&backup_path, SENHA_BACKUP, &source_dir)
+        .await
+        .unwrap();
     assert_eq!(manifest, outcome.manifest);
+    // O staging da validação fica dentro do diretório de dados e é
+    // removido ao fim: nenhum resíduo em texto puro sobra lá.
+    assert!(std::fs::read_dir(&source_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .all(|entry| !entry
+            .file_name()
+            .to_string_lossy()
+            .contains("tina-backup-validate")));
 
     // Importa numa instalação nova e vazia (troca de PC).
     let target_dir = temp_dir("roundtrip-target");
@@ -119,23 +130,27 @@ async fn wrong_password_and_tampered_file_are_rejected_without_touching_target()
         .await
         .unwrap();
 
-    assert!(validate_backup(&backup_path, "senha-errada-mas-longa")
-        .await
-        .is_err());
+    assert!(
+        validate_backup(&backup_path, "senha-errada-mas-longa", &source_dir)
+            .await
+            .is_err()
+    );
 
     let mut bytes = std::fs::read(&backup_path).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
     let tampered = source_dir.join("adulterado.tina-backup");
     std::fs::write(&tampered, &bytes).unwrap();
-    assert!(validate_backup(&tampered, SENHA_BACKUP).await.is_err());
+    assert!(validate_backup(&tampered, SENHA_BACKUP, &source_dir)
+        .await
+        .is_err());
 
     // Cabeçalho adulterado também falha (AAD).
     let mut bytes = std::fs::read(&backup_path).unwrap();
     bytes[20] ^= 0x01;
     let tampered_header = source_dir.join("cabecalho.tina-backup");
     std::fs::write(&tampered_header, &bytes).unwrap();
-    assert!(validate_backup(&tampered_header, SENHA_BACKUP)
+    assert!(validate_backup(&tampered_header, SENHA_BACKUP, &source_dir)
         .await
         .is_err());
 

@@ -22,6 +22,7 @@
     type FirstUseStep
   } from '$lib/first-use';
   import type { EmployeeDirectoryEntry } from '$lib/personnel';
+  import { hasMoreBelow } from '$lib/first-use-scroll';
 
   let {
     ownerName = '',
@@ -78,6 +79,46 @@
   let modelApproved = $state(initialPreview === 'pronto');
   let busy = $state(false);
   let error = $state('');
+
+  // Affordance de rolagem: true enquanto sobra conteúdo abaixo da
+  // dobra interna da etapa (campo cortado atrás da barra fixa de
+  // ações). O gradiente e o aviso "Role para ver o restante" só
+  // aparecem nesse caso e somem ao chegar ao fim da rolagem.
+  let hasMoreContentBelow = $state(false);
+
+  function trackStepScroll(node: HTMLElement) {
+    const update = () => {
+      hasMoreContentBelow = hasMoreBelow(node);
+    };
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
+    const observeChildren = () => {
+      if (!resizeObserver) return;
+      resizeObserver.disconnect();
+      resizeObserver.observe(node);
+      for (const child of Array.from(node.children)) resizeObserver.observe(child);
+    };
+    const mutationObserver =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(() => {
+            observeChildren();
+            update();
+          })
+        : null;
+    node.addEventListener('scroll', update, { passive: true });
+    observeChildren();
+    mutationObserver?.observe(node, { childList: true, subtree: true, characterData: true });
+    update();
+    const frame = requestAnimationFrame(update);
+    return {
+      destroy() {
+        cancelAnimationFrame(frame);
+        node.removeEventListener('scroll', update);
+        resizeObserver?.disconnect();
+        mutationObserver?.disconnect();
+      }
+    };
+  }
 
   // Etapa da organização
   let orgKind = $state<'personal' | 'business'>('personal');
@@ -371,7 +412,8 @@
       </header>
 
       {#if step === 'chave'}
-        <section aria-label="Chave da NVIDIA">
+        <section aria-label="Chave da NVIDIA" use:trackStepScroll class:has-more-below={hasMoreContentBelow}>
+        {#if hasMoreContentBelow}<span class="sr-only" role="status">Há mais conteúdo abaixo nesta etapa. Role o conteúdo para ver o restante.</span>{/if}
           <h2>Primeiro, a chave que faz a Tina conversar</h2>
           <p>
             A Tina usa os modelos da NVIDIA para responder. Cole a sua chave, salve e teste a
@@ -388,7 +430,7 @@
           {#if !hasKey}
             <p class="hint">O botão Continuar libera depois que a chave estiver salva.</p>
           {/if}
-          <div class="actions">
+          <div class="actions main-actions">
             <button
               class="primary"
               type="button"
@@ -403,7 +445,8 @@
           </div>
         </section>
       {:else if step === 'organizacao'}
-        <section aria-label="Sua organização">
+        <section aria-label="Sua organização" use:trackStepScroll class:has-more-below={hasMoreContentBelow}>
+        {#if hasMoreContentBelow}<span class="sr-only" role="status">Há mais conteúdo abaixo nesta etapa. Role o conteúdo para ver o restante.</span>{/if}
           <h2>Agora, a sua organização</h2>
           <p>
             É onde a Tina guarda departamentos e funcionários. Pode ser a sua vida pessoal ou
@@ -432,7 +475,7 @@
               />
             </label>
             {#if error}<p class="error" role="alert">{error}</p>{/if}
-            <div class="actions">
+            <div class="actions main-actions">
               <button class="primary" type="submit" disabled={busy || !orgName.trim()}>
                 {busy ? 'Criando…' : 'Criar e continuar'}
               </button>
@@ -443,7 +486,8 @@
           </form>
         </section>
       {:else if step === 'funcionario'}
-        <section aria-label="Primeiro funcionário">
+        <section aria-label="Primeiro funcionário" use:trackStepScroll class:has-more-below={hasMoreContentBelow}>
+        {#if hasMoreContentBelow}<span class="sr-only" role="status">Há mais conteúdo abaixo nesta etapa. Role o conteúdo para ver o restante.</span>{/if}
           <h2>Seu primeiro funcionário</h2>
           <p>
             Funcionário é um ajudante de IA com nome e função dentro de
@@ -471,7 +515,7 @@
               ></textarea>
             </label>
             {#if error}<p class="error" role="alert">{error}</p>{/if}
-            <div class="actions">
+            <div class="actions main-actions">
               <button
                 class="primary"
                 type="submit"
@@ -486,7 +530,8 @@
           </form>
         </section>
       {:else if step === 'modelo'}
-        <section aria-label="Modelo do funcionário">
+        <section aria-label="Modelo do funcionário" use:trackStepScroll class:has-more-below={hasMoreContentBelow}>
+        {#if hasMoreContentBelow}<span class="sr-only" role="status">Há mais conteúdo abaixo nesta etapa. Role o conteúdo para ver o restante.</span>{/if}
           <h2>Qual modelo {employee?.name ?? 'ele'} vai usar</h2>
           <p>
             Cada funcionário só trabalha com um modelo que você aprova. A Tina recomenda um a
@@ -511,7 +556,7 @@
           <p class="hint">
             Se deixar para depois, você aprova na tela Pessoal, abrindo o funcionário.
           </p>
-          <div class="actions">
+          <div class="actions main-actions">
             <button
               class="primary"
               type="button"
@@ -526,7 +571,8 @@
           </div>
         </section>
       {:else}
-        <section aria-label="Tudo pronto">
+        <section aria-label="Tudo pronto" use:trackStepScroll class:has-more-below={hasMoreContentBelow}>
+        {#if hasMoreContentBelow}<span class="sr-only" role="status">Há mais conteúdo abaixo nesta etapa. Role o conteúdo para ver o restante.</span>{/if}
           <h2>Pronto, a Tina está de pé</h2>
           <ul class="summary">
             {#each summary as line (line)}
@@ -542,7 +588,7 @@
               da NVIDIA em Ajustes, em Chave NVIDIA e modelos.
             {/if}
           </p>
-          <div class="actions">
+          <div class="actions main-actions">
             <button class="primary" type="button" onclick={goChat}>Conversar com a Tina</button>
           </div>
         </section>
@@ -784,6 +830,60 @@
     background: var(--tina-surface);
     border-top: 1px solid var(--tina-border);
     padding-block: 0.8rem 0.25rem;
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  /* Affordance de rolagem: gradiente esmaecendo o conteúdo cortado
+     atrás da barra fixa e selo com texto (não depende só de cor).
+     Some ao chegar ao fim; sem animação para quem pede menos movimento. */
+  .main-actions::before,
+  .main-actions::after {
+    position: absolute;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .main-actions::before,
+    .main-actions::after {
+      transition:
+        opacity 0.18s ease,
+        visibility 0.18s ease;
+    }
+  }
+  .main-actions::before {
+    content: '';
+    left: 0;
+    right: 0;
+    bottom: 100%;
+    height: 2.75rem;
+    background: linear-gradient(to bottom, transparent, var(--tina-surface));
+  }
+  .main-actions::after {
+    content: 'Role para ver o restante \2193';
+    left: 50%;
+    bottom: calc(100% + 0.45rem);
+    transform: translateX(-50%);
+    white-space: nowrap;
+    background: var(--tina-surface-pink);
+    color: var(--tina-pink-deep);
+    border: 1px solid var(--tina-border-strong);
+    border-radius: var(--tina-radius-pill);
+    box-shadow: var(--tina-shadow-card);
+    padding: 0.28rem 0.8rem;
+    font-size: 0.8rem;
+    font-weight: 700;
+  }
+  section.has-more-below .main-actions::before,
+  section.has-more-below .main-actions::after {
+    opacity: 1;
+    visibility: visible;
   }
   .primary,
   .secondary,

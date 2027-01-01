@@ -64,8 +64,13 @@ condenada a falhar no disparo:
 
 ## Tipos de agendamento
 
-- **Uma vez**: data e horário únicos. Depois de reivindicada (ou de
-  perdida além da tolerância), a tarefa encerra como concluída.
+- **Uma vez**: data e horário únicos, digitados como horário de
+  parede de America/Sao_Paulo (UTC-3 fixo, sem horário de verão) —
+  o campo é rotulado "Data e horário (São Paulo)" e a conversão não
+  usa o fuso do PC, então 09:00 digitado é 09:00 em São Paulo
+  (12:00 UTC) mesmo em um PC em outro fuso, igual à diária/semanal.
+  Depois de reivindicada (ou de perdida além da tolerância), a
+  tarefa encerra como concluída.
 - **Todo dia**: horário do dia em America/Sao_Paulo (UTC-3 fixo, sem
   horário de verão). A próxima ocorrência é sempre o próximo dia
   nesse horário após o claim.
@@ -162,9 +167,6 @@ Tina fechada.
 
 ## Follow-ups conhecidos
 
-- Rotular o fuso do campo de data/hora da tarefa única, que usa o
-  fuso do PC na entrada, enquanto diária/semanal são horário de
-  parede de São Paulo.
 - Cancelar uma execução programada em andamento pela tela (hoje ela
   termina ou falha; o histórico registra o desfecho).
 

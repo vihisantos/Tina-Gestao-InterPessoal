@@ -772,12 +772,34 @@ async fn complete_or_signal<F, Fut>(
     complete: &mut F,
     payload: Value,
     signal: &FailureSignal,
+    cancelled: &Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(Value, u64)>
 where
     F: FnMut(Value) -> Fut,
     Fut: std::future::Future<Output = Result<(Value, u64)>>,
 {
-    match complete(payload).await {
+    // Cancelamento a pedido do proprietário interrompe a espera da
+    // inferência na hora (mesmo sinal do chat manual), sem registrar
+    // sinal de incapacidade: não é falha do provedor nem do
+    // funcionário. Sem sinal, a espera é a de sempre.
+    let result = match cancelled {
+        Some(receiver) => {
+            let mut receiver = receiver.clone();
+            tokio::select! {
+                biased;
+                _ = async {
+                    loop {
+                        if *receiver.borrow() || receiver.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => return Err(TinaError::GenerationCancelled),
+                result = complete(payload) => result,
+            }
+        }
+        None => complete(payload).await,
+    };
+    match result {
         Ok(done) => Ok(done),
         Err(error) => {
             record_failure_signal(
@@ -807,6 +829,7 @@ async fn run_work<F, Fut>(
     marker: Option<std::time::Instant>,
     require_review: bool,
     signal: &FailureSignal,
+    cancelled: &Option<tokio::sync::watch::Receiver<bool>>,
     complete: &mut F,
 ) -> Result<super::agent_execution::WorkOutput<EmployeeRun>>
 where
@@ -816,13 +839,25 @@ where
     let pool = app.database.pool();
     let installation = &app.config.installation_id;
     let model = profile.nvidia_model_id.clone();
+    // Pontos de controle do trabalho: sessão válida e, quando há
+    // sinal de cancelamento (execução programada), pedido do
+    // proprietário ainda não feito. Cancelar entre a inferência e
+    // a entrega impede a entrega; ferramenta já em execução
+    // conclui aquele passo e o controle seguinte barra o restante.
     let check_session = || {
         app.require_owner(Operation::Write)?;
         if marker != app.owner_access.session_marker()? {
             return Err(TinaError::Unauthorized("sessão alterada".into()));
         }
+        if cancelled
+            .as_ref()
+            .is_some_and(|receiver| *receiver.borrow())
+        {
+            return Err(TinaError::GenerationCancelled);
+        }
         Ok(())
     };
+    check_session()?;
     // F12: o perfil é re-resolvido antes da ferramenta e antes da
     // entrega; uma nova aprovação concorrente (revisão/modelo
     // diferentes) aborta a execução em vez de concluir com o modelo
@@ -930,7 +965,8 @@ where
         payload["tool_choice"] = json!("auto");
     }
     check_session()?;
-    let (mut output, mut inference_ms) = complete_or_signal(complete, payload, signal).await?;
+    let (mut output, mut inference_ms) =
+        complete_or_signal(complete, payload, signal, cancelled).await?;
     check_session()?;
     if scope(pool, installation, employee).await? != initial {
         return Err(TinaError::Unauthorized(
@@ -1013,6 +1049,7 @@ where
             complete,
             json!({"model":model.clone(),"messages":messages,"max_tokens":1024,"stream":false}),
             signal,
+            cancelled,
         )
         .await?;
         output = final_output;
@@ -1192,6 +1229,30 @@ impl crate::TinaApp {
         required_skill_ids: &[String],
         require_review: bool,
     ) -> Result<EmployeeRunOutcome> {
+        self.owner_run_employee_declared_cancellable(
+            employee,
+            task,
+            required_skill_ids,
+            require_review,
+            None,
+        )
+        .await
+    }
+
+    /// Mesma execução declarada, com o sinal de cancelamento do
+    /// proprietário (execução programada em andamento, #26/#30): o
+    /// sinal interrompe a inferência e barra a entrega nos pontos
+    /// de controle, pelo gateway auditado de sempre — o funcionário
+    /// volta a `available` e o evento registra o encerramento, sem
+    /// resposta parcial entregue como completa.
+    pub async fn owner_run_employee_declared_cancellable(
+        &self,
+        employee: &str,
+        task: &str,
+        required_skill_ids: &[String],
+        require_review: bool,
+        cancelled: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<EmployeeRunOutcome> {
         self.require_owner(Operation::Write)?;
         if task.trim().is_empty() || task.len() > 4000 {
             return Err(TinaError::Validation("tarefa vazia ou extensa".into()));
@@ -1199,7 +1260,7 @@ impl crate::TinaApp {
         let required_skill_ids = normalize_required_skill_ids(required_skill_ids)?;
         #[cfg(not(windows))]
         {
-            let _ = (employee, require_review, &required_skill_ids);
+            let _ = (employee, require_review, &required_skill_ids, &cancelled);
             return Err(TinaError::Inference("cofre NVIDIA requer Windows".into()));
         }
         #[cfg(windows)]
@@ -1236,12 +1297,13 @@ impl crate::TinaApp {
                     super::nvidia_evaluation::complete(&client, &key, payload).await
                 }
             };
-            self.run_employee_declared(
+            self.run_employee_declared_cancellable(
                 employee,
                 task,
                 &required_skill_ids,
                 require_review,
                 &super::agent_execution::VaultAuditRecorder,
+                cancelled,
                 complete,
             )
             .await
@@ -1305,6 +1367,35 @@ impl crate::TinaApp {
         required_skill_ids: &[String],
         require_review: bool,
         recorder: &dyn super::agent_execution::AuditEventRecorder,
+        complete: F,
+    ) -> Result<EmployeeRunOutcome>
+    where
+        F: FnMut(Value) -> Fut,
+        Fut: std::future::Future<Output = Result<(Value, u64)>>,
+    {
+        self.run_employee_declared_cancellable(
+            employee,
+            task,
+            required_skill_ids,
+            require_review,
+            recorder,
+            None,
+            complete,
+        )
+        .await
+    }
+
+    /// Núcleo declarado com sinal de cancelamento opcional do
+    /// proprietário; `None` mantém o comportamento de sempre.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_employee_declared_cancellable<F, Fut>(
+        &self,
+        employee: &str,
+        task: &str,
+        required_skill_ids: &[String],
+        require_review: bool,
+        recorder: &dyn super::agent_execution::AuditEventRecorder,
+        cancelled: Option<tokio::sync::watch::Receiver<bool>>,
         mut complete: F,
     ) -> Result<EmployeeRunOutcome>
     where
@@ -1413,11 +1504,12 @@ impl crate::TinaApp {
                 marker,
                 require_review,
                 &signal,
+                &cancelled,
                 &mut complete,
             ),
         )
         .await;
-        if outcome.is_err() {
+        if outcome.is_err() && !matches!(outcome, Err(TinaError::GenerationCancelled)) {
             let detected = signal.lock().ok().and_then(|mut slot| slot.take());
             if let Some(mut failure) = detected {
                 // A tarefa preservada entra minimizada/redigida no

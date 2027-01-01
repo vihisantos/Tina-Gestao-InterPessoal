@@ -427,6 +427,10 @@ async fn sessao_do_proprietario_bloqueada_nega_tudo() {
     assert!(app.owner_scheduled_task_runs(None, 10).await.is_err());
     assert!(app.owner_pause_scheduled_task("qualquer").await.is_err());
     assert!(app.owner_remove_scheduled_task("qualquer").await.is_err());
+    assert!(app
+        .owner_cancel_scheduled_task_run("qualquer")
+        .await
+        .is_err());
 
     app.unlock_owner_for_test().expect("unlock for test");
     let task = app
@@ -1156,4 +1160,347 @@ async fn tina_ocupada_depois_skipped_sem_conversa_vazia_orfa() {
     .unwrap();
     assert_eq!(empty, 1, "só a manual (ainda sem mensagem) resta");
     cleanup(&path);
+}
+
+#[tokio::test]
+async fn cancelar_running_sinaliza_e_historico_vira_cancelled() {
+    // Cancelamento ponta a ponta no disparo: a execução está
+    // `running` com trabalho ativo, o proprietário pede o
+    // cancelamento (retorno ainda `running`, sem declarar
+    // cancelada antes da confirmação), a geração para com o erro
+    // tipado e o histórico registra `cancelled` com motivo próprio,
+    // distinguível de falha. Depois, a próxima ocorrência dispara
+    // normalmente: nenhum cadeado fica preso.
+    let (app, path, _installation, _employee) = app_with_employee("cancel-running").await;
+    due_once_task(&app, None).await;
+    let app = std::sync::Arc::new(app);
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let dispatch_app = app.clone();
+    let dispatch_started = started.clone();
+    let dispatch_release = release.clone();
+    let dispatch = tokio::spawn(async move {
+        dispatch_app
+            .dispatch_due_scheduled_tasks_with(
+                move |_| {
+                    let started = dispatch_started.clone();
+                    let release = dispatch_release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Err(crate::error::TinaError::GenerationCancelled)
+                    }
+                },
+                |_| {},
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+        .await
+        .expect("execução começou");
+    let runs = app.owner_scheduled_task_runs(None, 10).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "running");
+    let run_id = runs[0].id.clone();
+    let requested = app
+        .owner_cancel_scheduled_task_run(&run_id)
+        .await
+        .expect("cancelar running com trabalho ativo");
+    assert_eq!(
+        requested.status, "running",
+        "pedido sinalizado não declara cancelada antes da confirmação"
+    );
+    release.notify_one();
+    let outcome = dispatch.await.unwrap().unwrap();
+    assert_eq!(outcome.dispatched.len(), 1);
+    assert_eq!(outcome.dispatched[0].status, "cancelled");
+    assert!(outcome.dispatched[0]
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("Cancelada pelo proprietário"));
+    assert!(outcome.dispatched[0].finished_at.is_some());
+    // Cancelar de novo, já encerrada: recusa sem fingir sucesso e
+    // sem tocar o desfecho registrado.
+    assert!(app.owner_cancel_scheduled_task_run(&run_id).await.is_err());
+    let runs = app.owner_scheduled_task_runs(None, 10).await.unwrap();
+    assert_eq!(runs[0].status, "cancelled");
+    // A próxima ocorrência consegue começar e concluir.
+    due_once_task(&app, None).await;
+    let outcome = app
+        .dispatch_due_scheduled_tasks_with(
+            |_| async { Ok("Concluída na conversa da Tina.".to_string()) },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.dispatched.len(), 1);
+    assert_eq!(outcome.dispatched[0].status, "completed");
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn corrida_conclusao_antes_do_cancelamento_vence() {
+    // Quem termina primeiro vence: o cancelamento foi pedido, mas o
+    // trabalho concluiu antes de a geração observar o sinal. O
+    // histórico registra `completed` e o cancelamento posterior é
+    // recusado, sem sobrescrever o desfecho.
+    let (app, path, _installation, _employee) = app_with_employee("cancel-race").await;
+    due_once_task(&app, None).await;
+    let app = std::sync::Arc::new(app);
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let dispatch_app = app.clone();
+    let dispatch_started = started.clone();
+    let dispatch_release = release.clone();
+    let dispatch = tokio::spawn(async move {
+        dispatch_app
+            .dispatch_due_scheduled_tasks_with(
+                move |_| {
+                    let started = dispatch_started.clone();
+                    let release = dispatch_release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Ok("Concluída antes do cancelamento.".to_string())
+                    }
+                },
+                |_| {},
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+        .await
+        .expect("execução começou");
+    let run_id = app.owner_scheduled_task_runs(None, 10).await.unwrap()[0]
+        .id
+        .clone();
+    app.owner_cancel_scheduled_task_run(&run_id).await.unwrap();
+    release.notify_one();
+    let outcome = dispatch.await.unwrap().unwrap();
+    assert_eq!(outcome.dispatched[0].status, "completed");
+    assert!(app.owner_cancel_scheduled_task_run(&run_id).await.is_err());
+    assert_eq!(
+        app.owner_scheduled_task_runs(None, 10).await.unwrap()[0].status,
+        "completed"
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn cancelar_fora_de_andamento_escopo_e_sessao() {
+    let (app, path, installation, _employee) = app_with_employee("cancel-scope").await;
+    let pool = app
+        .owner_database(crate::core::authorization::Operation::Write)
+        .unwrap()
+        .pool()
+        .clone();
+    // Na fila: recusa definida, sem fingir sucesso, e a ocorrência
+    // continua aguardando disparo.
+    due_once_task(&app, None).await;
+    let claim = app.owner_claim_due_scheduled_tasks().await.unwrap();
+    assert_eq!(claim.claimed.len(), 1);
+    let queued_id = claim.claimed[0].id.clone();
+    let error = app
+        .owner_cancel_scheduled_task_run(&queued_id)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("em andamento"),
+        "recusa nomeia o estado exigido: {error}"
+    );
+    assert_eq!(
+        app.owner_scheduled_task_runs(None, 10).await.unwrap()[0].status,
+        "queued"
+    );
+    // Inexistente e de outra instalação: mesma resposta, sem vazar
+    // existência nem estado da outra instalação.
+    let missing = app
+        .owner_cancel_scheduled_task_run("nao-existe")
+        .await
+        .unwrap_err()
+        .to_string();
+    let (other_installation, _other_employee) = seed_chain(&pool, "cancel-other").await;
+    let other_task = create_scheduled_task(
+        &pool,
+        &other_installation,
+        &daily("De outra instalação", "09:30"),
+        at(2026, 12, 28, 12, 0),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO scheduled_task_runs \
+         (id, task_id, installation_id, scheduled_for, idempotency_key, \
+          status, claimed_at, started_at, created_at) \
+         VALUES ('run-outra', ?, ?, '2026-12-28T12:30:00Z', 'outra:1', \
+                 'running', '2026-12-28T12:30:00Z', '2026-12-28T12:30:01Z', \
+                 '2026-12-28T12:30:00Z')",
+    )
+    .bind(&other_task.id)
+    .bind(&other_installation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign = app
+        .owner_cancel_scheduled_task_run("run-outra")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(missing, foreign, "sem oráculo de existência/escopo");
+    let foreign_status: String =
+        sqlx::query_scalar("SELECT status FROM scheduled_task_runs WHERE id = 'run-outra'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        foreign_status, "running",
+        "nada foi sinalizado fora do escopo"
+    );
+    // `running` sem trabalho ativo neste processo (interrompida por
+    // fechamento do app): recusa honesta, sem declarar cancelada.
+    sqlx::query(
+        "UPDATE scheduled_task_runs SET status = 'running', \
+         started_at = '2026-12-28T12:30:01Z' WHERE id = ?",
+    )
+    .bind(&queued_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = app
+        .owner_cancel_scheduled_task_run(&queued_id)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("não está ativa neste processo"),
+        "motivo exato da recusa: {error}"
+    );
+    assert_eq!(
+        app.owner_scheduled_task_runs(None, 10).await.unwrap()[0].status,
+        "running"
+    );
+    let _ = installation;
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn migration_047_preserva_historico_e_aceita_cancelled() {
+    // Banco descartável parado na 046, com histórico existente: a
+    // 047 reconstrói a tabela sem perder linhas, passa a aceitar
+    // `cancelled`, continua recusando status desconhecido e mantém
+    // a trigger de escopo da 046.
+    use sqlx::migrate::{Migration, Migrator};
+    use std::borrow::Cow;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tina-scheduled-047-{timestamp}.db"));
+    let path_str = path.to_string_lossy().to_string();
+    let options = SqliteConnectOptions::from_str(&format!("sqlite://{path_str}"))
+        .unwrap()
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let through_046 = Migrator {
+        migrations: Cow::Owned(
+            sqlx::migrate!("./migration")
+                .iter()
+                .filter(|m| m.version <= 46 && !m.migration_type.is_down_migration())
+                .cloned()
+                .collect::<Vec<Migration>>(),
+        ),
+        ..Migrator::DEFAULT
+    };
+    through_046.run(&pool).await.unwrap();
+    let (installation, _employee) = seed_chain(&pool, "mig047").await;
+    let (other_installation, _other) = seed_chain(&pool, "mig047b").await;
+    let task = create_scheduled_task(
+        &pool,
+        &installation,
+        &daily("Histórico", "09:30"),
+        at(2026, 12, 28, 12, 0),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO scheduled_task_runs \
+         (id, task_id, installation_id, scheduled_for, idempotency_key, \
+          status, reason, claimed_at, started_at, finished_at, created_at) \
+         VALUES ('run-antiga', ?, ?, '2026-12-28T12:30:00Z', 'antiga:1', \
+                 'failed', 'motivo antigo', '2026-12-28T12:30:00Z', \
+                 '2026-12-28T12:30:01Z', '2026-12-28T12:31:00Z', \
+                 '2026-12-28T12:30:00Z')",
+    )
+    .bind(&task.id)
+    .bind(&installation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Na 046, `cancelled` ainda é recusado pelo CHECK.
+    assert!(sqlx::query(
+        "INSERT INTO scheduled_task_runs \
+         (id, task_id, installation_id, scheduled_for, idempotency_key, \
+          status, created_at) \
+         VALUES ('run-cedo', ?, ?, '2026-12-29T12:30:00Z', 'cedo:1', \
+                 'cancelled', '2026-12-29T12:30:00Z')",
+    )
+    .bind(&task.id)
+    .bind(&installation)
+    .execute(&pool)
+    .await
+    .is_err());
+    // Aplica o restante (047) sobre o banco com dados.
+    sqlx::migrate!("./migration").run(&pool).await.unwrap();
+    let runs = list_scheduled_task_runs(&pool, &installation, Some(&task.id), 50)
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1, "histórico preservado na reconstrução");
+    assert_eq!(runs[0].status, "failed");
+    assert_eq!(runs[0].reason.as_deref(), Some("motivo antigo"));
+    // Agora `cancelled` é aceito e status desconhecido segue recusado.
+    sqlx::query(
+        "INSERT INTO scheduled_task_runs \
+         (id, task_id, installation_id, scheduled_for, idempotency_key, \
+          status, reason, finished_at, created_at) \
+         VALUES ('run-cancelada', ?, ?, '2026-12-29T12:30:00Z', 'cancelada:1', \
+                 'cancelled', 'Cancelada pelo proprietário.', \
+                 '2026-12-29T12:31:00Z', '2026-12-29T12:30:00Z')",
+    )
+    .bind(&task.id)
+    .bind(&installation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(sqlx::query(
+        "INSERT INTO scheduled_task_runs \
+         (id, task_id, installation_id, scheduled_for, idempotency_key, \
+          status, created_at) \
+         VALUES ('run-invalida', ?, ?, '2026-12-30T12:30:00Z', 'invalida:1', \
+                 'explodiu', '2026-12-30T12:30:00Z')",
+    )
+    .bind(&task.id)
+    .bind(&installation)
+    .execute(&pool)
+    .await
+    .is_err());
+    // Trigger de escopo recriada: execução fora da instalação da
+    // tarefa continua recusada.
+    assert!(sqlx::query(
+        "INSERT INTO scheduled_task_runs \
+         (id, task_id, installation_id, scheduled_for, idempotency_key, \
+          status, created_at) \
+         VALUES ('run-cruzada', ?, ?, '2026-12-31T12:30:00Z', 'cruzada:1', \
+                 'queued', '2026-12-31T12:30:00Z')",
+    )
+    .bind(&task.id)
+    .bind(&other_installation)
+    .execute(&pool)
+    .await
+    .is_err());
+    cleanup(&path_str);
 }

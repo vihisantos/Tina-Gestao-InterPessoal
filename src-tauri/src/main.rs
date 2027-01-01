@@ -807,7 +807,8 @@ fn main() {
             commands::remove_scheduled_task,
             commands::scheduled_task_runs,
             commands::claim_due_scheduled_tasks,
-            commands::dispatch_due_scheduled_tasks
+            commands::dispatch_due_scheduled_tasks,
+            commands::cancel_scheduled_task_run
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar a aplicação desktop Tina");

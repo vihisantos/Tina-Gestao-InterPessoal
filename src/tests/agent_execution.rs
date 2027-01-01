@@ -1387,3 +1387,61 @@ async fn reinicio_recupera_execucao_interrompida_e_mantem_suspenso() {
     restarted.database().pool().close().await;
     fixture.cleanup().await;
 }
+
+/// Cancelamento pelo proprietário durante a inferência (#26/#30):
+/// o sinal interrompe a espera do modelo, nenhuma resposta parcial
+/// é entregue, o funcionário volta a `available` pelo gateway de
+/// sempre e o evento assinado registra o encerramento com o motivo
+/// — sem reporte de incapacidade nem estado preso em `working`.
+#[tokio::test]
+async fn cancelamento_durante_inferencia_encerra_sem_entregar() {
+    let fixture = Fixture::new("cancelamento").await;
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let complete = move |_payload: Value| {
+        let cancel_tx = cancel_tx.clone();
+        Box::pin(async move {
+            // O proprietário pede o cancelamento com a inferência
+            // em andamento; sem interrupção, ela demoraria demais.
+            let _ = cancel_tx.send(true);
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            stop_response("Resposta tardia que não pode ser entregue.")
+        }) as Pin<Box<dyn Future<Output = Result<(Value, u64)>> + Send>>
+    };
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.app.run_employee_declared_cancellable(
+            &fixture.employee,
+            "Resuma o departamento.",
+            &[],
+            false,
+            &fixture.recorder,
+            Some(cancel_rx),
+            complete,
+        ),
+    )
+    .await
+    .expect("cancelamento interrompe a inferência sem esperar o modelo")
+    .unwrap_err();
+    assert!(
+        matches!(error, TinaError::GenerationCancelled),
+        "erro tipado de cancelamento: {error}"
+    );
+    assert_eq!(
+        fixture.state().await,
+        OperationalState::Available,
+        "funcionário não fica preso em working"
+    );
+    let events = fixture.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].outcome, "failed");
+    assert!(
+        events[0]
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("geração cancelada"),
+        "auditoria registra o cancelamento: {:?}",
+        events[0].reason
+    );
+    fixture.cleanup().await;
+}

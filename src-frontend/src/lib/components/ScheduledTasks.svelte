@@ -5,6 +5,7 @@
   import Button from './Button.svelte';
   import {
     dispatchDueScheduledTasks,
+    cancelScheduledTaskRun,
     createScheduledTask,
     formatInScheduleTimezone,
     listEmployeesForSchedule,
@@ -31,6 +32,10 @@
   let busy = $state(false);
   let error = $state('');
   let notice = $state('');
+  // Execuções com cancelamento pedido e ainda não confirmado pelo
+  // histórico: o botão vira "Cancelando…" sem declarar cancelada
+  // antes de o backend registrar o desfecho.
+  let cancelling = $state<string[]>([]);
 
   let title = $state('');
   let instruction = $state('');
@@ -44,6 +49,34 @@
     const [taskList, runList] = await Promise.all([listScheduledTasks(), scheduledTaskRuns()]);
     tasks = taskList;
     runs = runList;
+    // Cancelamento confirmado (ou corrida vencida pela conclusão):
+    // a execução saiu de `running` no histórico do backend.
+    cancelling = cancelling.filter((id) =>
+      runList.some((run) => run.id === id && run.status === 'running')
+    );
+  }
+
+  async function cancelRun(run: ScheduledTaskRun) {
+    error = '';
+    notice = '';
+    cancelling = [...cancelling, run.id];
+    try {
+      await cancelScheduledTaskRun(run.id);
+      notice =
+        'Cancelamento pedido. A execução para e o desfecho entra no histórico; se ela concluir antes, o histórico mostra concluída.';
+      await refresh();
+      // Acompanha a confirmação sem esperar o ciclo de 15s: relê o
+      // histórico algumas vezes até a execução sair de `running`.
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        if (!cancelling.includes(run.id)) break;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        await refresh().catch(() => {});
+      }
+    } catch (err) {
+      cancelling = cancelling.filter((id) => id !== run.id);
+      error = err instanceof Error ? err.message : String(err);
+      await refresh().catch(() => {});
+    }
   }
 
   async function verifyDue(showNotice = false) {
@@ -91,6 +124,13 @@
     ];
     runs = [
       {
+        id: 'run-0', taskId: 'preview-1', taskTitle: 'Resumo das pendências',
+        scheduledFor: '2026-12-28T15:00:00Z', status: 'running',
+        reason: null,
+        claimedAt: '2026-12-28T15:00:05Z', startedAt: '2026-12-28T15:00:06Z',
+        finishedAt: null, createdAt: '2026-12-28T15:00:05Z'
+      },
+      {
         id: 'run-1', taskId: 'preview-1', taskTitle: 'Resumo das pendências',
         scheduledFor: '2026-12-28T12:00:00Z', status: 'completed',
         reason: 'Concluída na conversa "Tarefa programada: Resumo das pendências". Se houve proposta de ação, ela aguarda sua aprovação no chat.',
@@ -102,6 +142,13 @@
         scheduledFor: '2026-12-27T12:00:00Z', status: 'skipped',
         reason: 'Horário perdido: a Tina estava fechada ou o PC desligado. Nada foi executado.',
         claimedAt: null, startedAt: null, finishedAt: '2026-12-28T11:00:00Z', createdAt: '2026-12-28T11:00:00Z'
+      },
+      {
+        id: 'run-3', taskId: 'preview-1', taskTitle: 'Resumo das pendências',
+        scheduledFor: '2026-12-26T12:00:00Z', status: 'cancelled',
+        reason: 'Cancelada pelo proprietário durante a execução. Nada foi declarado concluído.',
+        claimedAt: '2026-12-26T12:00:10Z', startedAt: '2026-12-26T12:00:11Z',
+        finishedAt: '2026-12-26T12:00:40Z', createdAt: '2026-12-26T12:00:10Z'
       }
     ];
     // Aviso de verificação já em andamento, para conferir o texto
@@ -317,6 +364,17 @@
             </div>
             <p class="muted">Previsto para {formatInScheduleTimezone(run.scheduledFor)}</p>
             {#if run.reason}<p class="instruction">{run.reason}</p>{/if}
+            {#if run.status === 'running'}
+              <div class="actions">
+                <button
+                  type="button"
+                  disabled={cancelling.includes(run.id)}
+                  onclick={() => void cancelRun(run)}
+                >
+                  {cancelling.includes(run.id) ? 'Cancelando…' : 'Cancelar execução'}
+                </button>
+              </div>
+            {/if}
           </li>
         {/each}
       </ul>

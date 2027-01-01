@@ -9,9 +9,10 @@ navegação principal), comandos IPC restritos à sessão do proprietário e
 histórico de ocorrências consultável na própria tela.
 
 Além da persistência e do claim idempotente, a ocorrência vencida é
-disparada pelo caminho real existente (ver "Disparo" abaixo). As
-issues #26 e #30 seguem abertas (referência, sem fechamento) para os
-follow-ups nomeados no fim.
+disparada pelo caminho real existente (ver "Disparo" abaixo) e uma
+execução em andamento pode ser cancelada pela tela (ver
+"Cancelamento" abaixo). As issues #26 e #30 seguem abertas
+(referência, sem fechamento).
 
 ## Como usar a tela
 
@@ -36,10 +37,11 @@ Na tela "Tarefas programadas":
    avisa isso na tela em vez de dizer que nada venceu — a verificação
    em curso cobre as vencidas, sem disparar em dobro. O "Histórico
    de execuções" lista cada ocorrência com horário previsto, estado
-   e motivo/resumo quando houver.
+   e motivo/resumo quando houver. Ocorrência em execução mostra
+   "Cancelar execução" (ver "Cancelamento" abaixo).
 
 Somente o proprietário, com a sessão desbloqueada, cria, pausa,
-retoma, remove e verifica tarefas. Tarefa programada não herda
+retoma, remove, verifica e cancela execução em andamento. Tarefa programada não herda
 privilégio de ninguém e não contorna aprovações nem permissões.
 
 ## Limites de tamanho na criação
@@ -174,9 +176,52 @@ da tolerância vira `skipped` ao reabrir. O disparo roda na janela do
 app (tick global a cada minuto); ele não acorda o PC nem roda com a
 Tina fechada.
 
-## Follow-ups conhecidos
+## Cancelamento de execução em andamento
 
-- Cancelar uma execução programada em andamento pela tela (hoje ela
-  termina ou falha; o histórico registra o desfecho).
+No "Histórico de execuções", uma ocorrência em execução (`running`)
+mostra o botão "Cancelar execução" — só ela: ocorrência na fila,
+concluída, falhada, perdida ou já cancelada não tem botão, e o
+backend recusa cancelar qualquer uma delas sem fingir sucesso e sem
+tocar o histórico. Somente o proprietário, com a sessão
+desbloqueada, cancela; execução inexistente ou de outra instalação
+recebe a mesma resposta de "não encontrada", sem vazar existência
+nem estado.
+
+O cancelamento usa o mesmo sinal do botão de parar do chat manual,
+sem estrutura paralela:
+
+- **Tina**: o sinal interrompe o stream da geração. A instrução fica
+  registrada na conversa nomeada, sem resposta parcial fingindo
+  completa e sem proposta/plano criado a partir de uma geração
+  interrompida.
+- **Funcionário**: o sinal interrompe a espera da inferência no
+  executor auditado e barra a entrega nos pontos de controle
+  seguintes. Ferramenta de leitura já em execução conclui aquele
+  passo e o controle seguinte encerra; nenhuma resposta parcial é
+  entregue no chat dele. O funcionário volta a disponível pelo
+  gateway de sempre e o evento de auditoria registra o
+  encerramento com o motivo, sem reporte de incapacidade —
+  cancelar é decisão do proprietário, não falha do funcionário.
+
+Ao clicar, o botão vira "Cancelando…" e nada é declarado cancelado
+antes da confirmação: quem registra o desfecho é o disparo, quando
+a geração para de verdade. O histórico ganha o estado próprio
+`cancelled` ("cancelada", migration
+`047_execucao_programada_cancelada.sql`, que reconstrói a tabela de
+execuções preservando o histórico e amplia o `CHECK` de status da
+046, imutável) — distinguível de falha comum, com o motivo
+"Cancelada pelo proprietário durante a execução". Corrida com a
+conclusão natural: quem termina primeiro vence. Se o trabalho
+concluir antes de a geração observar o sinal, o histórico registra
+`completed` e o cancelamento posterior é recusado; nenhum desfecho
+já registrado é sobrescrito, e o cadeado de geração é liberado para
+a próxima conversa começar.
+
+Limite honesto: execução marcada `running` sem trabalho ativo neste
+processo (por exemplo, interrompida pelo fechamento do app e ainda
+aguardando a recuperação da próxima verificação) não pode ser
+cancelada pela tela, porque não há geração aqui para interromper;
+o backend recusa com esse motivo em vez de declarar cancelada, e a
+recuperação registra o desfecho como antes.
 
 Refs #26, Refs #30.

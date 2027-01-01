@@ -16,7 +16,13 @@ import type { EmployeeDirectoryEntry } from './personnel';
 
 export type ScheduleKind = 'once' | 'daily' | 'weekly';
 export type ScheduledTaskState = 'active' | 'paused' | 'completed' | 'removed';
-export type ScheduledRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'skipped';
+export type ScheduledRunStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'skipped'
+  | 'cancelled';
 
 export type ScheduledTask = {
   id: string;
@@ -86,6 +92,17 @@ export function resumeScheduledTask(taskId: string): Promise<ScheduledTask> {
 
 export function removeScheduledTask(taskId: string): Promise<void> {
   return invoke<void>('remove_scheduled_task', { taskId });
+}
+
+/**
+ * Pede o cancelamento de uma execução em andamento. O retorno ainda
+ * vem `running` quando o pedido foi sinalizado: o desfecho
+ * `cancelled` só aparece no histórico quando a geração para de
+ * verdade. Se o trabalho concluir antes, o histórico mostra
+ * concluída — quem termina primeiro vence.
+ */
+export function cancelScheduledTaskRun(runId: string): Promise<ScheduledTaskRun> {
+  return invoke<ScheduledTaskRun>('cancel_scheduled_task_run', { runId });
 }
 
 export function scheduledTaskRuns(taskId: string | null = null): Promise<ScheduledTaskRun[]> {
@@ -195,5 +212,6 @@ export const RUN_STATUS_LABELS: Record<ScheduledRunStatus, string> = {
   running: 'em execução',
   completed: 'concluída',
   failed: 'falhou',
-  skipped: 'perdida'
+  skipped: 'perdida',
+  cancelled: 'cancelada'
 };

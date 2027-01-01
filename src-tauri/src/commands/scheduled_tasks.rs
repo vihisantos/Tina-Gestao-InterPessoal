@@ -284,3 +284,20 @@ pub async fn dispatch_due_scheduled_tasks(
     let _ = handle.emit("scheduled-task-finished", ());
     Ok(outcome.into())
 }
+
+/// Cancela uma execução programada em andamento, a pedido do
+/// proprietário. Devolve a execução ainda `running` quando o pedido
+/// foi sinalizado: o desfecho `cancelled` só entra no histórico
+/// quando a geração para de verdade, e a tela acompanha pelo
+/// histórico. Execução fora de andamento ou de outra instalação é
+/// recusada sem fingir sucesso.
+#[tauri::command]
+pub async fn cancel_scheduled_task_run(
+    app: State<'_, TinaApp>,
+    run_id: String,
+) -> Result<ScheduledTaskRunDto, String> {
+    app.owner_cancel_scheduled_task_run(&run_id)
+        .await
+        .map(Into::into)
+        .map_err(|error| error.ipc_message("tarefa programada"))
+}

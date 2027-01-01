@@ -1296,7 +1296,7 @@ pub(crate) async fn stream_nvidia_turn(
         return Err(TinaError::Other("configuração NVIDIA inválida".into()));
     }
     if *cancelled.borrow() {
-        return Err(TinaError::Other("geração cancelada".into()));
+        return Err(TinaError::GenerationCancelled);
     }
     let endpoint = nvidia_endpoint(base_url)?;
     let https_only = endpoint.starts_with("https://");
@@ -1395,7 +1395,7 @@ pub(crate) async fn stream_nvidia_turn(
                     break;
                 }
             }
-        } => Err(TinaError::Other("geração cancelada".into())),
+        } => Err(TinaError::GenerationCancelled),
         result = work => result,
     }
 }

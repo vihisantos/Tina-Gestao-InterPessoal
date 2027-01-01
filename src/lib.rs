@@ -93,6 +93,13 @@ pub struct TinaApp {
     scheduled_dispatch: Arc<tokio::sync::Mutex<()>>,
     /// Sinais de cancelamento por plano, compartilhados com os comandos Tauri.
     plan_cancellation: Arc<StdMutex<HashMap<String, watch::Sender<bool>>>>,
+    /// Sinais de cancelamento das execuções programadas em andamento
+    /// neste processo, por ID da execução (#26/#30). O disparo
+    /// registra o sinal antes de executar e remove ao encerrar; o
+    /// comando de cancelar só sinaliza quem está registrado — sem
+    /// registro, não há trabalho deste processo para interromper e
+    /// nada é declarado cancelado.
+    scheduled_cancellation: Arc<StdMutex<HashMap<String, watch::Sender<bool>>>>,
     #[cfg(test)]
     test_nvidia_key: StdMutex<Option<String>>,
 }
@@ -223,6 +230,7 @@ impl TinaApp {
             chat_generation: Arc::new(tokio::sync::Mutex::new(())),
             scheduled_dispatch: Arc::new(tokio::sync::Mutex::new(())),
             plan_cancellation: Arc::new(StdMutex::new(HashMap::new())),
+            scheduled_cancellation: Arc::new(StdMutex::new(HashMap::new())),
             #[cfg(test)]
             test_nvidia_key: StdMutex::new(None),
         })
@@ -283,6 +291,7 @@ impl TinaApp {
             chat_generation: Arc::new(tokio::sync::Mutex::new(())),
             scheduled_dispatch: Arc::new(tokio::sync::Mutex::new(())),
             plan_cancellation: Arc::new(StdMutex::new(HashMap::new())),
+            scheduled_cancellation: Arc::new(StdMutex::new(HashMap::new())),
             #[cfg(test)]
             test_nvidia_key: StdMutex::new(None),
         })
@@ -692,6 +701,66 @@ impl TinaApp {
         .await
     }
 
+    /// Cancela uma execução programada em andamento (#26/#30), a
+    /// pedido do proprietário na tela de tarefas.
+    ///
+    /// Só o proprietário em sessão válida cancela. Execução
+    /// inexistente ou de outra instalação devolve o mesmo "não
+    /// encontrada", sem vazar existência nem estado. Execução que
+    /// não está `running` (na fila, concluída, falhou, perdida ou
+    /// já cancelada) é recusada sem fingir sucesso e sem tocar o
+    /// histórico. Execução `running` sem trabalho ativo neste
+    /// processo (ex.: interrompida por fechamento do app, ainda
+    /// aguardando a recuperação) também é recusada com o motivo:
+    /// não há geração aqui para interromper, e declarar cancelada
+    /// seria fingir.
+    ///
+    /// Com trabalho ativo, sinaliza o mesmo mecanismo de
+    /// cancelamento do chat manual e devolve a execução ainda
+    /// `running`: quem confirma o desfecho é o disparo, quando a
+    /// geração para de verdade e o histórico vira `cancelled`. Se
+    /// o trabalho concluir antes de a geração observar o sinal, a
+    /// conclusão vence e o histórico registra `completed` — quem
+    /// termina primeiro vence, sem sobrescrever desfecho.
+    pub async fn owner_cancel_scheduled_task_run(
+        &self,
+        run_id: &str,
+    ) -> Result<infra::scheduled_tasks::ScheduledTaskRun> {
+        self.require_owner(Operation::Write)?;
+        let run = infra::scheduled_tasks::fetch_scheduled_task_run(
+            self.database.pool(),
+            &self.config.installation_id,
+            run_id,
+        )
+        .await?
+        .ok_or_else(|| TinaError::Validation("Execução não encontrada.".into()))?;
+        if run.status != "running" {
+            return Err(TinaError::Validation(
+                "Só uma execução em andamento pode ser cancelada.".into(),
+            ));
+        }
+        let signal = self
+            .scheduled_cancellation
+            .lock()
+            .unwrap()
+            .get(run_id)
+            .cloned();
+        let Some(signal) = signal else {
+            return Err(TinaError::Validation(
+                "Esta execução não está ativa neste processo e não pode ser \
+                 cancelada pela tela. Se ela foi interrompida pelo fechamento \
+                 do app, a próxima verificação registra o desfecho no histórico."
+                    .into(),
+            ));
+        };
+        let _ = signal.send(true);
+        // Sem reconferir a sessão depois de sinalizar: o pedido já
+        // foi aceito e o desfecho vai pousar no histórico; devolver
+        // erro aqui faria a tela mostrar falha de um cancelamento
+        // que está a caminho.
+        Ok(run)
+    }
+
     /// Núcleo do disparo com executor injetável para teste ponta a
     /// ponta em banco descartável. Produção injeta
     /// `execute_scheduled_job` (chat da Tina / executor do
@@ -766,9 +835,26 @@ impl TinaApp {
                     outcome.dispatched.push(run);
                 }
                 scheduled::BeginDispatch::Started(job) => {
-                    // Só agora o trabalho realmente começou.
+                    // Só agora o trabalho realmente começou. O sinal
+                    // de cancelamento nasce registrado antes da
+                    // execução: é ele que o comando de cancelar da
+                    // tela alcança, e a geração (chat da Tina ou
+                    // executor do funcionário) o observa pelo mesmo
+                    // mecanismo do botão de parar do chat manual.
+                    let (cancel_tx, _cancel_rx) = watch::channel(false);
+                    self.scheduled_cancellation
+                        .lock()
+                        .unwrap()
+                        .insert(job.run_id.clone(), cancel_tx);
                     on_started(&job);
-                    match execute(job.clone()).await {
+                    let result = execute(job.clone()).await;
+                    let cancel_requested = self
+                        .scheduled_cancellation
+                        .lock()
+                        .unwrap()
+                        .remove(&job.run_id)
+                        .is_some_and(|signal| *signal.borrow());
+                    match result {
                         Ok(summary) => {
                             let run = scheduled::finish_dispatch(
                                 pool,
@@ -781,7 +867,22 @@ impl TinaApp {
                             .await?;
                             outcome.dispatched.push(run);
                         }
-                        Err(TinaError::GenerationBusy) => {
+                        Err(TinaError::GenerationCancelled) => {
+                            // Interrompida a pedido do proprietário:
+                            // desfecho próprio no histórico, nunca
+                            // falha comum nem conclusão fingida.
+                            let run = scheduled::cancel_dispatch(
+                                pool,
+                                &installation,
+                                &job.run_id,
+                                "Cancelada pelo proprietário durante a execução. \
+                                 Nada foi declarado concluído.",
+                                chrono::Utc::now(),
+                            )
+                            .await?;
+                            outcome.dispatched.push(run);
+                        }
+                        Err(TinaError::GenerationBusy) if !cancel_requested => {
                             // Outra conversa em andamento: não é falha
                             // da tarefa. Volta para a fila e a próxima
                             // verificação tenta de novo. O reconhecimento
@@ -790,6 +891,19 @@ impl TinaApp {
                                 .await?;
                             outcome.deferred.push(run);
                             break;
+                        }
+                        Err(error) if cancel_requested => {
+                            let _ = error;
+                            let run = scheduled::cancel_dispatch(
+                                pool,
+                                &installation,
+                                &job.run_id,
+                                "Cancelada pelo proprietário durante a execução. \
+                                 Nada foi declarado concluído.",
+                                chrono::Utc::now(),
+                            )
+                            .await?;
+                            outcome.dispatched.push(run);
                         }
                         Err(error) => {
                             let reason = error.ipc_message("tarefa programada");
@@ -824,6 +938,16 @@ impl TinaApp {
         job: &infra::scheduled_tasks::DispatchJob,
     ) -> Result<String> {
         let prompt = infra::scheduled_tasks::scheduled_task_prompt(&job.title, &job.instruction);
+        // Sinal de cancelamento registrado pelo disparo para esta
+        // execução; fora do disparo (chamada direta em teste), um
+        // sinal nunca acionado mantém o comportamento anterior.
+        let cancelled = self
+            .scheduled_cancellation
+            .lock()
+            .unwrap()
+            .get(&job.run_id)
+            .map(|signal| signal.subscribe())
+            .unwrap_or_else(|| watch::channel(false).1);
         match &job.employee_id {
             Some(employee_id) => {
                 let session_id = self.scheduled_employee_session(employee_id, job).await?;
@@ -835,7 +959,13 @@ impl TinaApp {
                 )
                 .await?;
                 let outcome = self
-                    .owner_run_employee_declared(employee_id, &prompt, &[], false)
+                    .owner_run_employee_declared_cancellable(
+                        employee_id,
+                        &prompt,
+                        &[],
+                        false,
+                        Some(cancelled),
+                    )
                     .await?;
                 match outcome {
                     infra::employee_runtime::EmployeeRunOutcome::Delivered(run) => {
@@ -889,9 +1019,8 @@ impl TinaApp {
                     )
                     .await?
                 };
-                let (_cancel_tx, cancel_rx) = watch::channel(false);
                 let answer = self
-                    .owner_generate_chat(&session.id, cancel_rx, |_| Ok(()))
+                    .owner_generate_chat(&session.id, cancelled, |_| Ok(()))
                     .await?;
                 let _ = answer;
                 Ok(format!(
@@ -1458,7 +1587,7 @@ impl TinaApp {
             check_session()?;
             self.require_owner(Operation::Write)?;
             if *cancelled.borrow() {
-                return Err(TinaError::Other("geraÃƒÂ§ÃƒÂ£o cancelada".into()));
+                return Err(TinaError::GenerationCancelled);
             }
             match answer {
                 infra::chat::NvidiaTurn::Text(answer) => {
@@ -1937,9 +2066,9 @@ impl TinaApp {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     check_session()?;
                     if *cancelled.borrow() {
-                        break Err::<infra::chat::NvidiaTurn, _>(TinaError::Other(
-                            "geração cancelada".into()
-                        ));
+                        break Err::<infra::chat::NvidiaTurn, _>(
+                            TinaError::GenerationCancelled,
+                        );
                     }
                 }
             } => result?,

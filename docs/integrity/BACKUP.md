@@ -56,7 +56,9 @@ recuperação** — o arquivo é ilegível sem ela, sem falsa promessa.
 
 `export_backup(pool, config, destino, senha)`:
 
-1. Valida a senha e recusa destino já existente (nunca sobrescreve).
+1. Valida a senha, recusa diretório de dados vazio (sem snapshot em
+   caminho relativo ou no temporário do sistema, igual à validação)
+   e recusa destino já existente (nunca sobrescreve).
 2. Gera snapshot consistente dentro do diretório de dados, confere
    integridade e que a identidade completa da configuração (instalação e
    proprietário) bate com o banco (configuração trocada não exporta).
@@ -148,7 +150,11 @@ com erros humanizados sem detalhe interno:
   do diretório de dados e são removidos ao fim de cada operação; um
   crash no meio ainda pode deixar esse resíduo dentro dos dados —
   apagável à mão, nunca confundido com o `tina.db` ativo —, mas não
-  mais fora deles, como no temporário do sistema.
+  mais fora deles, como no temporário do sistema. Se a remoção do
+  staging da validação ou do snapshot da exportação falhar sem crash,
+  a operação falha nomeando o resíduo para remoção manual, em vez de
+  declarar sucesso em silêncio; quando já havia um erro principal, os
+  dois aparecem juntos.
 - A importação pela tela fecha o banco e exige reinício; se o proprietário
   não reiniciar, o app fica sem banco até fechar e reabrir.
 - `installations.root_path` dentro do banco mantém o caminho da máquina de

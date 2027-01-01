@@ -1,192 +1,317 @@
 # Referências de Produto — Tina
 
-**Status:** catálogo inicial de pesquisa  
-**Objetivo:** registrar produtos usados como referência de experiência, capacidades e padrões arquiteturais para orientar decisões próprias da Tina.  
-**Regra:** referência não significa autorização para copiar código, assets, textos, marcas, documentação proprietária ou desenho protegido. A Tina mantém implementação *clean-room*, conforme `CONTRIBUTING.md` e `docs/provenance/POLICY.md`.
+**Status:** pesquisa das 5 referências concluída (com pendências e hipóteses explicitamente marcadas)  
+**Última atualização:** 2027-01-01  
+**Issue:** [#83](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/83)  
+**Objetivo:** registrar produtos usados como referência de experiência, capacidades e padrões arquiteturais para orientar decisões próprias da Tina, distinguindo **recursos confirmados por fonte primária**, **hipóteses / pontos não verificados** e **decisões de adaptação da Tina**.  
+**Regra:** referência não significa autorização para copiar código, assets, textos, marcas, documentação proprietária ou desenho protegido. A Tina mantém implementação *clean-room*, conforme `CONTRIBUTING.md`, `docs/decisions/0001-clean-room.md` e `docs/provenance/POLICY.md`.
 
 ## Como usar este catálogo
 
-Cada referência deve registrar:
-- **Fonte primária:** URL oficial e, quando possível, arquivo/documentação específica.
-- **O que foi observado:** somente capacidades confirmadas pela fonte.
-- **O que interessa à Tina:** hipótese de produto, não compromisso de implementação.
-- **Adaptação Tina:** como a capacidade se encaixaria na arquitetura e nos princípios locais.
-- **Licença e limites:** licença vigente na versão consultada e restrições relevantes.
+Cada referência registra:
+- **Proprietário / produto correto:** entidade responsável e nome oficial.
+- **Fonte primária:** URL oficial e, quando disponível, repositório e arquivo `LICENSE`.
+- **O que foi observado:** somente capacidades confirmadas pela fonte consultada.
+- **Não verificado / hipóteses:** pontos sem evidência primária suficiente nesta rodada.
+- **Adaptação proposta para a Tina:** como a ideia se encaixa na arquitetura local-first, Windows-only, SQLite e NVIDIA NIM, e quais diferenças/riscos existem.
+- **Licença e limites comerciais:** licença vigente na data verificada e restrições relevantes.
+- **Issues da Tina:** vínculo direto com issues implementáveis.
 - **Estado:** `a pesquisar`, `pesquisado`, `proposta`, `aprovado`, `implementado` ou `descartado`.
-- **Data da verificação:** a licença e o produto podem mudar; revisar antes de qualquer incorporação.
+- **Data da verificação:** licenças e produtos mudam; revalidar antes de qualquer incorporação.
 
-Nenhuma referência autoriza reutilização de código. Qualquer dependência, código de terceiro ou asset exige análise de licença, aprovação e registro próprio em `docs/provenance/REGISTER.md`.
+Nenhuma referência autoriza reutilização de código nesta entrega documental. Qualquer dependência, código de terceiro ou asset exige análise de licença, aprovação explícita e registro próprio em `docs/provenance/REGISTER.md`.
 
 ---
 
-## 1. OpenBot — Nightly Labs
+## Quadro-resumo de verificação (2027-01-01)
+
+| Referência | Proprietário | Tipo / Execução | Fonte primária | Licença vigente | Limite comercial | Data |
+|---|---|---|---|---|---|---|
+| **OpenBot** | `openbot-hub` (antes `nightly-labs`) | Desktop *local-first* | https://github.com/openbot-hub/openbot | **PolyForm Noncommercial 1.0.0** (`0.1.11` e anteriores: Apache-2.0) | Uso comercial exige licença separada do titular | 2027-01-01 |
+| **Grok Bot / Team Bots** | xAI | SaaS / computador em nuvem | https://grok.com/ e https://x.ai/ | **Proprietária** (produto comercial) | Código fechado; sem direito de cópia ou redistribuição | 2027-01-01 |
+| **Muse** | Meta | SaaS / *Secure VM* em nuvem | https://www.meta.ai/ e Meta Newsroom (`about.fb.com`) | **Proprietária** (produto comercial) | Código fechado; sem direito de cópia ou redistribuição | 2027-01-01 |
+| **Dots** | OpenAI | SaaS / computador em nuvem no ChatGPT | https://chatgpt.com/dots/ | **Proprietária** (produto comercial) | Código fechado; vinculado a planos elegíveis do ChatGPT | 2027-01-01 |
+| **Nod** | `n8n-io` (n8n Labs) | Desktop *local-first* (Windows/macOS/Linux) | https://github.com/n8n-io/nod | **Apache-2.0** (componentes bundled mantêm termos próprios) | Permissiva com preservação de avisos; não confundir com `n8n-io/n8n` (*Sustainable Use License*) | 2027-01-01 |
+
+---
+
+## 1. OpenBot — `openbot-hub` (anteriormente `nightly-labs`)
 
 - **Projeto:** OpenBot
-- **Fonte principal:** https://github.com/nightly-labs/openbot
-- **Site:** https://openbot.run/
-- **README consultado:** https://github.com/nightly-labs/openbot/blob/main/README.md
-- **Estado:** pesquisado — referência prioritária
-- **Data da verificação:** 2026-11-28
+- **Proprietário atual:** `openbot-hub` *(observação de 2027-01-01: o repositório `https://github.com/nightly-labs/openbot` redireciona para `https://github.com/openbot-hub/openbot`)*
+- **Repositório:** https://github.com/openbot-hub/openbot
+- **Licença consultada:** https://github.com/openbot-hub/openbot/blob/main/LICENSE
+- **Site / status:** https://openbot.run/ e https://status.openbot.run/
+- **Estado:** pesquisado — referência prioritária (arquitetura *local-first*)
+- **Data da verificação:** 2027-01-01 *(pesquisa inicial em 2026-11-28)*
 
 ### O que a fonte confirma
 
-O repositório descreve o OpenBot como um workspace desktop *local-first* para colegas/agentes de IA persistentes. A descrição do projeto destaca workspaces dedicados, filas de tarefas, compartilhamento de arquivos, controle de navegador e colaboração entre agentes.
-
-O README também documenta, entre outros pontos:
-- uma conversa local estável por agente ao alternar entre provedores, mantendo identificadores nativos de sessão do provedor como detalhe interno;
-- separação entre conversa principal do agente e threads/tarefas laterais, que podem manter conversa, sessão do provedor, fila e controles próprios sem criar outra identidade de agente;
-- possibilidade de criar uma thread derivada a partir de uma mensagem/turno anterior, preservando o trecho anterior e a relação de origem;
-- monitoramento de uso de contexto por thread e mecanismos de compactação com estados, limiares, tentativas e tratamento de falhas;
-- fila de mensagens com opções de reordenar, editar, excluir, direcionar/steer quando suportado, interromper para enviar agora ou executar em nova thread;
-- workspaces e dados locais associados aos agentes;
-- compartilhamento/transferência de arquivos e entregas;
+O repositório descreve o OpenBot como um workspace desktop *local-first* para colegas/agentes de IA persistentes. Na verificação inicial (README de 2026-11-28) e metadados atuais (2027-01-01), foram confirmados:
+- conversa local estável por agente ao alternar entre provedores, mantendo identificadores nativos de sessão do provedor como detalhe interno;
+- separação entre conversa principal do agente e threads/tarefas laterais, com fila e controles próprios sem criar outra identidade de agente;
+- criação de thread derivada a partir de mensagem/turno anterior, preservando trecho e relação de origem;
+- monitoramento de uso de contexto por thread e compactação com estados, limiares, tentativas e tratamento de falhas;
+- fila de mensagens com opções de reordenar, editar, excluir, direcionar (*steer*) quando suportado, interromper para enviar agora ou executar em nova thread;
+- workspaces e dados locais associados aos agentes, além de transferência de arquivos e entregas;
 - canais e colaboração entre agentes;
-- browser embutido em sessão isolada;
-- opção de acesso remoto com serviço de conta configurável, transporte WebRTC e API local autenticada;
+- navegador embutido em sessão isolada;
+- acesso remoto opcional com serviço de conta configurável, transporte WebRTC e API local autenticada;
 - rotinas/webhooks e detalhes operacionais de distribuição.
 
-Esses itens descrevem o produto OpenBot; não são afirmações de que a Tina já os implemente.
+Esses itens descrevem o produto OpenBot; não afirmam que a Tina já os implemente.
 
-### O que interessa à Tina
+### Não verificado / hipóteses
 
-1. **Identidade persistente por funcionário:** um funcionário deve continuar sendo a mesma entidade ao longo de várias sessões de chat.
-2. **Workspace individual:** separar arquivos, estado operacional e ferramentas de cada funcionário.
-3. **Fila de mensagens/tarefas:** evitar concorrência desordenada quando um agente recebe novas instruções durante uma execução.
-4. **Colaboração entre funcionários:** comunicação e transferência de trabalho com remetente, destinatário, escopo e trilha de auditoria.
-5. **Threads de tarefa e ramificações:** permitir que um funcionário mantenha seu chat principal e abra frentes paralelas sem duplicar sua identidade; uma ramificação deve registrar a mensagem/turno de origem.
-6. **Fila controlável:** permitir reordenar, editar e cancelar mensagens pendentes; oferecer envio imediato com interrupção apenas quando a política e o provedor permitirem; oferecer execução em thread separada.
-7. **Compartilhamento de arquivos:** transferência explícita e autorizada, sem transformar pastas de agentes em um espaço comum irrestrito.
-8. **Navegador isolado:** sessão e permissões de navegação separadas por agente ou workspace.
-9. **Conversa independente do provedor:** histórico de produto da Tina não deve depender do identificador de sessão de um fornecedor de modelo.
-10. **Execução local-first:** preservar controle local dos dados e deixar claro quando uma capacidade exige serviço remoto.
+- Detalhes internos do protocolo de compactação e do transporte WebRTC após a migração do repositório de `nightly-labs/openbot` para `openbot-hub/openbot` não foram auditados nesta rodada.
+- Compatibilidade prática do modelo de filas do OpenBot com chamadas **NVIDIA NIM** não foi testada.
 
-### Adaptação proposta para a Tina (ainda não aprovada)
+### Adaptação para a Tina, diferenças e riscos
 
-- O proprietário navega pela árvore **Organizações → Departamentos → Funcionários**; a conversa e o histórico ficam dentro da identidade do funcionário, não na navegação global.
-- Cada funcionário possui sessões próprias, memória própria, workspace e estado de execução próprios.
-- Tina Central mantém um chat próprio e pode acessar funcionários por autoridade de proprietário, inclusive fora da cadeia hierárquica.
-- Filas devem distinguir mensagens conversacionais, ordens de trabalho e eventos de sistema; definir política de interrupção, cancelamento, retomada e idempotência.
-- Uma tarefa paralela deve ser uma thread do mesmo funcionário, não um funcionário duplicado; thread principal, threads laterais e ramificações devem ter ciclo de vida e origem explícitos.
-- O indicador de contexto deve ser baseado em uso reportado pelo provedor quando disponível; estimativas precisam ser identificadas como estimativas. Compactação deve ser observável, recuperável e não pode apagar o histórico bruto.
-- Mensagens enfileiradas precisam ter posição, estado e regras claras quando o agente está ocupado, aguardando autenticação ou executando uma rotina. A Tina deve decidir quais ações podem interromper uma execução em andamento.
-- Delegações continuam vinculadas à hierarquia e à empresa; colaboração não pode furar isolamento entre empresas/instalações.
-- Compartilhamento de arquivos exige concessão explícita, registro de origem e auditoria.
-- Contexto da sessão, memória permanente e histórico bruto devem ser camadas distintas. Resumos/compactações precisam manter referências às mensagens e artefatos de origem.
-- O navegador e ferramentas devem respeitar o modelo de permissões da Tina e não herdar privilégios do proprietário automaticamente.
+- **Adaptação proposta:**
+  - Navegação pela árvore **Organizações → Departamentos → Funcionários**, com conversa e histórico dentro da identidade do funcionário ([#76](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/76), [#81](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/81)).
+  - Workspace individual e isolado por funcionário ([#82](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/82)).
+  - Threads paralelas e ramificações com vínculo à mensagem de origem, sem duplicar identidade ([#80](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/80)).
+  - Medição real de contexto com tokenizer/limites do modelo (bytes apenas como fallback explicitado) e snapshots/compactação sem apagar histórico bruto ([#78](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/78), [#79](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/79)).
+  - Fila controlável, presença/estado de execução e delegação auditável ([#24](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/24), [#26](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/26), [#49](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/49), [#104](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/104)).
+- **Diferenças de arquitetura:** a Tina é *Windows-only*, usa SQLite local com isolamento por `installation_id`/empresa e restringe provedores ao **NVIDIA NIM**; não adota acesso remoto obrigatório nem conta em nuvem no MVP.
+- **Riscos:** vazamento de contexto entre empresas se threads ou workspaces ignorarem escopo backend; perda de rastreabilidade se compactação substituir histórico bruto; contaminação de licença se código da versão atual (PolyForm Noncommercial) for copiado.
 
 ### Licença e limites
 
-O README atual declara **PolyForm Noncommercial License 1.0.0** para a versão corrente e informa que versões até e incluindo **0.1.11** permanecem sob **Apache-2.0**. O projeto informa que uso comercial requer licença separada do titular. A Tina não deve incorporar código da versão atual sem autorização/licença comercial apropriada. A licença deve ser revalidada diretamente no arquivo LICENSE antes de qualquer uso de código.
+Verificado diretamente em `LICENSE` (`2027-01-01`): **`PolyForm Noncommercial License 1.0.0`** (`https://polyformproject.org/licenses/noncommercial/1.0.0`). Versões até e incluindo **`0.1.11`** permanecem sob **Apache-2.0** (conforme documentado no README). Uso comercial da versão atual exige licença separada do titular.
 
-**Decisão atual:** usar somente como referência de pesquisa de produto e arquitetura; não copiar código, documentação extensa, assets ou interface.
-
----
-
-## 2. Grok Bot — xAI
-
-- **Projeto:** Grok Bot / AI teammates
-- **Fonte inicial:** https://x.ai/
-- **Estado:** a pesquisar
-- **Data da verificação:** não verificado nesta edição
-
-### Foco de pesquisa
-
-- experiência de conversar com colegas/agentes de IA;
-- identidade persistente e presença dos agentes;
-- delegação e acompanhamento de trabalho;
-- integração com ferramentas e ambiente de execução;
-- apresentação de atividade e estado do agente.
-
-### Perguntas para a próxima pesquisa
-
-- Como a navegação entre equipes e agentes é organizada?
-- Como o produto separa chats, tarefas, memória e execução?
-- Que controles o proprietário tem sobre ações e agentes?
-- O que é realmente persistente e o que é apenas estado de sessão?
-
-**Decisão atual:** nenhuma capacidade específica aprovada; pesquisar fontes oficiais antes de pontuar.
+**Decisão atual:** usar **exclusivamente como referência de produto e arquitetura** (*clean-room*). Não copiar código, documentação extensa, assets ou interface.
 
 ---
 
-## 3. Muse
+## 2. Grok Bot e Team Bots — xAI
 
-- **Projeto:** Muse
-- **Fonte inicial:** a identificar e confirmar
-- **Estado:** a pesquisar
-- **Data da verificação:** não verificado nesta edição
+- **Projeto:** Grok Bot (lançamento beta anunciado em agosto/2026) e Team Bots (setembro/2026; Grok Bot 1.0 em novembro/2026)
+- **Proprietário:** xAI
+- **Fontes primárias oficiais:**
+  - Portal do produto: https://grok.com/ *(HTTP 200 verificado em 2027-01-01)*
+  - Portal institucional / documentação xAI: https://x.ai/ *(acesso automatizado HEAD retornou 403 em 2027-01-01; mantido como domínio institucional oficial)*
+- **Estado:** pesquisado
+- **Data da verificação:** 2027-01-01
 
-### Foco de pesquisa
+### O que a fonte confirma
 
-- agentes que trabalham continuamente ou em segundo plano;
-- objetivos, planos e acompanhamento;
-- aprovações humanas e controle de ações;
-- histórico operacional e observabilidade.
+Conforme páginas oficiais e comunicados de produto da xAI (`grok.com` / `x.ai`):
+- **Colegas autônomos (*always-on*):** agentes que rodam em computador próprio na nuvem (navegador, sistema de arquivos e terminal) e trabalham de forma contínua, acionando humanos quando precisam de aprovação ou julgamento.
+- **Rotinas ensináveis:** um fluxo demonstrado uma vez pode ser salvo como rotina e reexecutado de forma agendada.
+- **Team Bots (compartilhados):** agentes vinculados a um papel ou objetivo de time, reunindo contexto compartilhado (arquivos, instruções, skills), plugins/credenciais e memória, enquanto **conversas individuais permanecem privadas por usuário**.
+- **Controle por papel:** apenas proprietários e *Managers* designados podem alterar as configurações centrais de um Team Bot.
+- **Integração com canais de colaboração:** menções (`@bot`), mensagens diretas e comunicação entre bots em Slack e Microsoft Teams.
+- **Foco corporativo:** anúncio *Grok Bot for Enterprise* descreve controles de acesso, rede e auditoria para uso organizacional.
 
-**Decisão atual:** nenhuma capacidade específica aprovada; confirmar qual produto chamado “Muse” é a referência pretendida e localizar documentação oficial.
+### Não verificado / hipóteses
+
+- Tabela de preços atual, SLAs, política exata de retenção de dados e detalhes técnicos internos do isolamento da VM em nuvem **não foram verificados** nesta rodada.
+- Comportamento offline/local não existe documentado — a arquitetura confirmada depende da nuvem da xAI.
+- URLs profundas de posts individuais de blog e da central de ajuda devem ser confirmadas manualmente antes de qualquer citação específica adicional.
+
+### Adaptação para a Tina, diferenças e riscos
+
+- **O que interessa adaptar (clean-room):**
+  - **Contexto compartilhado + conversa/memória privada por pessoa** em agentes de time ([#108](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/108)).
+  - **Governança por papel** (apenas proprietário/autoridade designada altera configuração central de funcionário IA) ([#23](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/23), [#34](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/34)).
+  - **Transformar fluxo repetido em rotina/procedimento revisável** ([#26](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/26), [#30](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/30), [#39](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/39), [#105](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/105)).
+  - **Salas de coordenação entre agentes** com passagem de trabalho rastreável ([#41](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/41), [#109](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/109)).
+  - **Aprovação humana remota opcional** como possibilidade futura ([#110](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/110)).
+- **Diferenças de arquitetura:** Grok Bot depende de computador em nuvem 24/7; a Tina é *local-first*, Windows-only e **não promete** execução com o PC desligado no MVP (computador em nuvem está explicitamente fora do escopo atual, reservado à [#116](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/116)).
+- **Riscos:** prometer disponibilidade 24/7 sem infraestrutura de nuvem; misturar memória compartilhada do time com dados privados de uma pessoa; ampliar autonomia sem aprovações explícitas e auditoria.
+
+### Licença e limites
+
+Produto comercial de **licença proprietária** (xAI). Não há licença open-source aplicável ao Grok Bot ou Team Bots. Uso estritamente como referência conceitual e de experiência de usuário.
+
+**Decisão atual:** adaptar somente conceitos de governança, rotinas e agente compartilhado com memória privada; descartar dependência de nuvem obrigatória no MVP.
+
+---
+
+## 3. Muse — Meta
+
+- **Projeto correto identificado:** **Meta Muse** (agente pessoal de IA anunciado pela Meta em setembro/2026)  
+  *(Nota de desambiguação: existem projetos comunitários homônimos no GitHub — como `Atlas-Agents-Hub/muse-hub`, `EtienneLescot/muse-desktop`, `fuzionix/muse-os` e `nano-muse/nanoMuse` — que **não** são o produto oficial da Meta.)*
+- **Proprietário:** Meta
+- **Fontes primárias oficiais:**
+  - Portal Meta AI: https://www.meta.ai/ *(HEAD automatizado encerrou TLS em 2027-01-01; mantido como portal oficial)*
+  - Meta Newsroom (`about.fb.com`) e Meta Help Center (`meta.com`): comunicados oficiais *"Introducing Muse"* e guias de uso do *Muse Secure VM*.
+- **Estado:** pesquisado
+- **Data da verificação:** 2027-01-01
+
+### O que a fonte confirma
+
+Conforme comunicados oficiais da Meta (`about.fb.com` / `meta.com`):
+- **Execução de tarefas multi-etapas:** vai além de responder perguntas, transformando objetivos em planos de ação (agenda, e-mails, orçamento, reservas, comparação de preços e compras com **aprovação prévia** do usuário).
+- **Muse Secure VM:** arquitetura de máquina virtual dedicada e isolada que abriga o agente, os dados pessoais do usuário e um navegador próprio.
+- **Conectores:** integração com aplicativos e serviços externos com controle explícito do usuário sobre quais dados e apps cada Muse pode acessar.
+- **Artefatos e mídia:** leitura, resumo, edição e geração de documentos, PDFs, planilhas e mídia (recursos como *Muse Image* / *Muse Video*).
+- **Voz e avatar em tempo real:** interação falada contínua (*Muse Realtime Voice* / *Muse Realtime Avatar*).
+- **Muse Network:** conexão opcional entre agentes pessoais de pessoas confiáveis (amigos, família, colegas) para coordenar planos compartilhados.
+
+### Não verificado / hipóteses
+
+- Termos completos de licença/uso por região, política detalhada de treinamento com dados e especificação técnica de auditoria do *Secure VM* **não foram verificados** nesta rodada.
+- Disponibilidade exata no Brasil e suporte a Windows nativo fora do navegador/app **não foram confirmados**.
+- Os repositórios comunitários citados na desambiguação **não foram auditados** em licença ou segurança e não são usados como referência principal.
+
+### Adaptação para a Tina, diferenças e riscos
+
+- **O que interessa adaptar (clean-room):**
+  - **Isolamento por ambiente/sandbox opcional por funcionário** equivalente conceitual local ao *Secure VM* ([#29](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/29), [#82](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/82)).
+  - **Aprovação obrigatória antes de ações com efeito real** (gastos, envios, mutações) ([#23](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/23), [#107](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/107)).
+  - **Conectores com credenciais segregadas** ([#27](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/27)).
+  - **Artefatos editáveis e planilhas nativas** dentro do fluxo de trabalho ([#28](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/28), [#37](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/37), [#38](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/38)).
+  - **Metas e acompanhamento de longo prazo** ([#114](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/114)).
+- **Diferenças de arquitetura:** o *Secure VM* da Meta roda em nuvem; na Tina, o isolamento é local no Windows, com banco SQLite e cofre de credenciais local. Recursos de voz/vídeo/geração de mídia ficam fora do MVP.
+- **Riscos:** complexidade de manter VMs locais por agente no Windows; escopo inflado se voz/mídia entrarem antes de fechar governança e fluxo principal; confusão entre o produto oficial da Meta e wrappers comunitários.
+
+### Licença e limites
+
+Produto comercial de **licença proprietária** (Meta). Sem código open-source oficial para reutilização.
+
+**Decisão atual:** usar apenas como referência de isolamento, aprovações pré-ação, conectores e artefatos; **não** adotar voz/mídia/rede externa de agentes no MVP.
 
 ---
 
 ## 4. Dots — OpenAI
 
-- **Projeto:** Dots
-- **Fonte inicial:** documentação oficial do produto OpenAI
-- **Estado:** a pesquisar
-- **Data da verificação:** não verificado nesta edição
+- **Projeto:** ChatGPT **dots** (agente pessoal individual chamado *dot*)
+- **Proprietário:** OpenAI
+- **Fonte primária oficial:** https://chatgpt.com/dots/ *(HTTP 200 verificado em 2027-01-01)*
+- **Documentação relacionada:** guias *"Meet dots"* e *"Getting started with your dot"* na central oficial OpenAI / ChatGPT.
+- **Estado:** pesquisado
+- **Data da verificação:** 2027-01-01
 
-### Foco de pesquisa
+### O que a fonte confirma
 
-- agentes pessoais persistentes e proativos;
-- continuidade de trabalho entre conversas;
-- uso de computador/navegador e aplicativos conectados;
-- progresso entre sessões e controles do usuário.
+Conforme página oficial do ChatGPT (`chatgpt.com/dots/`) e documentação pública da OpenAI:
+- **Execução contínua em segundo plano:** cada *dot* persegue objetivos multi-etapas ao longo de horas ou dias em um computador virtual e navegador próprios na nuvem, continuando mesmo com o dispositivo local desligado.
+- **Identidade personalizável:** nome, *handle* próprio (ex.: `@nome-dot`), aparência/avatar e regras personalizadas.
+- **Memória e preferências:** usa contexto de conversas anteriores, memória persistente e preferências aprendidas ao longo do tempo.
+- **Integrações externas:** conexão com aplicativos e serviços de terceiros (ex.: Slack, Google Drive, calendário e ferramentas de desenvolvimento).
+- **Postura proativa:** monitora itens de interesse, organiza agendas e avisa o usuário quando precisa de aprovação para decisões.
+- **Disponibilidade anunciada:** planos elegíveis ChatGPT Plus, Pro, Business, Enterprise e Edu (sujeito a regras regionais, etárias e de administração do workspace).
 
-**Decisão atual:** nenhuma capacidade específica aprovada; pesquisar documentação oficial e disponibilidade atual.
+### Não verificado / hipóteses
+
+- Quotas exatas de computação em segundo plano por plano, política de retenção detalhada e lista oficial completa de integrações **não foram verificadas** nesta rodada.
+- Restrições regionais específicas para o Brasil e detalhes de SLA empresarial não foram auditados.
+- Modelos internos citados em cobertura de terceiros não são tratados como especificação contratual sem confirmação na documentação técnica oficial da OpenAI.
+
+### Adaptação para a Tina, diferenças e riscos
+
+- **O que interessa adaptar (clean-room):**
+  - **Identidade visual e personalidade persistente** (a Tina já tem mascote e identidade própria em `docs/design/BRAND-GUIDE.md`, e funcionários têm identidade permanente) ([#76](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/76)).
+  - **Memória auditável e revogável** com preferências explícitas do proprietário ([#25](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/25)).
+  - **Proatividade configurável e briefing diário** (com controle do usuário sobre quanto e quando cada agente interrompe) ([#30](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/30), [#40](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/40), [#106](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/106)).
+  - **Aprovação humana antes de decisões sensíveis** ([#23](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/23), [#110](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/110)).
+- **Diferenças de arquitetura:** Dots depende de nuvem OpenAI e modelos proprietários OpenAI; a Tina é *local-first* e usa exclusivamente **NVIDIA NIM** como provedor autorizado (`docs/decisions/0003-local-first-nvidia.md`). Execução com PC desligado pertence ao horizonte futuro ([#116](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/116)).
+- **Riscos:** proatividade excessiva virar ruído para o usuário; custo inesperado de chamadas NVIDIA NIM em tarefas de fundo (endereçado em [#111](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/111)); memória implícita opaca sem proveniência ou revogação.
+
+### Licença e limites
+
+Produto comercial de **licença proprietária** (OpenAI), vinculado à assinatura e termos de uso do ChatGPT. Sem licença para reutilização de código, assets ou branding.
+
+**Decisão atual:** adaptar apenas padrões de continuidade, memória revogável e proatividade controlada; manter arquitetura *local-first* e provedor NVIDIA NIM.
 
 ---
 
-## 5. Nod
+## 5. Nod — `n8n-io` (n8n Labs)
 
-- **Projeto:** Nod
-- **Fonte inicial:** a identificar e confirmar
-- **Estado:** a pesquisar
-- **Data da verificação:** não verificado nesta edição
+- **Projeto correto identificado:** **Nod** (agente pessoal open-source da n8n Labs)
+- **Proprietário:** `n8n-io` (n8n Labs)
+- **Fontes primárias oficiais:**
+  - Site e documentação: https://nod.n8n.io/ *(HTTP 200 verificado em 2027-01-01)*
+  - Repositório oficial: https://github.com/n8n-io/nod
+  - Licença consultada: https://github.com/n8n-io/nod/blob/main/LICENSE
+- **Estado:** pesquisado — referência prioritária complementar (arquitetura *local-first* e licença permissiva)
+- **Data da verificação:** 2027-01-01
 
-### Foco de pesquisa
+### O que a fonte confirma
 
-- agente pessoal contínuo;
-- memória e proveniência das lembranças;
-- computador, navegador e ferramentas;
-- permissões, credenciais e aprovações.
+Conforme repositório oficial `n8n-io/nod` e site `nod.n8n.io` (push mais recente observado em `2026-12-31`):
+- **Agente pessoal *local-first* standalone:** roda localmente em macOS, Windows ou Linux.
+- **Ambiente próprio de computador e navegador:** interage com aplicativos nativos e navega em sites reais para executar fluxos multi-etapas.
+- **Memória persistente:** lembra contexto, preferências do usuário e interações entre sessões.
+- **Traga seu próprio modelo (*Bring Your Own Model*):** suporta múltiplos provedores de IA e setups locais.
+- **Segurança *human-in-the-loop*:** opera sob regras explícitas do usuário e solicita permissão antes de ações críticas ou que alteram estado.
 
-**Decisão atual:** nenhuma capacidade específica aprovada; confirmar a identidade exata do projeto e suas fontes primárias.
+### Não verificado / hipóteses
+
+- Os termos individuais dos componentes de terceiros listados em `licenses/COMPONENTS.md` do repositório **não foram auditados arquivo por arquivo** nesta rodada (obrigatório antes de qualquer eventual reúso de código).
+- Robustez específica no Windows (permissões, sandbox de navegador e isolamento de credenciais) **não foi testada** em runtime nesta pesquisa.
+- O modelo de organização multi-empresa/hierarquia da Tina não está confirmado no escopo do Nod (que é focado em agente pessoal único).
+
+### Adaptação para a Tina, diferenças e riscos
+
+- **O que interessa adaptar (clean-room):**
+  - **Regras persistentes de aprovação por ação** com modos claros de permissão ([#23](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/23), [#107](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/107)).
+  - **Ponte de automação do computador local com sessão visível e PC ligado** ([#115](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/115)) — alinhada diretamente ao princípio *local-first*.
+  - **Memória persistente com proveniência e revogação** ([#25](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/25)).
+  - **Isolamento de ambiente/navegador por agente** ([#29](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/29), [#82](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/82)).
+- **Diferenças de arquitetura:** Nod é multi-provedor e multi-OS, focado em agente pessoal único; a Tina é *Windows-only*, tem **apenas NVIDIA NIM** como provedor autorizado e modela uma **organização hierárquica completa** (instalações, empresas, departamentos, cargos, funcionários e Tina Central).
+- **Riscos:** confusão de licença entre `n8n-io/nod` (**Apache-2.0**) e `n8n-io/n8n` (**Sustainable Use License**); automação local de computador sem confirmação explícita pode gerar ações irreversíveis na máquina do usuário.
+
+### Licença e limites
+
+Verificado diretamente em `LICENSE` (`2027-01-01`): **`Apache License 2.0`** (permissiva para uso comercial, modificação e distribuição, preservando avisos de copyright e licença). O próprio repositório ressalva que componentes de terceiros embutidos mantêm licenças próprias (`licenses/COMPONENTS.md`).
+
+> **Atenção:** o repositório principal **`n8n-io/n8n`** usa *Sustainable Use License* (fair-code), **não** Apache-2.0. Nunca misturar licenças dos dois repositórios.
+
+**Decisão atual:** nenhum código é incorporado nesta entrega documental; qualquer eventual reúso futuro exigirá revisão de `licenses/COMPONENTS.md` e registro em `docs/provenance/REGISTER.md`.
 
 ---
 
-# Auditoria inicial: o que já existe na Tina
+## Matriz comparativa: padrões observados → decisões da Tina
 
-Esta seção registra o estado observado no repositório Tina consultado em 2026-11-28. É uma leitura estática de arquivos; não equivale a executar testes nem comprova comportamento em runtime.
+| Padrão | Referências onde foi observado | Decisão na Tina | Issue(s) responsável(is) |
+|---|---|---|---|
+| Identidade persistente por agente/funcionário | OpenBot, Dots, Nod | **Adotar** (cada funcionário mantém identidade própria e histórico separado) | [#76](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/76), [#81](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/81) |
+| Workspace e isolamento por agente | OpenBot, Muse (*Secure VM*), Nod | **Adotar (local)** sem exigir VM em nuvem no MVP | [#29](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/29), [#82](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/82) |
+| Threads laterais, ramificações e fila controlável | OpenBot | **Adotar** com origem explícita e estados/idempotência | [#26](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/26), [#80](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/80), [#104](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/104) |
+| Medição real de contexto e compactação com proveniência | OpenBot | **Adotar** sem apagar histórico bruto | [#78](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/78), [#79](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/79) |
+| Aprovações humanas pré-ação e regras por modo | Grok Bot, Muse, Dots, Nod | **Adotar** (*deny-by-default*, trilha auditável) | [#23](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/23), [#107](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/107) |
+| Agente de time compartilhado com memória privada por pessoa | Grok Bot (Team Bots) | **Avaliar em P2** respeitando isolamento por empresa | [#108](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/108) |
+| Memória persistente explícita, auditável e revogável | Dots, Muse, Nod | **Adotar** com proveniência e revogação | [#25](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/25) |
+| Rotinas ensináveis / procedimentos reutilizáveis | Grok Bot, OpenBot | **Adotar** com aprovação do proprietário | [#30](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/30), [#39](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/39), [#105](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/105) |
+| Proatividade configurável e briefing diário | Dots, Grok Bot | **Adotar com limites** para evitar ruído e custo excessivo | [#40](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/40), [#106](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/106), [#111](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/111) |
+| Salas entre agentes com passagem de trabalho rastreável | OpenBot, Grok Bot, Muse Network | **Avaliar em P2** com escopo de empresa e auditoria | [#41](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/41), [#109](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/109) |
+| Conectores e credenciais segregadas | OpenBot, Grok Bot, Muse, Dots | **Adotar** sem herdar `Actor::Owner` | [#27](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/27), [#24](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/24) |
+| Automação local do computador com sessão visível (PC ligado) | Nod | **Planejar em P2** (alinhado ao *local-first*) | [#115](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/115) |
+| Computador em nuvem 24/7 com PC desligado | Grok Bot, Muse, Dots | **Fora do MVP** — pesquisa futura | [#116](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/116) |
+| Aprovação remota por canal externo (Slack/Teams etc.) | Grok Bot, Dots, Muse | **Opcional em P2** — não obrigatório no MVP | [#110](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/110) |
+| Voz/avatar em tempo real e geração de vídeo | Muse | **Fora do MVP** | — |
+| Multi-provedor aberto no runtime | OpenBot, Nod | **Descartado** — Tina adota exclusivamente NVIDIA NIM | `docs/decisions/0003-local-first-nvidia.md` |
 
-## Organização e hierarquia
+---
+
+# Auditoria inicial (registro histórico de 2026-11-28)
+
+> **Nota de atualização (2027-01-01):** a seção abaixo preserva o retrato estático levantado em **2026-11-28** na PR #75. Desde então, a `main` já avançou com migrations até `046` (incluindo chat por funcionário, autenticação do proprietário com kit de recuperação, sessão de 24h, backup cifrado e tarefas programadas). Consulte `docs/PLANO-MVP.md` e `ROADMAP.md` para o estado atual de implementação.
+
+## Organização e hierarquia (2026-11-28)
 
 - O domínio já possui instalações, empresas, departamentos, cargos e funcionários.
 - O funcionário está ligado ao cargo; a empresa é obtida pela relação cargo → departamento → empresa.
 - `employees.supervisor_id` é a relação atual de superior direto e aceita profundidade variável; há histórico append-only de alterações hierárquicas.
 - O isolamento entre empresas deve ser validado no backend Rust; IDs recebidos da interface são seletores, não prova de autorização.
-- O modelo documentado determina o proprietário como autoridade máxima, mas os próprios documentos alertam que autenticação/autorização completa do proprietário ainda não está implementada.
+- O modelo documentado determina o proprietário como autoridade máxima, mas os próprios documentos daquela data alertavam que autenticação/autorização completa do proprietário ainda não estava implementada.
 
 Fontes internas:
 - `docs/architecture/ORGANIZATIONAL-DOMAIN.md`
 - `docs/architecture/COMPANY-ISOLATION.md`
 - `docs/architecture/AUTHORITY-MODEL.md`
 
-## Chat e contexto
+## Chat e contexto (2026-11-28)
 
 - A migration `010_chat_sessions.sql` cria `chat_sessions` e `chat_messages`, ambas isoladas por `installation_id`.
-- A estrutura atual não associa sessões a `employee_id`; portanto, ainda representa o histórico do chat principal da instalação, não um histórico independente por funcionário.
-- `src/infra/chat.rs` oferece criação, renomeação e listagem de sessões, persistência de mensagens e seleção de uma janela cronológica recente limitada por bytes.
-- A seleção atual é uma janela de sufixo do histórico: não é compactação semântica, não cria pacote de continuidade e não calcula utilização real de tokens do modelo.
-- `src/context/selector.rs`, `distributor.rs` e `consolidator.rs` contêm estruturas iniciais e trechos marcados como TODO; não devem ser tratados como sistema completo de memória/contexto.
-- A interface possui componentes de histórico e espaço de funcionário, mas a auditoria desta edição não encontrou evidência suficiente para afirmar que cada funcionário já tenha seu próprio chat persistente.
+- Naquele retrato, a estrutura ainda não associava sessões a `employee_id`.
+- `src/infra/chat.rs` oferecia criação, renomeação e listagem de sessões, persistência de mensagens e seleção de uma janela cronológica recente limitada por bytes.
+- A seleção daquele retrato era uma janela de sufixo do histórico: não era compactação semântica, não criava pacote de continuidade e não calculava utilização real de tokens do modelo.
+- `src/context/selector.rs`, `distributor.rs` e `consolidator.rs` continham estruturas iniciais e trechos marcados como TODO.
 
 Fontes internas:
 - `migration/010_chat_sessions.sql`
@@ -197,25 +322,14 @@ Fontes internas:
 - `src-frontend/src/lib/components/ChatHistory.svelte`
 - `src-frontend/src/lib/components/EmployeeSpace.svelte`
 
-## Implicações para o desenho da próxima fase
+## Implicações arquiteturais preservadas
 
 1. Preservar as entidades organizacionais existentes; não duplicar empresa em `employees` sem ADR e justificativa.
-2. Evoluir o chat de instalação para chat pertencente a um ator/agente, mantendo isolamento por instalação e escopo empresarial.
-3. Tratar Tina Central como identidade de agente distinta dos funcionários, mas subordinada à autoridade do proprietário.
-4. Fazer da navegação principal uma árvore de organizações, departamentos e funcionários; o histórico de sessões aparece dentro do agente selecionado.
-5. Criar sessões encadeáveis: uma sessão pode continuar outra, com snapshot versionado e referências às mensagens-fonte.
-6. Medir contexto com o tokenizer/limites do modelo efetivamente utilizado, reservando espaço para system prompt, ferramentas e resposta; bytes podem ser fallback, não métrica apresentada como tokens.
-7. Não confundir sessão, memória permanente, workspace, fila de tarefas e log de auditoria.
-8. Planejar filas e execução antes de adicionar colaboração multiagente; mensagens precisam de estados, ordenação, idempotência, cancelamento e política de retomada.
-9. Nenhuma mudança de schema deve editar migrations publicadas; adicionar migrations novas e testes de instalação/isolamento/recuperação.
-10. Validar todas as mudanças com branch e PR; nunca escrever diretamente em `main`.
-
-## Próximas pesquisas prioritárias
-
-1. OpenBot: filas de mensagens, ciclo de vida de tarefas, contexto/compactação, workspaces e segurança do browser.
-2. Grok Bot: experiência de navegação, presença e gestão dos agentes.
-3. Muse, Dots e Nod: confirmar produtos exatos e pesquisar fontes primárias antes de registrar funcionalidades.
-4. Comparar cada padrão com a arquitetura local-first, Windows-only, SQLite e NVIDIA NIM já documentada para a Tina.
+2. Manter isolamento por instalação e escopo empresarial no backend Rust.
+3. Tratar Tina Central como identidade de agente distinta dos funcionários, subordinada à autoridade do proprietário.
+4. Não confundir sessão, memória permanente, workspace, fila de tarefas e log de auditoria.
+5. Nenhuma mudança de schema deve editar migrations publicadas; adicionar migrations novas e testes de instalação/isolamento/recuperação.
+6. Validar todas as mudanças com branch e PR; nunca escrever diretamente em `main`.
 
 ---
 
@@ -224,5 +338,9 @@ Fontes internas:
 | Data | Decisão | Estado |
 |---|---|---|
 | 2026-11-28 | Adotar este arquivo como catálogo central de referências de produto; referências não autorizam cópia de implementação | Registrado |
-| 2026-11-28 | Corrigir OpenBot para `nightly-labs/openbot` | Confirmado |
-| 2026-11-28 | Usar OpenBot como referência prioritária para estudar workspace, filas, colaboração e continuidade | Em pesquisa |
+| 2026-11-28 | Corrigir OpenBot para `nightly-labs/openbot` | Substituído em 2027-01-01 |
+| 2026-11-28 | Usar OpenBot como referência prioritária para estudar workspace, filas, colaboração e continuidade | Confirmado |
+| 2027-01-01 | Atualizar OpenBot para o repositório atual `openbot-hub/openbot` (redirecionamento oficial de `nightly-labs/openbot`) e reconfirmar licença `PolyForm Noncommercial 1.0.0` | Confirmado |
+| 2027-01-01 | Identificar formalmente Grok Bot / Team Bots (xAI), Meta Muse (com desambiguação de projetos comunitários), ChatGPT dots (OpenAI) e Nod (`n8n-io/nod`, `Apache-2.0`) | Registrado |
+| 2027-01-01 | Manter nuvem 24/7 fora do MVP ([#116](https://github.com/vihisantos/Tina-Gestao-InterPessoal/issues/116)), descartar multi-provedor (NVIDIA NIM exclusivo) e não adotar voz/vídeo no MVP | Registrado |
+| 2027-01-01 | Ligar cada padrão adaptado às issues implementáveis da Tina e marcar explicitamente itens não verificados | Registrado |

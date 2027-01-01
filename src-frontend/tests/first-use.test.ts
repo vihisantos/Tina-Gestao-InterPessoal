@@ -399,3 +399,171 @@ describe('primeiro uso: fluxo na tela', () => {
     expect(calls.filter((command) => command === 'create_employee')).toHaveLength(2);
   });
 });
+
+// M1 da auditoria da PR #248: nas etapas com formulário a barra de
+// ações fica fora do form e o botão de enviar é ligado por form=.
+// O clique nesse botão já era provado pelo fluxo completo; faltava o
+// Enter nos campos (submissão implícita).
+//
+// Limite honesto do ambiente: o jsdom NÃO implementa a submissão
+// implícita — disparar keydown Enter num campo preenchido, com o
+// botão habilitado, não envia nada (conferido em sonda antes deste
+// teste). Então estes casos não fingem apertar Enter de verdade.
+// Pela especificação HTML, o Enter num campo de texto dispara o
+// clique no botão padrão do formulário, que é o primeiro botão de
+// enviar associado a ele em ordem de árvore; o envio então passa
+// pela validação nativa (required) e pelo evento submit com esse
+// botão como submitter. É esse caminho que dá para provar aqui, via
+// form.requestSubmit(botãoPadrão): botão padrão único e associado
+// mesmo fora do form, validação barrando campo obrigatório vazio,
+// submitter correto e handler de submit executando a criação.
+// O que continua sem prova automatizada é só o gesto físico do
+// Enter no navegador/WebView real, que depende do motor, não do
+// código da Tina.
+describe('primeiro uso: Enter nas etapas com formulário', () => {
+  function defaultSubmitButton(
+    container: HTMLElement,
+    form: HTMLFormElement
+  ): HTMLButtonElement {
+    // Botão padrão pela especificação: primeiro botão de enviar, em
+    // ordem de árvore, cujo dono é este formulário — inclusive o
+    // ligado por form= fora dele. Precisa ser único, senão o Enter
+    // poderia cair em outro botão.
+    const candidates = Array.from(container.querySelectorAll('button')).filter(
+      (button) => button.type === 'submit' && button.form === form
+    );
+    expect(candidates).toHaveLength(1);
+    return candidates[0];
+  }
+
+  it('organização: botão padrão fora do form, required barra vazio e envio válido cria', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'create_company')
+        return { id: 'emp1', name: 'Pessoal', kind: 'personal' };
+      return [];
+    });
+    const view = render(FirstUseGuide, {
+      props: { onDone: vi.fn(), preview: 'organizacao' as const }
+    });
+    const form = view.container.querySelector('form') as HTMLFormElement;
+    const submit = defaultSubmitButton(view.container, form);
+    expect(submit.textContent).toContain('Criar e continuar');
+    expect(form.contains(submit)).toBe(false);
+    const name = view.getByLabelText(/^Nome/) as HTMLInputElement;
+    expect(name.type).toBe('text');
+    expect(name.required).toBe(true);
+    expect(name.form).toBe(form);
+
+    // Vazio: botão padrão desabilitado pelo trim() e validação
+    // nativa reprova; tentar enviar pelo caminho da submissão não
+    // dispara submit nem cria nada.
+    let submitEvents = 0;
+    let lastSubmitter: HTMLElement | null = null;
+    form.addEventListener('submit', (event) => {
+      submitEvents += 1;
+      lastSubmitter = (event as SubmitEvent).submitter;
+    });
+    expect(submit.disabled).toBe(true);
+    expect(name.validity.valueMissing).toBe(true);
+    expect(form.checkValidity()).toBe(false);
+    form.requestSubmit(submit);
+    expect(submitEvents).toBe(0);
+    expect(invokeMock).not.toHaveBeenCalledWith('create_company', expect.anything());
+
+    // Só espaços: o required nativo aceita, mas o botão segue
+    // desabilitado e a guarda do handler recusa — nenhum caminho
+    // de envio cria organização sem nome de verdade.
+    await fireEvent.input(name, { target: { value: '   ' } });
+    expect(form.checkValidity()).toBe(true);
+    expect(submit.disabled).toBe(true);
+    form.requestSubmit(submit);
+    expect(invokeMock).not.toHaveBeenCalledWith('create_company', expect.anything());
+
+    // Preenchido: botão padrão habilitado, envio pelo caminho da
+    // submissão implícita chega ao handler com o botão de fora do
+    // form como submitter e avança para o funcionário.
+    await fireEvent.input(name, { target: { value: 'Pessoal' } });
+    expect(submit.disabled).toBe(false);
+    expect(form.checkValidity()).toBe(true);
+    form.requestSubmit(submit);
+    await view.findByLabelText(/Nome dele/);
+    expect(lastSubmitter).toBe(submit);
+    expect(invokeMock).toHaveBeenCalledWith('create_company', {
+      request: { name: 'Pessoal', kind: 'personal' }
+    });
+  });
+
+  it('funcionário: dois required barram envio incompleto e envio válido cria', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'list_departments':
+        case 'list_positions':
+          return [];
+        case 'create_department':
+          return { id: 'dep1', name: 'Geral', code: 'GERAL' };
+        case 'create_position':
+          return { id: 'pos1', name: 'Atendimento' };
+        case 'create_employee':
+          return { id: 'fun1', name: 'Lia' };
+        case 'chat_recommend_agent_model':
+          return {
+            recommended_model_id: 'modelo-x',
+            justification: 'Combina com atendimento.',
+            company_id: 'preview',
+            department_id: 'dep1',
+            position_id: 'pos1'
+          };
+        default:
+          return [];
+      }
+    });
+    const view = render(FirstUseGuide, {
+      props: { onDone: vi.fn(), preview: 'funcionario' as const }
+    });
+    const form = view.container.querySelector('form') as HTMLFormElement;
+    const submit = defaultSubmitButton(view.container, form);
+    expect(submit.textContent).toContain('Criar funcionário');
+    expect(form.contains(submit)).toBe(false);
+    const name = view.getByLabelText(/Nome dele/) as HTMLInputElement;
+    const role = view.getByLabelText(/Função/) as HTMLInputElement;
+    for (const field of [name, role]) {
+      expect(field.type).toBe('text');
+      expect(field.required).toBe(true);
+      expect(field.form).toBe(form);
+    }
+
+    let submitEvents = 0;
+    let lastSubmitter: HTMLElement | null = null;
+    form.addEventListener('submit', (event) => {
+      submitEvents += 1;
+      lastSubmitter = (event as SubmitEvent).submitter;
+    });
+
+    // Só o nome: função obrigatória vazia mantém o botão padrão
+    // desabilitado e a validação barra o envio, sem criar nada.
+    await fireEvent.input(name, { target: { value: 'Lia' } });
+    expect(submit.disabled).toBe(true);
+    expect(role.validity.valueMissing).toBe(true);
+    expect(form.checkValidity()).toBe(false);
+    form.requestSubmit(submit);
+    expect(submitEvents).toBe(0);
+    expect(invokeMock).not.toHaveBeenCalledWith('create_employee', expect.anything());
+
+    // Completo: envio pelo caminho da submissão implícita cria o
+    // funcionário e avança para a etapa do modelo.
+    await fireEvent.input(role, { target: { value: 'Atendimento' } });
+    expect(submit.disabled).toBe(false);
+    expect(form.checkValidity()).toBe(true);
+    form.requestSubmit(submit);
+    await waitFor(() => expect(view.getByText(/modelo-x/)).toBeTruthy());
+    expect(lastSubmitter).toBe(submit);
+    expect(invokeMock).toHaveBeenCalledWith('create_employee', {
+      request: {
+        position_id: 'pos1',
+        name: 'Lia',
+        responsibilities: null,
+        supervisor_id: null
+      }
+    });
+  });
+});

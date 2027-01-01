@@ -36,4 +36,31 @@ describe('affordance de rolagem do primeiro uso', () => {
     expect(section.classList.contains('has-more-below')).toBe(false);
     expect(view.queryByText(/Há mais conteúdo abaixo nesta etapa/)).toBeNull();
   });
+
+  // M2 da auditoria da #246: nas etapas com formulário a barra de
+  // ações vivia dentro do form e o sticky ficava preso ao bloco do
+  // formulário, nascendo abaixo da dobra em janela estreita e baixa
+  // (320x640). A barra precisa ser filha direta da seção rolável,
+  // como nas etapas sem formulário, com o botão de enviar ligado ao
+  // formulário pelo atributo form.
+  it.each([
+    ['organizacao', 'Criar e continuar'],
+    ['funcionario', 'Criar funcionário']
+  ] as const)(
+    'etapa %s: barra fora do form e botão de enviar ligado a ele',
+    (preview, submitLabel) => {
+      const view = render(FirstUseGuide, {
+        props: { onDone: vi.fn(), preview }
+      });
+      const section = view.container.querySelector('section');
+      const form = view.container.querySelector('form');
+      const actions = view.container.querySelector('.main-actions');
+      const submit = view.getByRole('button', { name: submitLabel }) as HTMLButtonElement;
+      expect(section).not.toBeNull();
+      expect(form).not.toBeNull();
+      expect(actions?.parentElement).toBe(section);
+      expect(form?.contains(actions)).toBe(false);
+      expect(submit.form).toBe(form);
+    }
+  );
 });

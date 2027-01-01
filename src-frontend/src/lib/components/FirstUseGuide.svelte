@@ -452,7 +452,7 @@
             É onde a Tina guarda departamentos e funcionários. Pode ser a sua vida pessoal ou
             a sua empresa, e você cria outras depois na tela Organizações.
           </p>
-          <form onsubmit={createCompany}>
+          <form id="primeiro-uso-organizacao" onsubmit={createCompany}>
             <fieldset>
               <legend>É para quê?</legend>
               <label class="choice">
@@ -475,15 +475,25 @@
               />
             </label>
             {#if error}<p class="error" role="alert">{error}</p>{/if}
-            <div class="actions main-actions">
-              <button class="primary" type="submit" disabled={busy || !orgName.trim()}>
-                {busy ? 'Criando…' : 'Criar e continuar'}
-              </button>
-              <button class="ghost" type="button" disabled={busy} onclick={() => (step = 'pronto')}>
-                Pular por agora
-              </button>
-            </div>
           </form>
+          <!-- A barra fica fora do form (botão ligado por form=): sticky
+               dentro do form fica preso ao bloco dele, mais alto que a
+               seção rolável, e os botões nasciam abaixo da dobra em
+               janela estreita e baixa. Fora, fixa no rodapé da seção
+               como nas etapas sem formulário. -->
+          <div class="actions main-actions">
+            <button
+              class="primary"
+              type="submit"
+              form="primeiro-uso-organizacao"
+              disabled={busy || !orgName.trim()}
+            >
+              {busy ? 'Criando…' : 'Criar e continuar'}
+            </button>
+            <button class="ghost" type="button" disabled={busy} onclick={() => (step = 'pronto')}>
+              Pular por agora
+            </button>
+          </div>
         </section>
       {:else if step === 'funcionario'}
         <section aria-label="Primeiro funcionário" use:trackStepScroll class:has-more-below={hasMoreContentBelow}>
@@ -495,7 +505,7 @@
             Geral ou, se a organização já tiver outro departamento, no primeiro que existir.
             Você organiza a estrutura depois, com calma.
           </p>
-          <form onsubmit={createEmployee}>
+          <form id="primeiro-uso-funcionario" onsubmit={createEmployee}>
             <label class="field">
               Nome dele
               <input bind:value={employeeName} maxlength="160" required disabled={busy} placeholder="Ex.: Lia" />
@@ -515,19 +525,23 @@
               ></textarea>
             </label>
             {#if error}<p class="error" role="alert">{error}</p>{/if}
-            <div class="actions main-actions">
-              <button
-                class="primary"
-                type="submit"
-                disabled={busy || !employeeName.trim() || !employeeRole.trim()}
-              >
-                {busy ? 'Criando…' : 'Criar funcionário'}
-              </button>
-              <button class="ghost" type="button" disabled={busy} onclick={() => (step = 'pronto')}>
-                Pular por agora
-              </button>
-            </div>
           </form>
+          <!-- Barra fora do form, como na etapa da organização: botão
+               de enviar ligado por form= e barra fixa no rodapé da
+               seção rolável, visível já no topo em janela estreita. -->
+          <div class="actions main-actions">
+            <button
+              class="primary"
+              type="submit"
+              form="primeiro-uso-funcionario"
+              disabled={busy || !employeeName.trim() || !employeeRole.trim()}
+            >
+              {busy ? 'Criando…' : 'Criar funcionário'}
+            </button>
+            <button class="ghost" type="button" disabled={busy} onclick={() => (step = 'pronto')}>
+              Pular por agora
+            </button>
+          </div>
         </section>
       {:else if step === 'modelo'}
         <section aria-label="Modelo do funcionário" use:trackStepScroll class:has-more-below={hasMoreContentBelow}>

@@ -834,7 +834,7 @@ impl TinaApp {
         &self,
         job: &infra::scheduled_tasks::DispatchJob,
     ) -> Result<String> {
-        let prompt = format!("[Tarefa programada: {}]\n\n{}", job.title, job.instruction);
+        let prompt = infra::scheduled_tasks::scheduled_task_prompt(&job.title, &job.instruction);
         match &job.employee_id {
             Some(employee_id) => {
                 let session_id = self.scheduled_employee_session(employee_id, job).await?;

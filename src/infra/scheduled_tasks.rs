@@ -43,6 +43,23 @@ pub const MISSED_GRACE_MINUTES: i64 = 30;
 /// Fuso registrado das tarefas (único aceito nesta etapa).
 pub const SCHEDULE_TIMEZONE: &str = "America/Sao_Paulo";
 
+/// Limite de caracteres do título. É o mesmo teto de título de
+/// conversa do chat (`infra::chat`, 120 caracteres), porque o título
+/// vira nome da conversa no disparo.
+pub const MAX_SCHEDULED_TASK_TITLE_CHARS: usize = 120;
+
+/// Limite de caracteres da instrução. É o mesmo teto de tarefa da
+/// delegação (`core::delegation::MAX_TASK_CHARS`, 2000 caracteres) e
+/// o `maxlength` que a tela já declara.
+pub const MAX_SCHEDULED_TASK_INSTRUCTION_CHARS: usize = 2000;
+
+/// Monta a mensagem que o disparo entrega ao chat da Tina ou do
+/// funcionário. Validação na criação e disparo usam esta mesma
+/// montagem, para a conta de tamanho nunca divergir do que executa.
+pub fn scheduled_task_prompt(title: &str, instruction: &str) -> String {
+    format!("[Tarefa programada: {title}]\n\n{instruction}")
+}
+
 /// Deslocamento fixo de America/Sao_Paulo em relação ao UTC.
 const SAO_PAULO_OFFSET_HOURS: i64 = -3;
 
@@ -226,15 +243,30 @@ fn next_occurrence(
 /// Valida o pedido e calcula a primeira ocorrência.
 fn validate_new_task(input: &NewScheduledTask, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
     let title = input.title.trim();
-    if title.is_empty() || title.chars().count() > 120 {
-        return Err(TinaError::Validation(
-            "Dê um título de até 120 caracteres para a tarefa.".into(),
-        ));
+    if title.is_empty() || title.chars().count() > MAX_SCHEDULED_TASK_TITLE_CHARS {
+        return Err(TinaError::Validation(format!(
+            "Dê um título de até {MAX_SCHEDULED_TASK_TITLE_CHARS} caracteres para a tarefa."
+        )));
     }
     let instruction = input.instruction.trim();
-    if instruction.is_empty() || instruction.chars().count() > 2000 {
+    if instruction.is_empty() || instruction.chars().count() > MAX_SCHEDULED_TASK_INSTRUCTION_CHARS
+    {
+        return Err(TinaError::Validation(format!(
+            "Descreva a instrução da tarefa (até {MAX_SCHEDULED_TASK_INSTRUCTION_CHARS} caracteres)."
+        )));
+    }
+    // Os tetos em caracteres não bastam: texto multibyte dentro deles
+    // pode estourar o limite de bytes da mensagem do chat que executa
+    // a tarefa (Tina e funcionário usam o mesmo
+    // `MAX_USER_MESSAGE_BYTES`), e aí a tarefa só falharia no disparo.
+    // Recusar na criação, com a mesma montagem do disparo, garante
+    // que toda tarefa aceita cabe na mensagem que será entregue.
+    if scheduled_task_prompt(title, instruction).len() > crate::infra::chat::MAX_USER_MESSAGE_BYTES
+    {
         return Err(TinaError::Validation(
-            "Descreva a instrução da tarefa (até 2000 caracteres).".into(),
+            "Título e instrução juntos são longos demais para a conversa que executa \
+             a tarefa. Encurte a instrução e tente de novo."
+                .into(),
         ));
     }
     match input.kind {

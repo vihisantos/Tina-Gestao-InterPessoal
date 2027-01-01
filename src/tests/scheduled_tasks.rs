@@ -19,7 +19,8 @@ use std::str::FromStr;
 use crate::infra::scheduled_tasks::{
     begin_dispatch, claim_due_scheduled_tasks, create_scheduled_task, list_scheduled_task_runs,
     list_scheduled_tasks, pause_scheduled_task, remove_scheduled_task, resume_scheduled_task,
-    BeginDispatch, DispatchJob, NewScheduledTask, ScheduleKind,
+    scheduled_task_prompt, BeginDispatch, DispatchJob, NewScheduledTask, ScheduleKind,
+    MAX_SCHEDULED_TASK_INSTRUCTION_CHARS, MAX_SCHEDULED_TASK_TITLE_CHARS,
 };
 
 fn cleanup(path: &str) {
@@ -331,6 +332,76 @@ async fn validacao_e_isolamento_entre_instalacoes() {
         .await
         .unwrap();
     assert_eq!(task.next_run_at.as_deref(), Some("2026-12-30T12:30:00Z"));
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn tamanho_titulo_e_instrucao_validado_na_criacao() {
+    let (pool, path) = migrated_pool("size").await;
+    let (installation, _employee) = seed_chain(&pool, "size").await;
+    let now = at(2026, 12, 28, 12, 0);
+
+    // Instrução no teto de caracteres, mas multibyte: 'á' tem 2 bytes,
+    // então 2000 caracteres ocupam 4000 bytes. Com título de 9 bytes a
+    // mensagem do disparo fica exatamente no limite de bytes do chat
+    // (4032) e a criação passa; um byte a mais no título recusa na
+    // criação, em vez de falhar só no disparo, e nada persiste.
+    let instruction = "á".repeat(MAX_SCHEDULED_TASK_INSTRUCTION_CHARS);
+    assert_eq!(
+        scheduled_task_prompt("123456789", &instruction).len(),
+        crate::infra::chat::MAX_USER_MESSAGE_BYTES
+    );
+    let mut input = daily("1234567890", "09:30");
+    input.instruction = instruction.clone();
+    let error = create_scheduled_task(&pool, &installation, &input, now)
+        .await
+        .expect_err("acima do limite combinado precisa recusar na criação");
+    assert!(
+        error.to_string().contains("longos demais"),
+        "mensagem de domínio clara, sem detalhe interno: {error}"
+    );
+    assert!(list_scheduled_tasks(&pool, &installation)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let mut input = daily("123456789", "09:30");
+    input.instruction = instruction;
+    create_scheduled_task(&pool, &installation, &input, now)
+        .await
+        .expect("exatamente no limite combinado precisa passar");
+    assert_eq!(
+        list_scheduled_tasks(&pool, &installation)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Tetos em caracteres dos dois lados: no limite passa, acima
+    // recusa e nada novo persiste.
+    let title_at_limit = "t".repeat(MAX_SCHEDULED_TASK_TITLE_CHARS);
+    create_scheduled_task(&pool, &installation, &daily(&title_at_limit, "09:30"), now)
+        .await
+        .expect("título no limite precisa passar");
+    let title_over = "t".repeat(MAX_SCHEDULED_TASK_TITLE_CHARS + 1);
+    assert!(
+        create_scheduled_task(&pool, &installation, &daily(&title_over, "09:30"), now)
+            .await
+            .is_err()
+    );
+    let mut input = daily("Instrução longa", "09:30");
+    input.instruction = "a".repeat(MAX_SCHEDULED_TASK_INSTRUCTION_CHARS + 1);
+    assert!(create_scheduled_task(&pool, &installation, &input, now)
+        .await
+        .is_err());
+    assert_eq!(
+        list_scheduled_tasks(&pool, &installation)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     cleanup(&path);
 }
 

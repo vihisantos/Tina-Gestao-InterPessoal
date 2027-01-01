@@ -509,14 +509,16 @@ impl TinaApp {
 
     /// Valida um arquivo de backup sem importar nada (#44): senha,
     /// autenticidade, integridade e identidade. Devolve o manifesto
-    /// para a tela mostrar o que seria importado.
+    /// para a tela mostrar o que seria importado. O banco candidato
+    /// fica em staging dentro do diretório de dados desta instalação
+    /// durante a conferência e é removido ao fim.
     pub async fn owner_validate_backup(
         &self,
         path: &std::path::Path,
         password: &str,
     ) -> Result<infra::backup::BackupManifest> {
         self.require_owner(Operation::Write)?;
-        infra::backup::validate_backup(path, password).await
+        infra::backup::validate_backup(path, password, &self.config.data_dir).await
     }
 
     /// Importa um backup completo substituindo esta instalação (#44).
@@ -542,7 +544,7 @@ impl TinaApp {
             ));
         }
         // Validação completa antes de tocar o banco aberto.
-        infra::backup::validate_backup(path, password).await?;
+        infra::backup::validate_backup(path, password, &self.config.data_dir).await?;
         // Nenhuma geração de chat pode estar usando o banco na troca.
         let _generation = self.chat_generation.try_lock().map_err(|_| {
             TinaError::Validation(

@@ -152,6 +152,45 @@ fn validation(message: impl Into<String>) -> TinaError {
     TinaError::Validation(message.into())
 }
 
+/// Caminho de staging de banco dentro do diretório de dados da
+/// instalação (a mesma área protegida do `tina.db` e de `backups/`),
+/// nunca no diretório temporário do sistema: se o processo cair no
+/// meio, a cópia em texto puro fica dentro dos dados, com nome oculto
+/// e único que não se confunde com o banco ativo nem colide com dados
+/// reais da instalação.
+fn staging_db_path(data_dir: &Path, kind: &str) -> PathBuf {
+    data_dir.join(format!(".tina-backup-{kind}-{}.db", uuid::Uuid::new_v4()))
+}
+
+/// Remove um banco de staging e os sidecars que o SQLite possa ter
+/// criado ao lado dele (`-wal`, `-shm`, `-journal`). Só deve ser
+/// chamado para arquivo que esta operação criou.
+fn remove_staging_db(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut candidate = path.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(candidate));
+    }
+}
+
+/// Grava `bytes` em arquivo novo, sem sobrescrever nada existente:
+/// `create_new` falha se o caminho já existir. Devolve se o arquivo
+/// chegou a ser criado por esta chamada (para a limpeza nunca apagar
+/// arquivo de outra origem numa colisão).
+fn write_new_file(path: &Path, bytes: &[u8]) -> (bool, Result<()>) {
+    use std::io::Write;
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) => return (false, Err(error.into())),
+    };
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    (true, result.map_err(TinaError::from))
+}
+
 /// Extensão dos arquivos de backup completo.
 pub const BACKUP_EXTENSION: &str = "tina-backup";
 
@@ -371,11 +410,13 @@ async fn vacuum_into(pool: &SqlitePool, snapshot_path: &Path) -> Result<()> {
     // VACUUM INTO não aceita parâmetro ligado; o caminho é gerado localmente
     // e as aspas simples são escapadas (mesmo padrão do reset/reparo).
     let escaped = snapshot_path.to_string_lossy().replace('\'', "''");
-    sqlx::query(&format!("VACUUM INTO '{escaped}'"))
+    let executed = sqlx::query(&format!("VACUUM INTO '{escaped}'"))
         .execute(pool)
-        .await
-        .map_err(|_| validation("não foi possível gerar o snapshot do banco"))?;
-    if !snapshot_path.is_file() {
+        .await;
+    if executed.is_err() || !snapshot_path.is_file() {
+        // O caminho não existia antes (conferido acima): qualquer
+        // resíduo parcial é desta operação e sai daqui.
+        remove_staging_db(snapshot_path);
         return Err(validation("não foi possível gerar o snapshot do banco"));
     }
     Ok(())
@@ -466,11 +507,11 @@ pub async fn export_backup(
     if !config.data_dir.as_os_str().is_empty() {
         std::fs::create_dir_all(&config.data_dir)?;
     }
-    let snapshot_path = config
-        .data_dir
-        .join(format!(".tina-backup-snapshot-{}.db", uuid::Uuid::new_v4()));
+    let snapshot_path = staging_db_path(&config.data_dir, "snapshot");
+    let mut snapshot_created = false;
     let snapshot_result = async {
         vacuum_into(pool, &snapshot_path).await?;
+        snapshot_created = true;
         let schema_version =
             validate_database_file(&snapshot_path, &config.installation_id, &config.owner_uuid)
                 .await?;
@@ -478,7 +519,9 @@ pub async fn export_backup(
         Ok::<(i64, Vec<u8>), TinaError>((schema_version, db_bytes))
     }
     .await;
-    let _ = std::fs::remove_file(&snapshot_path);
+    if snapshot_created {
+        remove_staging_db(&snapshot_path);
+    }
     let (schema_version, db_bytes) = snapshot_result?;
 
     let exported_config = ExportedConfig {
@@ -687,16 +730,25 @@ fn read_backup_file(path: &Path) -> Result<Vec<u8>> {
 /// Valida um backup por completo sem importar nada: senha, autenticidade,
 /// checksums, integridade do banco, compatibilidade e identidade.
 /// Devolve o manifesto para a tela mostrar o que seria importado.
-pub async fn validate_backup(path: &Path, password: &str) -> Result<BackupManifest> {
-    Ok(validate_backup_items(path, password).await?.0)
+/// `data_dir` é o diretório de dados da instalação: o banco candidato
+/// é gravado em staging dentro dele (nunca no temporário do sistema)
+/// e removido ao fim, em sucesso ou erro.
+pub async fn validate_backup(
+    path: &Path,
+    password: &str,
+    data_dir: &Path,
+) -> Result<BackupManifest> {
+    Ok(validate_backup_items(path, password, data_dir).await?.0)
 }
 
 /// Validação completa devolvendo também os itens decifrados da mesma
 /// leitura, para a importação não reler o arquivo (janela de troca entre
-/// validar e importar).
+/// validar e importar). O staging do banco candidato fica dentro de
+/// `data_dir`, com nome único que nunca sobrescreve arquivo existente.
 async fn validate_backup_items(
     path: &Path,
     password: &str,
+    data_dir: &Path,
 ) -> Result<(BackupManifest, Vec<(String, Vec<u8>)>)> {
     let file_bytes = read_backup_file(path)?;
     let (manifest, items) = decrypt_backup_bytes(&file_bytes, password)?;
@@ -718,17 +770,29 @@ async fn validate_backup_items(
         ));
     }
 
-    // Banco candidato em staging temporário, fora de qualquer instalação.
-    let staging =
-        std::env::temp_dir().join(format!("tina-backup-validate-{}.db", uuid::Uuid::new_v4()));
-    let write = std::fs::write(&staging, db_bytes);
+    // Banco candidato em staging dentro do diretório de dados da
+    // instalação (mesma área do `tina.db` e de `backups/`), nunca no
+    // temporário do sistema: um crash no meio não deixa cópia em
+    // texto puro fora dos dados. Nome oculto e único, escrita sem
+    // sobrescrever e limpeza (com sidecars) em todo desfecho
+    // alcançável, sucesso ou erro.
+    if data_dir.as_os_str().is_empty() {
+        return Err(validation(
+            "diretório de dados da instalação não configurado para validar o backup",
+        ));
+    }
+    std::fs::create_dir_all(data_dir)?;
+    let staging = staging_db_path(data_dir, "validate");
+    let (created, write) = write_new_file(&staging, db_bytes);
     let result = match write {
         Ok(()) => {
             validate_database_file(&staging, &manifest.installation_id, &manifest.owner_uuid).await
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     };
-    let _ = std::fs::remove_file(&staging);
+    if created {
+        remove_staging_db(&staging);
+    }
     let schema_version = result?;
     if schema_version != manifest.schema_version {
         return Err(validation(
@@ -812,7 +876,7 @@ pub async fn import_backup(
     }
     // Validação completa antes de qualquer escrita no destino, reusando
     // os itens decifrados dessa mesma leitura.
-    let (manifest, items) = validate_backup_items(path, password).await?;
+    let (manifest, items) = validate_backup_items(path, password, target_dir).await?;
     let item = |name: &str| -> Result<Vec<u8>> {
         items
             .iter()
@@ -826,7 +890,10 @@ pub async fn import_backup(
 
     std::fs::create_dir_all(target_dir)?;
     let staging_dir = target_dir.join(format!(".tina-import-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&staging_dir)?;
+    // `create_dir` (não `create_dir_all`): numa colisão improvável de
+    // nome, falha em vez de reusar diretório existente e sobrescrever
+    // o que estiver dentro dele.
+    std::fs::create_dir(&staging_dir)?;
     let import_result =
         import_staged(&manifest, &exported, &db_bytes, target_dir, &staging_dir).await;
     let _ = std::fs::remove_dir_all(&staging_dir);
@@ -1086,7 +1153,7 @@ mod tests {
             current_schema_version(),
         );
 
-        assert!(validate_backup(&backup, SENHA).await.is_err());
+        assert!(validate_backup(&backup, SENHA, &dir).await.is_err());
 
         let target = temp_dir("owner-divergente-target");
         std::fs::write(target.join("tina.db"), b"banco-anterior").unwrap();
@@ -1117,7 +1184,7 @@ mod tests {
             "proprietario-do-banco",
             current_schema_version() + 1,
         );
-        assert!(validate_backup(&backup, SENHA).await.is_err());
+        assert!(validate_backup(&backup, SENHA, &dir).await.is_err());
     }
 
     #[test]
@@ -1142,6 +1209,98 @@ mod tests {
         bytes.extend_from_slice(header.as_bytes());
         bytes.push(0);
         assert!(decrypt_backup_bytes(&bytes, SENHA).is_err());
+    }
+
+    #[test]
+    fn staging_db_path_fica_dentro_do_diretorio_de_dados() {
+        let data_dir = temp_dir("staging-path");
+        let staging = staging_db_path(&data_dir, "validate");
+        // Dentro dos dados da instalação, nunca no temporário do
+        // sistema, e com nome que não é o banco ativo.
+        assert_eq!(staging.parent(), Some(data_dir.as_path()));
+        assert_ne!(staging, data_dir.join(DB_ENTRY));
+        let name = staging.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(".tina-backup-validate-"), "{name}");
+        assert!(name.ends_with(".db"), "{name}");
+        // Nomes únicos: duas validações não colidem entre si.
+        assert_ne!(staging, staging_db_path(&data_dir, "validate"));
+    }
+
+    #[test]
+    fn write_new_file_nunca_sobrescreve_existente() {
+        let dir = temp_dir("write-new");
+        let path = dir.join("existente.db");
+        std::fs::write(&path, b"conteudo-anterior").unwrap();
+        let (created, result) = write_new_file(&path, b"novo-conteudo");
+        assert!(!created);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"conteudo-anterior");
+
+        let fresh = dir.join("novo.db");
+        let (created, result) = write_new_file(&fresh, b"novo-conteudo");
+        assert!(created);
+        result.unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"novo-conteudo");
+        // Limpeza remove o staging e os sidecars ao lado dele.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            std::fs::write(dir.join(format!("novo.db{suffix}")), b"sidecar").unwrap();
+        }
+        remove_staging_db(&fresh);
+        assert!(!fresh.exists());
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(!dir.join(format!("novo.db{suffix}")).exists());
+        }
+    }
+
+    fn staging_residues(data_dir: &Path) -> Vec<String> {
+        std::fs::read_dir(data_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("tina-backup-validate"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn validate_staging_dentro_dos_dados_e_removido_no_sucesso_e_no_erro() {
+        // Sucesso: staging nasce no diretório de dados informado e
+        // some ao fim, sem tocar no banco ativo que vive lá.
+        let dir = temp_dir("validate-staging");
+        let data_dir = temp_dir("validate-staging-dados");
+        std::fs::write(data_dir.join(DB_ENTRY), b"banco-ativo").unwrap();
+        let installation_id = format!("backup-installation-{}", uuid::Uuid::new_v4());
+        let db_bytes = seeded_db_bytes(&dir, &installation_id, "proprietario-do-banco").await;
+        let backup = crafted_backup(
+            &dir,
+            &db_bytes,
+            &installation_id,
+            "proprietario-do-banco",
+            current_schema_version(),
+        );
+        validate_backup(&backup, SENHA, &data_dir).await.unwrap();
+        assert!(staging_residues(&data_dir).is_empty());
+        assert_eq!(
+            std::fs::read(data_dir.join(DB_ENTRY)).unwrap(),
+            b"banco-ativo"
+        );
+
+        // Erro depois do staging (proprietário divergente do banco):
+        // o resíduo também é removido e o banco ativo fica intacto.
+        let divergente = crafted_backup(
+            &dir,
+            &db_bytes,
+            &installation_id,
+            "proprietario-que-nao-esta-no-banco",
+            current_schema_version(),
+        );
+        assert!(validate_backup(&divergente, SENHA, &data_dir)
+            .await
+            .is_err());
+        assert!(staging_residues(&data_dir).is_empty());
+        assert_eq!(
+            std::fs::read(data_dir.join(DB_ENTRY)).unwrap(),
+            b"banco-ativo"
+        );
     }
 
     fn swap_fixture(name: &str, with_previous_config: bool) -> (PathBuf, PathBuf, Option<PathBuf>) {

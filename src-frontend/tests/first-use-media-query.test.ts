@@ -1,0 +1,336 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+// Guarda da compactação do primeiro uso em janela estreita E baixa
+// (menor M2 da auditoria da PR #253, Refs #187).
+//
+// A PR #253 adicionou CSS puro: uma media query
+// `(max-width: 640px) and (max-height: 760px)` que compacta
+// cabeçalho, espaçamentos e barra de ações para sobrar altura de
+// conteúdo visível acima da barra em telas como 320x640. Sem guarda,
+// remover a media query, perder um dos dois limites ou mover uma
+// regra de compactação para fora dela regrediria em silêncio: ou a
+// faixa de conteúdo volta a encolher no estreito+baixo, ou a
+// compactação vaza para desktop largo / janela alta.
+//
+// jsdom não avalia media query nem layout, então este teste lê o
+// <style> do componente e interpreta a estrutura do CSS (blocos por
+// balanceamento de chaves, comentários removidos, espaços
+// normalizados). Ele guarda a presença e o confinamento das regras,
+// não o resultado visual: geometria e aparência seguem cobertas
+// pelas capturas e testes de fluxo do primeiro uso.
+
+const componentPath = join(
+  dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'src',
+  'lib',
+  'components',
+  'FirstUseGuide.svelte'
+);
+
+type CssRule = {
+  selector: string;
+  declarations: Map<string, string>;
+};
+
+type MediaBlock = {
+  /** Condições entre parênteses, normalizadas (ex.: `max-width:640px`). */
+  conditions: string[];
+  /** Texto entre as condições, normalizado (esperado: só `and`). */
+  joiners: string[];
+  rules: CssRule[];
+};
+
+function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function normalizeSelector(selector: string): string {
+  return normalizeWhitespace(selector)
+    .replace(/\s*,\s*/g, ',')
+    .replace(/\s*([>+~])\s*/g, '$1');
+}
+
+function normalizeValue(value: string): string {
+  return normalizeWhitespace(value).replace(/\s*,\s*/g, ',');
+}
+
+/** Remove comentários CSS sem tocar em textos entre aspas. */
+function stripComments(css: string): string {
+  let out = '';
+  let quote: string | null = null;
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i];
+    if (quote) {
+      out += ch;
+      if (ch === '\\') {
+        out += css[i + 1] ?? '';
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+    } else if (ch === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      if (end === -1) throw new Error('comentário CSS sem fechamento no FirstUseGuide');
+      i = end + 1;
+      out += ' ';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/**
+ * Divide um trecho de CSS em blocos de primeiro nível
+ * (`prelúdio { corpo }`), respeitando chaves aninhadas e aspas.
+ */
+function splitBlocks(css: string): { prelude: string; body: string }[] {
+  const blocks: { prelude: string; body: string }[] = [];
+  let i = 0;
+  while (i < css.length) {
+    // Pula espaços e declarações soltas terminadas em `;` (ex.: @import).
+    while (i < css.length && /[\s;]/.test(css[i])) i += 1;
+    if (i >= css.length) break;
+
+    let prelude = '';
+    let quote: string | null = null;
+    while (i < css.length && css[i] !== '{') {
+      const ch = css[i];
+      if (quote) {
+        if (ch === '\\') {
+          prelude += ch + (css[i + 1] ?? '');
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+      }
+      prelude += ch;
+      i += 1;
+    }
+    if (i >= css.length) {
+      throw new Error(`bloco CSS sem corpo: ${normalizeWhitespace(prelude)}`);
+    }
+    i += 1; // consome '{'
+
+    let depth = 1;
+    let body = '';
+    quote = null;
+    while (i < css.length && depth > 0) {
+      const ch = css[i];
+      if (quote) {
+        body += ch;
+        if (ch === '\\') {
+          body += css[i + 1] ?? '';
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"') quote = ch;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          i += 1;
+          break;
+        }
+      }
+      body += ch;
+      i += 1;
+    }
+    if (depth !== 0) {
+      throw new Error(`bloco CSS sem fechamento: ${normalizeWhitespace(prelude)}`);
+    }
+    blocks.push({ prelude: normalizeWhitespace(prelude), body });
+  }
+  return blocks;
+}
+
+function parseDeclarations(body: string): Map<string, string> {
+  const declarations = new Map<string, string>();
+  for (const part of body.split(';')) {
+    const colon = part.indexOf(':');
+    if (colon === -1) continue;
+    const property = part.slice(0, colon).trim().toLowerCase();
+    const value = normalizeValue(part.slice(colon + 1));
+    if (property && value) declarations.set(property, value);
+  }
+  return declarations;
+}
+
+function parseMedia(prelude: string, body: string): MediaBlock {
+  const query = prelude.replace(/^@media\b/i, '').trim();
+  const conditions: string[] = [];
+  const joiners: string[] = [];
+  let rest = query;
+  for (;;) {
+    const open = rest.indexOf('(');
+    if (open === -1) {
+      const tail = normalizeWhitespace(rest);
+      if (tail) joiners.push(tail);
+      break;
+    }
+    const before = normalizeWhitespace(rest.slice(0, open));
+    if (before) joiners.push(before);
+    const close = rest.indexOf(')', open);
+    if (close === -1) throw new Error(`media query sem fechamento: ${prelude}`);
+    conditions.push(
+      normalizeWhitespace(rest.slice(open + 1, close)).replace(/\s*:\s*/g, ':')
+    );
+    rest = rest.slice(close + 1);
+  }
+
+  const rules: CssRule[] = [];
+  for (const block of splitBlocks(body)) {
+    // At-rules aninhadas (ex.: @keyframes) não são regras de estilo.
+    if (block.prelude.startsWith('@')) continue;
+    rules.push({
+      selector: normalizeSelector(block.prelude),
+      declarations: parseDeclarations(block.body)
+    });
+  }
+  return { conditions, joiners, rules };
+}
+
+function parseStyle(): { topLevelRules: CssRule[]; mediaBlocks: MediaBlock[] } {
+  const source = readFileSync(componentPath, 'utf8');
+  const styleMatch = source.match(/<style[^>]*>([\s\S]*?)<\/style>/);
+  if (!styleMatch) throw new Error('FirstUseGuide.svelte sem bloco <style>');
+  const css = stripComments(styleMatch[1]);
+
+  const topLevelRules: CssRule[] = [];
+  const mediaBlocks: MediaBlock[] = [];
+  for (const block of splitBlocks(css)) {
+    if (/^@media\b/i.test(block.prelude)) {
+      mediaBlocks.push(parseMedia(block.prelude, block.body));
+    } else if (!block.prelude.startsWith('@')) {
+      topLevelRules.push({
+        selector: normalizeSelector(block.prelude),
+        declarations: parseDeclarations(block.body)
+      });
+    }
+  }
+  return { topLevelRules, mediaBlocks };
+}
+
+const { topLevelRules, mediaBlocks } = parseStyle();
+
+const WIDTH_LIMIT = 'max-width:640px';
+const HEIGHT_LIMIT = 'max-height:760px';
+
+/** A media query estreita+baixa: os dois limites juntos, ligados por `and`. */
+function compactBlocks(): MediaBlock[] {
+  return mediaBlocks.filter(
+    (block) =>
+      block.conditions.length === 2 &&
+      block.conditions.includes(WIDTH_LIMIT) &&
+      block.conditions.includes(HEIGHT_LIMIT) &&
+      block.joiners.length === 1 &&
+      block.joiners[0].toLowerCase() === 'and'
+  );
+}
+
+/**
+ * Regras essenciais da compactação (cabeçalho, espaçamentos e barra).
+ * Se uma sair da media query ou mudar de valor, este teste falha e a
+ * mudança precisa ser consciente, com evidência visual nova.
+ */
+const ESSENTIAL: { selector: string; property: string; value: string }[] = [
+  { selector: '.panel', property: 'gap', value: '0.55rem' },
+  { selector: '.panel', property: 'padding', value: '0.7rem 0.9rem 0.6rem' },
+  { selector: 'header', property: 'gap', value: '0.3rem' },
+  { selector: '.mascot', property: 'width', value: '2.4rem' },
+  { selector: '.mascot', property: 'height', value: '2.4rem' },
+  { selector: 'h1', property: 'font-size', value: '1.12rem' },
+  { selector: '.intro', property: 'font-size', value: '0.86rem' },
+  { selector: '.intro', property: 'line-height', value: '1.4' },
+  { selector: '.steps', property: 'margin-top', value: '0.25rem' },
+  { selector: 'section', property: 'gap', value: '0.65rem' },
+  { selector: '.actions', property: 'gap', value: '0.4rem' },
+  { selector: '.actions', property: 'padding-block', value: '0.5rem 0.15rem' },
+  { selector: '.primary,.secondary,.ghost', property: 'padding', value: '0.55rem 1rem' },
+  { selector: '.main-actions::before', property: 'height', value: '1.75rem' },
+  { selector: '.main-actions::after', property: 'padding', value: '0.18rem 0.6rem' },
+  { selector: '.main-actions::after', property: 'font-size', value: '0.74rem' },
+  { selector: 'footer', property: 'padding-top', value: '0.35rem' }
+];
+
+function hasDeclaration(
+  rules: CssRule[],
+  selector: string,
+  property: string,
+  value: string
+): boolean {
+  return rules.some(
+    (rule) => rule.selector === selector && rule.declarations.get(property) === value
+  );
+}
+
+describe('primeiro uso: compactação em janela estreita e baixa', () => {
+  it('a media query exige largura e altura pequenas ao mesmo tempo', () => {
+    // Exatamente um bloco com os dois limites ligados por `and`:
+    // desktop largo (1280x600) e janela estreita mas alta (320x844)
+    // ficam fora por construção.
+    expect(compactBlocks()).toHaveLength(1);
+
+    // Nenhum outro bloco pode usar um dos limites sozinho para
+    // compactar: limite de altura sem o de largura (ou o de largura
+    // combinado com outra condição) vazaria para fora do estreito+baixo.
+    for (const block of mediaBlocks) {
+      if (block.conditions.includes(HEIGHT_LIMIT)) {
+        expect(block.conditions).toContain(WIDTH_LIMIT);
+        expect(block.joiners.map((joiner) => joiner.toLowerCase())).toEqual(['and']);
+      }
+    }
+  });
+
+  it('as regras essenciais de compactação estão dentro da media query', () => {
+    const [compact] = compactBlocks();
+    expect(compact, 'media query (max-width: 640px) and (max-height: 760px)').toBeDefined();
+    for (const { selector, property, value } of ESSENTIAL) {
+      expect(
+        hasDeclaration(compact.rules, selector, property, value),
+        `${selector} { ${property}: ${value} } dentro da media query estreita+baixa`
+      ).toBe(true);
+    }
+  });
+
+  it('nenhuma regra de compactação vaza para fora da media query', () => {
+    const [compact] = compactBlocks();
+    const outsideRules = [
+      ...topLevelRules,
+      ...mediaBlocks.filter((block) => block !== compact).flatMap((block) => block.rules)
+    ];
+    for (const { selector, property, value } of ESSENTIAL) {
+      expect(
+        hasDeclaration(outsideRules, selector, property, value),
+        `${selector} { ${property}: ${value} } fora da media query vazaria para desktop/janela alta`
+      ).toBe(false);
+    }
+  });
+
+  it('os tamanhos de desktop seguem valendo fora da media query', () => {
+    // A compactação é exceção confinada, não substitui a base:
+    // mascote, título e barra mantêm o tamanho normal no topo do CSS.
+    expect(hasDeclaration(topLevelRules, '.mascot', 'width', '4.5rem')).toBe(true);
+    expect(hasDeclaration(topLevelRules, '.mascot', 'height', '4.5rem')).toBe(true);
+    expect(hasDeclaration(topLevelRules, 'h1', 'font-size', '1.6rem')).toBe(true);
+    expect(hasDeclaration(topLevelRules, '.actions', 'padding-block', '0.8rem 0.25rem')).toBe(
+      true
+    );
+    expect(
+      hasDeclaration(topLevelRules, '.primary,.secondary,.ghost', 'padding', '0.75rem 1.4rem')
+    ).toBe(true);
+  });
+});

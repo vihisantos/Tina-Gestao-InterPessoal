@@ -80,8 +80,10 @@ import { describe, expect, it } from 'vitest';
 // também falha, nomeando o vazamento. Eixos canonicalizados, só
 // onde a equivalência é segura e inequívoca: espaços (inclusive
 // entre os valores de um composto e ao redor de vírgulas e
-// combinadores); caixa da propriedade, de palavras-chave e
-// unidades do valor, de nomes de elemento e de pseudo-classes/
+// combinadores); caixa da propriedade, de palavras-chave,
+// unidades e demais identificadores sem aspas do valor —
+// inclusive nome de fonte sem aspas, que o CSS trata sem
+// distinguir caixa —, de nomes de elemento e de pseudo-classes/
 // pseudo-elementos do seletor (caixa de classe/id é preservada,
 // porque CSS a distingue); grafia do número (`.55rem`, `0.550rem`,
 // `+0.55rem` e `5.5e-1rem` são o mesmo valor) e zero de
@@ -118,9 +120,15 @@ import { describe, expect, it } from 'vitest';
 // `rem`/`em`/`%`/`vw`, que depende de fonte raiz e viewport, e
 // `0%` contra `0`); cores equivalentes além de caixa e hex curto
 // (nome de cor, `rgb()`/`hsl()` contra hex) não são cruzadas; e
-// texto entre aspas, nome de fonte e valor de custom property
-// são comparados como escritos, porque a caixa deles pode
-// importar.
+// texto entre aspas é comparado como escrito, porque a caixa
+// dele pode importar — inclusive nome de fonte entre aspas, que
+// por isso não é cruzado com outra caixa entre aspas nem com a
+// forma sem aspas (limite declarado, não equivalência). Nome de
+// fonte sem aspas, ao contrário, entra no eixo de caixa acima:
+// token identificador sem aspas é comparado em caixa baixa,
+// como o CSS trata nome de fonte sem distinguir caixa (menor
+// M1 da auditoria da PR #267). Nome de custom property (`--x`)
+// e o interior de função também ficam como escritos.
 
 const componentPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -318,10 +326,14 @@ const LENGTH_UNITS = new Set([
 /**
  * Forma canônica de um token de valor, só nos eixos seguros:
  * número reescrito sem zeros supérfluos (`.55`, `0.550`, `+0.55`
- * e `5.5e-1` viram `0.55`), unidade e palavra-chave em caixa
- * baixa, zero de comprimento sem unidade, hex curto expandido.
- * Texto entre aspas, custom property (`--x`) e o interior de
- * função (`calc(...)`, `var(--x)`) ficam como escritos: avaliar
+ * e `5.5e-1` viram `0.55`), unidade, palavra-chave e demais
+ * identificadores sem aspas em caixa baixa — inclusive nome de
+ * fonte sem aspas, que o CSS trata sem distinguir caixa (menor
+ * M1 da auditoria da PR #267) —, zero de comprimento sem
+ * unidade, hex curto expandido. Texto entre aspas (inclusive
+ * nome de fonte entre aspas), nome de custom property (`--x`) e
+ * o interior de função (`calc(...)`, `var(--x)`) ficam como
+ * escritos: avaliar
  * função ou converter unidade depende de contexto e é limite
  * declarado no cabeçalho, não cobertura fingida.
  */
@@ -1127,5 +1139,33 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
     expect(
       hasDeclaration(topLevelRules, '.primary,.secondary,.ghost', 'padding', '0.75rem 1.4rem')
     ).toBe(true);
+  });
+});
+
+describe('primeiro uso: caixa de nome de fonte na canonicalização de vazamento', () => {
+  it('nome de fonte sem aspas compara em caixa baixa; entre aspas, como escrito', () => {
+    // Menor M1 da auditoria da PR #267: o cabeçalho dizia que nome
+    // de fonte era comparado como escrito, mas token identificador
+    // sem aspas já baixava a caixa. O CSS trata nome de fonte sem
+    // distinguir caixa, então a forma equivalente com outra caixa
+    // conta como a mesma na comparação de vazamento — inclusive
+    // nome de várias palavras, token a token. Entre aspas o texto
+    // fica como escrito (limite declarado no cabeçalho): outra
+    // caixa entre aspas e a forma com aspas contra a sem aspas não
+    // são cruzadas. Nenhuma declaração guardada hoje é fonte, então
+    // isto trava o comportamento declarado sem afrouxar guarda
+    // nenhuma do bloco compacto.
+    expect(canonicalValue('font-family', 'ARIAL')).toBe(
+      canonicalValue('font-family', 'arial')
+    );
+    expect(canonicalValue('font-family', 'Segoe UI')).toBe(
+      canonicalValue('font-family', 'SEGOE ui')
+    );
+    expect(canonicalValue('font-family', '"Segoe UI"')).not.toBe(
+      canonicalValue('font-family', '"SEGOE UI"')
+    );
+    expect(canonicalValue('font-family', '"Arial"')).not.toBe(
+      canonicalValue('font-family', 'Arial')
+    );
   });
 });

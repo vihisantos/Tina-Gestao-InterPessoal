@@ -2085,3 +2085,55 @@ async fn department_update_details_rejects_unauthorized() {
     let _ = std::fs::remove_file(file);
     let _ = std::fs::remove_file(file2);
 }
+
+/// Conferência formal de cobertura (TINA-ORG-008, item 3): trava a
+/// presença dos triggers de auditoria esperados num banco descartável
+/// recém-migrado. Não prova os eventos explícitos em código nem fecha
+/// as lacunas nomeadas no documento (scheduled_tasks, agent_credentials).
+#[tokio::test]
+async fn audit_trigger_coverage_is_locked_in_fresh_database() {
+    let (db, path) = setup_test_db("trigger-coverage").await;
+    let pool = db.pool();
+    let expected = [
+        "audit_companies_insert",
+        "audit_companies_update",
+        "audit_departments_insert",
+        "audit_departments_update",
+        "audit_positions_insert",
+        "audit_positions_update",
+        "audit_employees_insert",
+        "audit_employees_update",
+        "audit_agent_model_profiles_insert",
+        "audit_agent_permission_granted",
+        "audit_agent_permission_revoked",
+        "audit_employee_memory_insert",
+        "audit_employee_memory_status",
+        "audit_performance_reviews_insert",
+        "audit_performance_reviews_completed",
+        "audit_performance_reviews_superseded",
+        "audit_employee_operational_events_insert",
+        "audit_professional_record_insert",
+        "audit_employee_company_transfer_insert",
+        "audit_execution_reviews_insert",
+        "audit_execution_reviews_decided",
+        "audit_skill_validation_runs_insert",
+        "audit_capacity_reports_insert",
+        "audit_capacity_reports_resolved",
+        "audit_hiring_requests_insert",
+        "audit_hiring_requests_decided",
+        "audit_delegations_controlled_insert",
+        "audit_delegations_controlled_transition",
+    ];
+    for trigger in expected {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+        )
+        .bind(trigger)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "trigger de auditoria ausente: {trigger}");
+    }
+    drop(db);
+    cleanup_test_db(&path);
+}

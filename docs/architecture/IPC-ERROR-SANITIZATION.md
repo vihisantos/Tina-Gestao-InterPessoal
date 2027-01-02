@@ -11,8 +11,8 @@ de detalhe interno (SQL, SQLite, checksum, caminhos) pela genérica.
 > em que pousaram; frases como "sem fechar a issue" descrevem o
 > recorte daquela etapa, não o estado atual da #169.
 
-Esta etapa fecha os resíduos R1, R2 e A3 restante da issue #169
-(**Refs #169**, sem fechar a issue):
+Na época, esta etapa fechou os resíduos R1, R2 e A3 restante da
+issue #169 (**Refs #169**, sem fechar a issue naquela etapa):
 
 - **R1**: link `http(s)://` com segmento em forma de unidade
   (`https://exemplo.com/C:/dados`) não genericiza mais a mensagem de

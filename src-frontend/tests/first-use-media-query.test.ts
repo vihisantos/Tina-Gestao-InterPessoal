@@ -26,8 +26,14 @@ import { describe, expect, it } from 'vitest';
 //
 // As declarações de cada regra são preservadas como lista ordenada,
 // sem colapsar duplicatas (menor M1 da auditoria da PR #256): repetir
-// a mesma propriedade dentro da mesma regra do bloco compacto falha,
-// mesmo se o valor final for o guardado.
+// a mesma propriedade dentro da mesma regra falha, mesmo se o valor
+// final for o guardado. A guarda vale para todo o CSS analisado
+// aqui — topo e todas as media queries, não só o bloco compacto
+// (limite registrado na auditoria da PR #258). Hoje nenhuma regra
+// analisada tem duplicata legítima intencional (fallback de valor,
+// por exemplo), então não há allowlist: duplicata futura falha e
+// exige decisão consciente. At-rules aninhadas (@keyframes) seguem
+// fora desta análise estrutural.
 //
 // Limites honestos (menores M2/M3/M4 da auditoria da #255, mantidos):
 // o vazamento só é detectado na forma exata seletor+propriedade+
@@ -367,21 +373,37 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
     expect(inBlock).toEqual(guarded);
   });
 
-  it('nenhuma regra do bloco compacto repete a mesma propriedade', () => {
+  it('nenhuma regra do primeiro uso repete a mesma propriedade', () => {
     // Duplicata dentro da mesma regra não pode colapsar: a lista
-    // ordenada preserva as duas e a completude acima também falha,
-    // mesmo se o valor final for o guardado.
-    const [compact] = compactBlocks();
-    expect(compact, 'media query (max-width: 640px) and (max-height: 760px)').toBeDefined();
-    const duplicates = compact.rules.flatMap((rule) => {
-      const seen = new Set<string>();
-      const repeated: string[] = [];
-      for (const { property } of rule.declarations) {
-        if (seen.has(property)) repeated.push(`${rule.selector} { ${property} }`);
-        seen.add(property);
-      }
-      return repeated;
-    });
+    // ordenada preserva as duas. Vale para todo o CSS analisado —
+    // topo e todas as media queries, incluindo o bloco compacto
+    // (onde a completude acima também falha) — e mesmo se o valor
+    // final for o guardado. Sem allowlist: hoje não há duplicata
+    // legítima intencional (fallback) em nenhuma regra analisada.
+    const repeatedIn = (scope: string, rules: CssRule[]): string[] =>
+      rules.flatMap((rule) => {
+        const seen = new Set<string>();
+        const repeated: string[] = [];
+        for (const { property } of rule.declarations) {
+          if (seen.has(property)) repeated.push(`${scope}: ${rule.selector} { ${property} }`);
+          seen.add(property);
+        }
+        return repeated;
+      });
+
+    expect(topLevelRules.length).toBeGreaterThan(0);
+    expect(mediaBlocks.length).toBeGreaterThan(0);
+    const duplicates = [
+      ...repeatedIn('topo do CSS', topLevelRules),
+      ...mediaBlocks.flatMap((block) =>
+        repeatedIn(
+          block.conditions.length > 0
+            ? `@media ${block.conditions.map((condition) => `(${condition})`).join(' and ')}`
+            : '@media',
+          block.rules
+        )
+      )
+    ];
     expect(duplicates).toEqual([]);
   });
 

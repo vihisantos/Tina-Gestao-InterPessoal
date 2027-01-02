@@ -32,8 +32,13 @@ import { describe, expect, it } from 'vitest';
 // (limite registrado na auditoria da PR #258). Hoje nenhuma regra
 // analisada tem duplicata legítima intencional (fallback de valor,
 // por exemplo), então não há allowlist: duplicata futura falha e
-// exige decisão consciente. At-rules aninhadas (@keyframes) seguem
-// fora desta análise estrutural.
+// exige decisão consciente. A guarda também entra em @keyframes
+// (no topo ou aninhado em media query, menor M1 da auditoria da
+// PR #261): repetir a mesma propriedade no mesmo bloco de keyframe
+// (ex.: dois `transform` em `0%,100%`) falha nomeando escopo, nome
+// do keyframes, seletor do bloco e propriedade. Outras at-rules
+// aninhadas que não sejam @media nem @keyframes seguem fora desta
+// análise estrutural.
 //
 // Limites honestos (menores M2/M3/M4 da auditoria da #255, mantidos):
 // o vazamento só é detectado na forma exata seletor+propriedade+
@@ -63,12 +68,23 @@ type CssRule = {
   declarations: CssDeclaration[];
 };
 
+type KeyframesBlock = {
+  /** Nome da animação (ex.: `float`). */
+  name: string;
+  /** Onde o @keyframes vive: `topo do CSS` ou o rótulo da media query. */
+  scope: string;
+  /** Blocos de keyframe como regras: seletor é `0%,100%`, `50%`, `from` etc. */
+  rules: CssRule[];
+};
+
 type MediaBlock = {
   /** Condições entre parênteses, normalizadas (ex.: `max-width:640px`). */
   conditions: string[];
   /** Texto entre as condições, normalizado (esperado: só `and`). */
   joiners: string[];
   rules: CssRule[];
+  /** @keyframes aninhados nesta media query. */
+  keyframes: KeyframesBlock[];
 };
 
 function normalizeWhitespace(text: string): string {
@@ -196,6 +212,29 @@ function parseDeclarations(body: string): CssDeclaration[] {
   return declarations;
 }
 
+function mediaLabel(conditions: string[]): string {
+  return conditions.length > 0
+    ? `@media ${conditions.map((condition) => `(${condition})`).join(' and ')}`
+    : '@media';
+}
+
+function isKeyframes(prelude: string): boolean {
+  return /^@(-[a-z]+-)?keyframes\b/i.test(prelude);
+}
+
+function parseKeyframes(prelude: string, body: string, scope: string): KeyframesBlock {
+  const name = normalizeWhitespace(prelude.replace(/^@(-[a-z]+-)?keyframes\b/i, ''));
+  const rules: CssRule[] = [];
+  for (const block of splitBlocks(body)) {
+    if (block.prelude.startsWith('@')) continue;
+    rules.push({
+      selector: normalizeSelector(block.prelude),
+      declarations: parseDeclarations(block.body)
+    });
+  }
+  return { name, scope, rules };
+}
+
 function parseMedia(prelude: string, body: string): MediaBlock {
   const query = prelude.replace(/^@media\b/i, '').trim();
   const conditions: string[] = [];
@@ -219,18 +258,28 @@ function parseMedia(prelude: string, body: string): MediaBlock {
   }
 
   const rules: CssRule[] = [];
+  const keyframes: KeyframesBlock[] = [];
   for (const block of splitBlocks(body)) {
-    // At-rules aninhadas (ex.: @keyframes) não são regras de estilo.
-    if (block.prelude.startsWith('@')) continue;
-    rules.push({
-      selector: normalizeSelector(block.prelude),
-      declarations: parseDeclarations(block.body)
-    });
+    if (isKeyframes(block.prelude)) {
+      // @keyframes aninhado entra na guarda de duplicata, com o
+      // escopo da media query que o contém.
+      keyframes.push(parseKeyframes(block.prelude, block.body, mediaLabel(conditions)));
+    } else if (!block.prelude.startsWith('@')) {
+      rules.push({
+        selector: normalizeSelector(block.prelude),
+        declarations: parseDeclarations(block.body)
+      });
+    }
+    // Outras at-rules aninhadas seguem fora da análise.
   }
-  return { conditions, joiners, rules };
+  return { conditions, joiners, rules, keyframes };
 }
 
-function parseStyle(): { topLevelRules: CssRule[]; mediaBlocks: MediaBlock[] } {
+function parseStyle(): {
+  topLevelRules: CssRule[];
+  mediaBlocks: MediaBlock[];
+  keyframeBlocks: KeyframesBlock[];
+} {
   const source = readFileSync(componentPath, 'utf8');
   const styleMatch = source.match(/<style[^>]*>([\s\S]*?)<\/style>/);
   if (!styleMatch) throw new Error('FirstUseGuide.svelte sem bloco <style>');
@@ -238,9 +287,12 @@ function parseStyle(): { topLevelRules: CssRule[]; mediaBlocks: MediaBlock[] } {
 
   const topLevelRules: CssRule[] = [];
   const mediaBlocks: MediaBlock[] = [];
+  const topLevelKeyframes: KeyframesBlock[] = [];
   for (const block of splitBlocks(css)) {
     if (/^@media\b/i.test(block.prelude)) {
       mediaBlocks.push(parseMedia(block.prelude, block.body));
+    } else if (isKeyframes(block.prelude)) {
+      topLevelKeyframes.push(parseKeyframes(block.prelude, block.body, 'topo do CSS'));
     } else if (!block.prelude.startsWith('@')) {
       topLevelRules.push({
         selector: normalizeSelector(block.prelude),
@@ -248,10 +300,17 @@ function parseStyle(): { topLevelRules: CssRule[]; mediaBlocks: MediaBlock[] } {
       });
     }
   }
-  return { topLevelRules, mediaBlocks };
+  return {
+    topLevelRules,
+    mediaBlocks,
+    keyframeBlocks: [
+      ...topLevelKeyframes,
+      ...mediaBlocks.flatMap((block) => block.keyframes)
+    ]
+  };
 }
 
-const { topLevelRules, mediaBlocks } = parseStyle();
+const { topLevelRules, mediaBlocks, keyframeBlocks } = parseStyle();
 
 const WIDTH_LIMIT = 'max-width:640px';
 const HEIGHT_LIMIT = 'max-height:760px';
@@ -376,10 +435,12 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
   it('nenhuma regra do primeiro uso repete a mesma propriedade', () => {
     // Duplicata dentro da mesma regra não pode colapsar: a lista
     // ordenada preserva as duas. Vale para todo o CSS analisado —
-    // topo e todas as media queries, incluindo o bloco compacto
-    // (onde a completude acima também falha) — e mesmo se o valor
-    // final for o guardado. Sem allowlist: hoje não há duplicata
-    // legítima intencional (fallback) em nenhuma regra analisada.
+    // topo, todas as media queries (incluindo o bloco compacto,
+    // onde a completude acima também falha) e os blocos de
+    // @keyframes, no topo ou aninhados em media query — e mesmo se
+    // o valor final for o guardado. Sem allowlist: hoje não há
+    // duplicata legítima intencional (fallback) em nenhuma regra
+    // ou bloco de keyframe analisado.
     const repeatedIn = (scope: string, rules: CssRule[]): string[] =>
       rules.flatMap((rule) => {
         const seen = new Set<string>();
@@ -393,15 +454,23 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
 
     expect(topLevelRules.length).toBeGreaterThan(0);
     expect(mediaBlocks.length).toBeGreaterThan(0);
+
+    // Sanidade anti-vazio dos keyframes: o @keyframes real do
+    // componente precisa ter sido encontrado e analisado, senão a
+    // guarda abaixo passaria por não enxergar nada.
+    expect(keyframeBlocks.length).toBeGreaterThan(0);
+    expect(keyframeBlocks.map((block) => block.name)).toContain('float');
+    const float = keyframeBlocks.find((block) => block.name === 'float');
+    expect(float?.rules.length).toBeGreaterThan(0);
+    expect(
+      float?.rules.reduce((total, rule) => total + rule.declarations.length, 0)
+    ).toBeGreaterThan(0);
+
     const duplicates = [
       ...repeatedIn('topo do CSS', topLevelRules),
-      ...mediaBlocks.flatMap((block) =>
-        repeatedIn(
-          block.conditions.length > 0
-            ? `@media ${block.conditions.map((condition) => `(${condition})`).join(' and ')}`
-            : '@media',
-          block.rules
-        )
+      ...mediaBlocks.flatMap((block) => repeatedIn(mediaLabel(block.conditions), block.rules)),
+      ...keyframeBlocks.flatMap((block) =>
+        repeatedIn(`${block.scope} @keyframes ${block.name}`, block.rules)
       )
     ];
     expect(duplicates).toEqual([]);

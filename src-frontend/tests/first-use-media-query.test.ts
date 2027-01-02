@@ -36,9 +36,26 @@ import { describe, expect, it } from 'vitest';
 // (no topo ou aninhado em media query, menor M1 da auditoria da
 // PR #261): repetir a mesma propriedade no mesmo bloco de keyframe
 // (ex.: dois `transform` em `0%,100%`) falha nomeando escopo, nome
-// do keyframes, seletor do bloco e propriedade. Outras at-rules
-// aninhadas que não sejam @media nem @keyframes seguem fora desta
-// análise estrutural.
+// do keyframes, seletor do bloco e propriedade.
+//
+// At-rule com bloco fora dos níveis analisados não é mais pulada
+// em silêncio (menor M1 da auditoria da PR #262): qualquer bloco
+// cujo prelúdio comece com `@` e não seja @media no topo nem
+// @keyframes no topo ou aninhado em media query — ex.: @supports,
+// @font-face, @layer, @container, @media dentro de @media ou
+// @media/@keyframes dentro de @keyframes — faz o teste falhar
+// nomeando o escopo e o prelúdio, para a cobertura não encolher
+// sem ninguém ver. Não há allowlist: hoje o CSS real só tem
+// @media e @keyframes (conferido), então at-rule nova exige
+// decisão consciente de estender a análise, não um passe livre.
+//
+// Limites honestos da guarda de at-rules: ela cobre os níveis
+// estruturais que o parser enxerga (topo do CSS, corpo de cada
+// @media e contêiner de cada @keyframes). At-rule sem bloco,
+// terminada em `;` (ex.: @import), e at-rule aninhada dentro do
+// corpo de declarações de uma regra comum ou de um bloco de
+// keyframe seguem fora da análise — se uma dessas formas entrar,
+// esta lista de limites precisa ser revista no mesmo PR.
 //
 // Limites honestos (menores M2/M3/M4 da auditoria da #255, mantidos):
 // o vazamento só é detectado na forma exata seletor+propriedade+
@@ -68,6 +85,13 @@ type CssRule = {
   declarations: CssDeclaration[];
 };
 
+type UnknownAtRule = {
+  /** Onde ela apareceu: `topo do CSS`, o rótulo da media ou `... @keyframes <nome>`. */
+  scope: string;
+  /** Prelúdio normalizado, como escrito (ex.: `@supports (display: grid)`). */
+  prelude: string;
+};
+
 type KeyframesBlock = {
   /** Nome da animação (ex.: `float`). */
   name: string;
@@ -75,6 +99,8 @@ type KeyframesBlock = {
   scope: string;
   /** Blocos de keyframe como regras: seletor é `0%,100%`, `50%`, `from` etc. */
   rules: CssRule[];
+  /** Blocos com prelúdio `@...` dentro do contêiner (não analisados). */
+  unknownAtRules: UnknownAtRule[];
 };
 
 type MediaBlock = {
@@ -85,6 +111,8 @@ type MediaBlock = {
   rules: CssRule[];
   /** @keyframes aninhados nesta media query. */
   keyframes: KeyframesBlock[];
+  /** Blocos com prelúdio `@...` que não são @keyframes (não analisados). */
+  unknownAtRules: UnknownAtRule[];
 };
 
 function normalizeWhitespace(text: string): string {
@@ -225,14 +253,23 @@ function isKeyframes(prelude: string): boolean {
 function parseKeyframes(prelude: string, body: string, scope: string): KeyframesBlock {
   const name = normalizeWhitespace(prelude.replace(/^@(-[a-z]+-)?keyframes\b/i, ''));
   const rules: CssRule[] = [];
+  const unknownAtRules: UnknownAtRule[] = [];
   for (const block of splitBlocks(body)) {
-    if (block.prelude.startsWith('@')) continue;
+    if (block.prelude.startsWith('@')) {
+      // At-rule dentro de @keyframes não é analisada: registra para
+      // o teste falhar nomeando escopo e prelúdio, sem pular calado.
+      unknownAtRules.push({
+        scope: `${scope} @keyframes ${name}`,
+        prelude: block.prelude
+      });
+      continue;
+    }
     rules.push({
       selector: normalizeSelector(block.prelude),
       declarations: parseDeclarations(block.body)
     });
   }
-  return { name, scope, rules };
+  return { name, scope, rules, unknownAtRules };
 }
 
 function parseMedia(prelude: string, body: string): MediaBlock {
@@ -259,26 +296,32 @@ function parseMedia(prelude: string, body: string): MediaBlock {
 
   const rules: CssRule[] = [];
   const keyframes: KeyframesBlock[] = [];
+  const unknownAtRules: UnknownAtRule[] = [];
   for (const block of splitBlocks(body)) {
     if (isKeyframes(block.prelude)) {
       // @keyframes aninhado entra na guarda de duplicata, com o
       // escopo da media query que o contém.
       keyframes.push(parseKeyframes(block.prelude, block.body, mediaLabel(conditions)));
-    } else if (!block.prelude.startsWith('@')) {
+    } else if (block.prelude.startsWith('@')) {
+      // At-rule aninhada que não é @keyframes (inclusive @media
+      // dentro de @media) não é analisada: registra para o teste
+      // falhar nomeando escopo e prelúdio, sem pular calado.
+      unknownAtRules.push({ scope: mediaLabel(conditions), prelude: block.prelude });
+    } else {
       rules.push({
         selector: normalizeSelector(block.prelude),
         declarations: parseDeclarations(block.body)
       });
     }
-    // Outras at-rules aninhadas seguem fora da análise.
   }
-  return { conditions, joiners, rules, keyframes };
+  return { conditions, joiners, rules, keyframes, unknownAtRules };
 }
 
 function parseStyle(): {
   topLevelRules: CssRule[];
   mediaBlocks: MediaBlock[];
   keyframeBlocks: KeyframesBlock[];
+  unknownAtRules: UnknownAtRule[];
 } {
   const source = readFileSync(componentPath, 'utf8');
   const styleMatch = source.match(/<style[^>]*>([\s\S]*?)<\/style>/);
@@ -288,29 +331,41 @@ function parseStyle(): {
   const topLevelRules: CssRule[] = [];
   const mediaBlocks: MediaBlock[] = [];
   const topLevelKeyframes: KeyframesBlock[] = [];
+  const topLevelUnknownAtRules: UnknownAtRule[] = [];
   for (const block of splitBlocks(css)) {
     if (/^@media\b/i.test(block.prelude)) {
       mediaBlocks.push(parseMedia(block.prelude, block.body));
     } else if (isKeyframes(block.prelude)) {
       topLevelKeyframes.push(parseKeyframes(block.prelude, block.body, 'topo do CSS'));
-    } else if (!block.prelude.startsWith('@')) {
+    } else if (block.prelude.startsWith('@')) {
+      // At-rule de topo que não é @media nem @keyframes não é
+      // analisada: registra para o teste falhar nomeando o
+      // prelúdio, sem pular calado.
+      topLevelUnknownAtRules.push({ scope: 'topo do CSS', prelude: block.prelude });
+    } else {
       topLevelRules.push({
         selector: normalizeSelector(block.prelude),
         declarations: parseDeclarations(block.body)
       });
     }
   }
+  const keyframeBlocks = [
+    ...topLevelKeyframes,
+    ...mediaBlocks.flatMap((block) => block.keyframes)
+  ];
   return {
     topLevelRules,
     mediaBlocks,
-    keyframeBlocks: [
-      ...topLevelKeyframes,
-      ...mediaBlocks.flatMap((block) => block.keyframes)
+    keyframeBlocks,
+    unknownAtRules: [
+      ...topLevelUnknownAtRules,
+      ...mediaBlocks.flatMap((block) => block.unknownAtRules),
+      ...keyframeBlocks.flatMap((block) => block.unknownAtRules)
     ]
   };
 }
 
-const { topLevelRules, mediaBlocks, keyframeBlocks } = parseStyle();
+const { topLevelRules, mediaBlocks, keyframeBlocks, unknownAtRules } = parseStyle();
 
 const WIDTH_LIMIT = 'max-width:640px';
 const HEIGHT_LIMIT = 'max-height:760px';
@@ -474,6 +529,24 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
       )
     ];
     expect(duplicates).toEqual([]);
+  });
+
+  it('nenhuma at-rule com bloco fora da análise é ignorada em silêncio', () => {
+    // Sanidade anti-vazio: o parser precisa ter enxergado o CSS
+    // real (regras de topo, media queries e o @keyframes float),
+    // senão a lista vazia abaixo passaria por não enxergar nada.
+    expect(topLevelRules.length).toBeGreaterThan(0);
+    expect(mediaBlocks.length).toBeGreaterThan(0);
+    expect(keyframeBlocks.map((block) => block.name)).toContain('float');
+
+    // Sem allowlist: at-rule nova com bloco (ex.: @supports no
+    // topo, @container dentro de media, @media dentro de
+    // @keyframes) falha nomeando escopo e prelúdio, e exige
+    // estender a análise de propósito em vez de encolher a
+    // cobertura em silêncio.
+    expect(
+      unknownAtRules.map((atRule) => `${atRule.scope}: ${atRule.prelude}`)
+    ).toEqual([]);
   });
 
   it('nenhuma regra de compactação vaza para fora da media query', () => {

@@ -104,6 +104,20 @@ pub type Result<T> = std::result::Result<T, TinaError>;
 /// outra instalação (issue #9).
 pub const IPC_NOT_FOUND_MESSAGE: &str = "O registro solicitado não foi encontrado.";
 
+/// Forma segura de IPC de um erro, com a classificação de como ela
+/// foi obtida: `genericized` diz se o texto original foi substituído
+/// pela mensagem genérica da área (erro interno ou domínio
+/// contaminado), em vez de atravessar como domínio limpo ou virar
+/// uma orientação conhecida e segura. Quem combina mensagens (ex.:
+/// o backup, ao juntar erro principal e falha de limpeza do
+/// staging) usa essa classificação em vez de comparar o texto
+/// genérico, que pode mudar sem quebrar a combinação.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IpcMessage {
+    pub(crate) text: String,
+    pub(crate) genericized: bool,
+}
+
 impl TinaError {
     /// Mensagem segura para atravessar a fronteira IPC (Tauri → frontend).
     ///
@@ -132,10 +146,25 @@ impl TinaError {
     /// configuração fora da orientação conhecida do endpoint NVIDIA,
     /// vira a mensagem genérica da área.
     pub fn ipc_message(&self, operation: &str) -> String {
-        let generic =
-            || format!("Não foi possível concluir a operação de {operation}. Tente novamente.");
+        self.ipc_message_classified(operation).text
+    }
+
+    /// A mesma forma segura de [`Self::ipc_message`], expondo se ela
+    /// é a mensagem genérica da área (`genericized`) ou o texto de
+    /// domínio limpo / uma orientação conhecida. É a única fonte da
+    /// classificação: nenhum chamador precisa conhecer nem comparar
+    /// o texto genérico.
+    pub(crate) fn ipc_message_classified(&self, operation: &str) -> IpcMessage {
+        let generic = || IpcMessage {
+            text: format!("Não foi possível concluir a operação de {operation}. Tente novamente."),
+            genericized: true,
+        };
+        let safe = |text: String| IpcMessage {
+            text,
+            genericized: false,
+        };
         match self {
-            TinaError::Database(sqlx::Error::RowNotFound) => IPC_NOT_FOUND_MESSAGE.to_string(),
+            TinaError::Database(sqlx::Error::RowNotFound) => safe(IPC_NOT_FOUND_MESSAGE.to_string()),
             // M2 (#169): funcionário duplicado no mesmo cargo bate
             // antes no trigger de identidade (migration 024), cuja
             // mensagem estática é conhecida; a matrícula é sempre
@@ -144,8 +173,10 @@ impl TinaError {
             TinaError::Database(sqlx::Error::Database(db))
                 if operation == "funcionários" && db.message() == "employee identity conflict" =>
             {
-                "Já existe um funcionário com esse nome neste cargo. Use outro nome e tente novamente."
-                    .to_string()
+                safe(
+                    "Já existe um funcionário com esse nome neste cargo. Use outro nome e tente novamente."
+                        .to_string(),
+                )
             }
             // M2 (#169): código/nome duplicado nas áreas organizacionais
             // ganha mensagem de domínio específica, sem expor tabela,
@@ -163,20 +194,28 @@ impl TinaError {
                         "empresas" | "departamentos" | "cargos" | "funcionários"
                     ) =>
             {
-                unique_violation_message(db.as_ref(), operation, &generic)
+                unique_violation_message(db.as_ref(), operation)
+                    .map(safe)
+                    .unwrap_or_else(generic)
             }
             // Mensagem estática e segura, idêntica à que o
             // `Other` equivalente expunha: atravessa como está,
             // sem detalhe interno para sanitizar.
-            TinaError::GenerationBusy | TinaError::GenerationCancelled => self.to_string(),
-            TinaError::Inference(message) => inference_ipc_message(message).unwrap_or_else(generic),
-            TinaError::ToolError(message) => tool_ipc_message(message).unwrap_or_else(generic),
+            TinaError::GenerationBusy | TinaError::GenerationCancelled => safe(self.to_string()),
+            TinaError::Inference(message) => {
+                inference_ipc_message(message).map(safe).unwrap_or_else(generic)
+            }
+            TinaError::ToolError(message) => {
+                tool_ipc_message(message).map(safe).unwrap_or_else(generic)
+            }
             // Única orientação de configuração conhecida e segura do
             // caminho de inferência: o endpoint fora do autorizado
             // não expõe a URL configurada, só a ação de corrigir.
             TinaError::Config(message) if message.trim() == "endpoint NVIDIA não autorizado" => {
-                "O endpoint NVIDIA configurado não é autorizado. Verifique a configuração."
-                    .to_string()
+                safe(
+                    "O endpoint NVIDIA configurado não é autorizado. Verifique a configuração."
+                        .to_string(),
+                )
             }
             TinaError::Database(_)
             | TinaError::Migration(_)
@@ -193,11 +232,11 @@ impl TinaError {
                 // pelo código (`NVIDIA HTTP 401`); a orientação é a
                 // mesma classificação da inferência, sem corpo cru.
                 if let Some(guidance) = nvidia_http_message(message.trim()) {
-                    guidance
+                    safe(guidance)
                 } else if contains_internal_detail(message) {
                     generic()
                 } else {
-                    message.clone()
+                    safe(message.clone())
                 }
             }
             TinaError::Auth(_)
@@ -209,7 +248,7 @@ impl TinaError {
                 if contains_internal_detail(&message) {
                     generic()
                 } else {
-                    message
+                    safe(message)
                 }
             }
         }
@@ -497,11 +536,12 @@ fn plan_state_label(state: &str) -> Option<&'static str> {
 /// - qualquer outra unicidade (invariante interna da transação, como
 ///   auditoria ou histórico): mensagem genérica, sem rotular como
 ///   duplicidade do usuário.
+/// `None` é a mensagem genérica da área (quem chama a monta e marca
+/// a classificação); `Some` é a orientação de domínio específica.
 fn unique_violation_message(
     db: &dyn sqlx::error::DatabaseError,
     operation: &str,
-    generic: &dyn Fn() -> String,
-) -> String {
+) -> Option<String> {
     let detail = format!("{} {}", db.constraint().unwrap_or_default(), db.message()).to_lowercase();
     // O SQLite nomeia as colunas do índice parcial, não o índice:
     // a organização pessoal duplicada viola só `installation_id`,
@@ -514,8 +554,10 @@ fn unique_violation_message(
             || (detail.contains("companies.installation_id")
                 && !detail.contains("companies.name")))
     {
-        "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
-            .to_string()
+        Some(
+            "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
+                .to_string(),
+        )
     } else if let Some(message) = match operation {
         // A coluna precisa casar com a área da operação: unicidade
         // de outra entidade dentro da mesma transação é invariante
@@ -534,9 +576,9 @@ fn unique_violation_message(
         ),
         _ => None,
     } {
-        message.to_string()
+        Some(message.to_string())
     } else {
-        generic()
+        None
     }
 }
 
@@ -851,15 +893,17 @@ mod tests {
             message: "UNIQUE constraint failed: companies.installation_id, companies.name",
         };
         assert_eq!(
-            unique_violation_message(&pessoal_e_nome, "empresas", &|| "genérica".to_string()),
-            "Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial."
+            unique_violation_message(&pessoal_e_nome, "empresas").as_deref(),
+            Some("Já existe uma organização pessoal nesta instalação. Use a existente ou crie uma organização empresarial.")
         );
         for area in ["departamentos", "cargos", "funcionários"] {
-            let msg =
-                unique_violation_message(&pessoal_e_nome, area, &|| format!("genérica de {area}"));
-            assert_eq!(msg, format!("genérica de {area}"), "{area}");
-            assert!(!msg.contains("idx_companies_one_personal"), "{area}");
-            assert!(!msg.contains("companies"), "{area}");
+            // Fora de empresas, sem coluna da área casando, é a
+            // genérica (`None`): nenhum detalhe da constraint sai.
+            assert_eq!(
+                unique_violation_message(&pessoal_e_nome, area),
+                None,
+                "{area}"
+            );
         }
 
         // Fora de empresas, a específica da área continua valendo
@@ -869,10 +913,51 @@ mod tests {
             message: "UNIQUE constraint failed: departments.code",
         };
         assert_eq!(
-            unique_violation_message(&pessoal_e_codigo, "departamentos", &|| {
-                "genérica".to_string()
-            }),
-            "Já existe um departamento com esse código nesta empresa. Use outro código e tente novamente."
+            unique_violation_message(&pessoal_e_codigo, "departamentos").as_deref(),
+            Some("Já existe um departamento com esse código nesta empresa. Use outro código e tente novamente.")
         );
+    }
+    /// Menor m1 da auditoria da #252: a classificação expõe se a
+    /// forma segura é a genérica, sem ninguém comparar texto.
+    /// Domínio limpo e orientação conhecida não genericizam;
+    /// interno e domínio contaminado, sim. A forma segura é
+    /// exatamente a de `ipc_message` nos dois casos.
+    #[test]
+    fn ipc_message_classified_expoe_se_genericizou() {
+        let casos: Vec<(TinaError, bool)> = vec![
+            (TinaError::Validation("nome inválido".into()), false),
+            (
+                TinaError::Validation("falha em /home/usuario/tina.db".into()),
+                true,
+            ),
+            (TinaError::Other("Funcionário não encontrado".into()), false),
+            // Orientação conhecida: não é genérica nem o texto cru.
+            (TinaError::Other("NVIDIA HTTP 401".into()), false),
+            (TinaError::Other("segredo em /home/usuario".into()), true),
+            (
+                TinaError::Io(std::io::Error::other("falha em /home/usuario")),
+                true,
+            ),
+            (
+                TinaError::Inference("configure a chave NVIDIA".into()),
+                false,
+            ),
+            (TinaError::Inference("corpo cru do provedor".into()), true),
+            (TinaError::Database(sqlx::Error::RowNotFound), false),
+            (TinaError::GenerationBusy, false),
+        ];
+        for (erro, genericized) in casos {
+            let classified = erro.ipc_message_classified("backup");
+            assert_eq!(classified.genericized, genericized, "{erro}");
+            assert_eq!(classified.text, erro.ipc_message("backup"), "{erro}");
+        }
+        let orientacao =
+            TinaError::Other("NVIDIA HTTP 401".into()).ipc_message_classified("backup");
+        assert!(
+            orientacao.text.contains("recusou a chave"),
+            "{}",
+            orientacao.text
+        );
+        assert!(!orientacao.text.contains("HTTP 401"), "{}", orientacao.text);
     }
 }

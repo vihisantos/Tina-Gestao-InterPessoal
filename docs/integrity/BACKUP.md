@@ -157,9 +157,12 @@ com erros humanizados sem detalhe interno:
   dois aparecem juntos — cada lado entra só pela forma segura de IPC
   (domínio limpo como está, orientação conhecida pela orientação,
   interno ou contaminado pela falha genérica do backup) e o nome do
-  resíduo, só o nome base sem caminho nem extensão, aparece junto
-  mesmo quando o texto de um dos lados é substituído, inclusive se
-  a própria falha de limpeza for interna ou contaminada.
+  resíduo, só o nome base sem caminho nem extensão e só no formato
+  gerado pelo staging (`.tina-backup-snapshot-<uuid>` ou
+  `.tina-backup-validate-<uuid>`; nome fora desse formato não é
+  exibido), aparece junto mesmo quando o texto de um dos lados é
+  substituído, inclusive se a própria falha de limpeza for interna
+  ou contaminada.
 - A importação pela tela fecha o banco e exige reinício; se o proprietário
   não reiniciar, o app fica sem banco até fechar e reabrir.
 - `installations.root_path` dentro do banco mantém o caminho da máquina de

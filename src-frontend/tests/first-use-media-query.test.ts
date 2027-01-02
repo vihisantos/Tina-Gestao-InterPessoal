@@ -18,9 +18,19 @@ import { describe, expect, it } from 'vitest';
 // jsdom não avalia media query nem layout, então este teste lê o
 // <style> do componente e interpreta a estrutura do CSS (blocos por
 // balanceamento de chaves, comentários removidos, espaços
-// normalizados). Ele guarda a presença e o confinamento das regras,
-// não o resultado visual: geometria e aparência seguem cobertas
-// pelas capturas e testes de fluxo do primeiro uso.
+// normalizados). Ele guarda a presença e o confinamento de TODAS as
+// declarações do bloco compacto (menor M1 da auditoria da PR #255:
+// antes só 17 de 33 eram guardadas), não o resultado visual:
+// geometria e aparência seguem cobertas pelas capturas e testes de
+// fluxo do primeiro uso.
+//
+// Limites honestos (menores M2/M3/M4 da auditoria da #255, mantidos):
+// o vazamento só é detectado na forma exata seletor+propriedade+
+// valor; o parser é estrutural, sem modelar cascata nem
+// especificidade entre regras; e valores equivalentes escritos de
+// outro jeito (ex.: `.55rem` vs `0.55rem`, `!important`) quebram o
+// teste por desenho — mudar tamanho de propósito exige atualizar
+// esta lista no mesmo PR, com evidência visual nova.
 
 const componentPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -242,28 +252,49 @@ function compactBlocks(): MediaBlock[] {
 }
 
 /**
- * Regras essenciais da compactação (cabeçalho, espaçamentos e barra).
- * Se uma sair da media query ou mudar de valor, este teste falha e a
- * mudança precisa ser consciente, com evidência visual nova.
+ * Todas as declarações do bloco compacto, na ordem em que aparecem
+ * em FirstUseGuide.svelte (33 no total). Nenhuma delas existe fora
+ * do bloco na forma exata seletor+propriedade+valor — conferido
+ * contra o CSS base e as outras media queries; fora do bloco os
+ * mesmos seletores têm valores próprios diferentes. Se uma sair da
+ * media query, mudar de valor ou uma declaração nova entrar no
+ * bloco sem entrar aqui, este teste falha e a mudança precisa ser
+ * consciente, com evidência visual nova.
  */
-const ESSENTIAL: { selector: string; property: string; value: string }[] = [
+const COMPACT_DECLARATIONS: { selector: string; property: string; value: string }[] = [
   { selector: '.panel', property: 'gap', value: '0.55rem' },
   { selector: '.panel', property: 'padding', value: '0.7rem 0.9rem 0.6rem' },
   { selector: 'header', property: 'gap', value: '0.3rem' },
   { selector: '.mascot', property: 'width', value: '2.4rem' },
   { selector: '.mascot', property: 'height', value: '2.4rem' },
   { selector: 'h1', property: 'font-size', value: '1.12rem' },
+  { selector: 'h1', property: 'line-height', value: '1.25' },
   { selector: '.intro', property: 'font-size', value: '0.86rem' },
   { selector: '.intro', property: 'line-height', value: '1.4' },
   { selector: '.steps', property: 'margin-top', value: '0.25rem' },
+  { selector: '.steps', property: 'gap', value: '0.3rem 0.55rem' },
+  { selector: '.steps li', property: 'gap', value: '0.3rem' },
+  { selector: '.steps li', property: 'font-size', value: '0.78rem' },
+  { selector: '.step-dot', property: 'width', value: '1.15rem' },
+  { selector: '.step-dot', property: 'height', value: '1.15rem' },
+  { selector: '.step-dot', property: 'font-size', value: '0.68rem' },
   { selector: 'section', property: 'gap', value: '0.65rem' },
+  { selector: 'h2', property: 'font-size', value: '1.05rem' },
+  { selector: 'section p', property: 'line-height', value: '1.45' },
+  { selector: 'form', property: 'gap', value: '0.65rem' },
+  { selector: 'fieldset', property: 'padding', value: '0.6rem 0.75rem' },
+  { selector: 'fieldset', property: 'gap', value: '0.45rem 1rem' },
+  { selector: '.field', property: 'gap', value: '0.3rem' },
+  { selector: '.field input,.field textarea', property: 'padding', value: '0.55rem 0.7rem' },
+  { selector: '.recommendation', property: 'padding', value: '0.7rem' },
   { selector: '.actions', property: 'gap', value: '0.4rem' },
   { selector: '.actions', property: 'padding-block', value: '0.5rem 0.15rem' },
   { selector: '.primary,.secondary,.ghost', property: 'padding', value: '0.55rem 1rem' },
   { selector: '.main-actions::before', property: 'height', value: '1.75rem' },
   { selector: '.main-actions::after', property: 'padding', value: '0.18rem 0.6rem' },
   { selector: '.main-actions::after', property: 'font-size', value: '0.74rem' },
-  { selector: 'footer', property: 'padding-top', value: '0.35rem' }
+  { selector: 'footer', property: 'padding-top', value: '0.35rem' },
+  { selector: '.ghost.small', property: 'padding', value: '0.25rem 0.5rem' }
 ];
 
 function hasDeclaration(
@@ -295,15 +326,30 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
     }
   });
 
-  it('as regras essenciais de compactação estão dentro da media query', () => {
+  it('todas as declarações de compactação estão dentro da media query', () => {
     const [compact] = compactBlocks();
     expect(compact, 'media query (max-width: 640px) and (max-height: 760px)').toBeDefined();
-    for (const { selector, property, value } of ESSENTIAL) {
+    for (const { selector, property, value } of COMPACT_DECLARATIONS) {
       expect(
         hasDeclaration(compact.rules, selector, property, value),
         `${selector} { ${property}: ${value} } dentro da media query estreita+baixa`
       ).toBe(true);
     }
+
+    // Completude: o bloco não pode ter declaração fora da lista
+    // acima (nem a lista pode guardar declaração que saiu do bloco).
+    // Declaração nova no bloco exige entrar na lista no mesmo PR.
+    const inBlock = compact.rules
+      .flatMap((rule) =>
+        [...rule.declarations].map(
+          ([property, value]) => `${rule.selector} { ${property}: ${value} }`
+        )
+      )
+      .sort();
+    const guarded = COMPACT_DECLARATIONS.map(
+      ({ selector, property, value }) => `${selector} { ${property}: ${value} }`
+    ).sort();
+    expect(inBlock).toEqual(guarded);
   });
 
   it('nenhuma regra de compactação vaza para fora da media query', () => {
@@ -312,7 +358,7 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
       ...topLevelRules,
       ...mediaBlocks.filter((block) => block !== compact).flatMap((block) => block.rules)
     ];
-    for (const { selector, property, value } of ESSENTIAL) {
+    for (const { selector, property, value } of COMPACT_DECLARATIONS) {
       expect(
         hasDeclaration(outsideRules, selector, property, value),
         `${selector} { ${property}: ${value} } fora da media query vazaria para desktop/janela alta`

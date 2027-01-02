@@ -38,24 +38,40 @@ import { describe, expect, it } from 'vitest';
 // (ex.: dois `transform` em `0%,100%`) falha nomeando escopo, nome
 // do keyframes, seletor do bloco e propriedade.
 //
-// At-rule com bloco fora dos níveis analisados não é mais pulada
-// em silêncio (menor M1 da auditoria da PR #262): qualquer bloco
+// At-rule fora dos níveis analisados não é pulada em silêncio
+// (menor M1 das auditorias das PRs #262 e #264): qualquer bloco
 // cujo prelúdio comece com `@` e não seja @media no topo nem
 // @keyframes no topo ou aninhado em media query — ex.: @supports,
 // @font-face, @layer, @container, @media dentro de @media ou
 // @media/@keyframes dentro de @keyframes — faz o teste falhar
 // nomeando o escopo e o prelúdio, para a cobertura não encolher
-// sem ninguém ver. Não há allowlist: hoje o CSS real só tem
-// @media e @keyframes (conferido), então at-rule nova exige
-// decisão consciente de estender a análise, não um passe livre.
-//
-// Limites honestos da guarda de at-rules: ela cobre os níveis
-// estruturais que o parser enxerga (topo do CSS, corpo de cada
-// @media e contêiner de cada @keyframes). At-rule sem bloco,
-// terminada em `;` (ex.: @import), e at-rule aninhada dentro do
+// sem ninguém ver. O mesmo vale para at-rule sem bloco terminada
+// em `;` (ex.: @import no topo, dentro de @media ou dentro do
+// contêiner de @keyframes) e para at-rule aninhada dentro do
 // corpo de declarações de uma regra comum ou de um bloco de
-// keyframe seguem fora da análise — se uma dessas formas entrar,
-// esta lista de limites precisa ser revista no mesmo PR.
+// keyframe, com bloco, terminada em `;` ou no fim do corpo sem
+// `;` — nesses casos o escopo nomeia também o seletor da regra
+// ou do bloco de keyframe que a contém. Construto sem `@` que o
+// parser também não analisa nesses lugares (declaração solta
+// terminada em `;` em nível estrutural, regra aninhada sem `@`
+// no corpo de declarações, trecho do corpo que não é declaração)
+// falha do mesmo jeito, para o scanner não criar um silêncio
+// novo ao separar esses trechos das declarações analisadas.
+// Não há allowlist: hoje o CSS real só tem @media e @keyframes
+// (conferido), então at-rule nova exige decisão consciente de
+// estender a análise, não um passe livre.
+//
+// Limites honestos da guarda de at-rules: dentro de um construto
+// já registrado como não analisado, só o construto externo é
+// nomeado (o teste já falha por ele); `@` dentro de texto entre
+// aspas ou entre parênteses é valor de declaração (ex.:
+// `content: "@media"`, `url(...)`), não at-rule, e não conta; o
+// valor de uma custom property (`--x: ...`, inclusive com bloco
+// `{...}` no valor) é fluxo de tokens e não é analisado como
+// regra; e at-rule sem bloco e sem `;` no fim de um nível
+// estrutural faz o parser lançar erro nomeando o prelúdio, em
+// vez de passar. O parser segue estrutural: ele não valida a
+// semântica do CSS além de separar e nomear esses construtos.
 //
 // Limites honestos (menores M2/M3/M4 da auditoria da #255, mantidos):
 // o vazamento só é detectado na forma exata seletor+propriedade+
@@ -85,8 +101,12 @@ type CssRule = {
   declarations: CssDeclaration[];
 };
 
-type UnknownAtRule = {
-  /** Onde ela apareceu: `topo do CSS`, o rótulo da media ou `... @keyframes <nome>`. */
+type UnanalyzedConstruct = {
+  /**
+   * Onde ele apareceu: `topo do CSS`, o rótulo da media,
+   * `... @keyframes <nome>` e, dentro de corpo de declarações,
+   * o seletor da regra ou do bloco de keyframe que o contém.
+   */
   scope: string;
   /** Prelúdio normalizado, como escrito (ex.: `@supports (display: grid)`). */
   prelude: string;
@@ -99,8 +119,8 @@ type KeyframesBlock = {
   scope: string;
   /** Blocos de keyframe como regras: seletor é `0%,100%`, `50%`, `from` etc. */
   rules: CssRule[];
-  /** Blocos com prelúdio `@...` dentro do contêiner (não analisados). */
-  unknownAtRules: UnknownAtRule[];
+  /** Construtos não analisados no contêiner ou nos corpos dos blocos. */
+  unanalyzed: UnanalyzedConstruct[];
 };
 
 type MediaBlock = {
@@ -111,8 +131,8 @@ type MediaBlock = {
   rules: CssRule[];
   /** @keyframes aninhados nesta media query. */
   keyframes: KeyframesBlock[];
-  /** Blocos com prelúdio `@...` que não são @keyframes (não analisados). */
-  unknownAtRules: UnknownAtRule[];
+  /** Construtos não analisados na media ou nos corpos das regras. */
+  unanalyzed: UnanalyzedConstruct[];
 };
 
 function normalizeWhitespace(text: string): string {
@@ -158,39 +178,77 @@ function stripComments(css: string): string {
   return out;
 }
 
+type CssChunk =
+  | { kind: 'block'; prelude: string; body: string }
+  | { kind: 'statement'; prelude: string };
+
 /**
- * Divide um trecho de CSS em blocos de primeiro nível
- * (`prelúdio { corpo }`), respeitando chaves aninhadas e aspas.
+ * Divide um trecho de CSS em construtos de primeiro nível:
+ * blocos (`prelúdio { corpo }`) e declarações soltas terminadas
+ * em `;` sem bloco (ex.: `@import "...";`), respeitando chaves
+ * aninhadas, aspas, escapes e parênteses/colchetes (um `;` dentro
+ * de `url(...)` ou de texto entre aspas não termina o prelúdio).
+ * Quem chama decide o que fazer com cada construto — nada é
+ * pulado aqui, para at-rule sem bloco não passar em silêncio nem
+ * grudar no prelúdio do bloco seguinte.
  */
-function splitBlocks(css: string): { prelude: string; body: string }[] {
-  const blocks: { prelude: string; body: string }[] = [];
+function splitBlocks(css: string): CssChunk[] {
+  const chunks: CssChunk[] = [];
   let i = 0;
   while (i < css.length) {
-    // Pula espaços e declarações soltas terminadas em `;` (ex.: @import).
+    // Pula espaços e `;` soltos (declaração vazia não é construto).
     while (i < css.length && /[\s;]/.test(css[i])) i += 1;
     if (i >= css.length) break;
 
     let prelude = '';
     let quote: string | null = null;
-    while (i < css.length && css[i] !== '{') {
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let terminator: '{' | ';' | null = null;
+    while (i < css.length) {
       const ch = css[i];
       if (quote) {
+        prelude += ch;
         if (ch === '\\') {
-          prelude += ch + (css[i + 1] ?? '');
+          prelude += css[i + 1] ?? '';
           i += 2;
           continue;
         }
         if (ch === quote) quote = null;
-      } else if (ch === "'" || ch === '"') {
-        quote = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\') {
+        // Escape fora de aspas (ex.: `\;` num seletor): os dois
+        // caracteres fazem parte do prelúdio, sem terminar nada.
+        prelude += ch + (css[i + 1] ?? '');
+        i += 2;
+        continue;
+      }
+      if (ch === "'" || ch === '"') quote = ch;
+      else if (ch === '(') parenDepth += 1;
+      else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+      else if (ch === '[') bracketDepth += 1;
+      else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (parenDepth === 0 && bracketDepth === 0 && (ch === '{' || ch === ';')) {
+        terminator = ch;
+        i += 1;
+        break;
       }
       prelude += ch;
       i += 1;
     }
-    if (i >= css.length) {
+    if (terminator === null) {
+      // Prelúdio sem bloco e sem `;` no fim do trecho (ex.:
+      // `@import "..."` sem `;`): erro nomeando o prelúdio, em
+      // vez de descartar o resto em silêncio.
       throw new Error(`bloco CSS sem corpo: ${normalizeWhitespace(prelude)}`);
     }
-    i += 1; // consome '{'
+    if (terminator === ';') {
+      const statement = normalizeWhitespace(prelude);
+      if (statement) chunks.push({ kind: 'statement', prelude: statement });
+      continue;
+    }
 
     let depth = 1;
     let body = '';
@@ -208,6 +266,11 @@ function splitBlocks(css: string): { prelude: string; body: string }[] {
         i += 1;
         continue;
       }
+      if (ch === '\\') {
+        body += ch + (css[i + 1] ?? '');
+        i += 2;
+        continue;
+      }
       if (ch === "'" || ch === '"') quote = ch;
       else if (ch === '{') depth += 1;
       else if (ch === '}') {
@@ -223,21 +286,152 @@ function splitBlocks(css: string): { prelude: string; body: string }[] {
     if (depth !== 0) {
       throw new Error(`bloco CSS sem fechamento: ${normalizeWhitespace(prelude)}`);
     }
-    blocks.push({ prelude: normalizeWhitespace(prelude), body });
+    chunks.push({ kind: 'block', prelude: normalizeWhitespace(prelude), body });
   }
-  return blocks;
+  return chunks;
 }
 
-function parseDeclarations(body: string): CssDeclaration[] {
+/**
+ * Lê as declarações do corpo de uma regra comum ou de um bloco
+ * de keyframe, separando o que não é declaração analisada:
+ * at-rule aninhada no corpo (com bloco, terminada em `;` ou no
+ * fim do corpo sem `;`), regra aninhada sem `@` e trecho que não
+ * tem forma de declaração voltam em `unanalyzed`, nomeando o
+ * escopo recebido (que inclui o seletor da regra/bloco) e o
+ * prelúdio, para o teste falhar em vez de pular em silêncio.
+ * `;` e `{` dentro de aspas ou parênteses são valor, não
+ * separador; o bloco no valor de uma custom property
+ * (`--x: {...}`) faz parte da declaração e não é analisado.
+ */
+function parseDeclarations(
+  body: string,
+  scope: string
+): { declarations: CssDeclaration[]; unanalyzed: UnanalyzedConstruct[] } {
   const declarations: CssDeclaration[] = [];
-  for (const part of body.split(';')) {
-    const colon = part.indexOf(':');
-    if (colon === -1) continue;
-    const property = part.slice(0, colon).trim().toLowerCase();
-    const value = normalizeValue(part.slice(colon + 1));
-    if (property && value) declarations.push({ property, value });
+  const unanalyzed: UnanalyzedConstruct[] = [];
+
+  const finishSegment = (segment: string): void => {
+    const text = segment.trim();
+    if (!text) return;
+    if (text.startsWith('@')) {
+      // At-rule sem bloco dentro do corpo (ex.: `@import "...";`
+      // ou `@charset "utf-8"` no fim do corpo, sem `;`).
+      unanalyzed.push({ scope, prelude: normalizeWhitespace(text) });
+      return;
+    }
+    const colon = text.indexOf(':');
+    const property = colon === -1 ? '' : text.slice(0, colon).trim().toLowerCase();
+    const value = colon === -1 ? '' : normalizeValue(text.slice(colon + 1));
+    if (!/^(--|-)?[a-z_][\w-]*$/i.test(property) || !value) {
+      // Trecho que não é declaração (sem `:`, propriedade com
+      // espaço ou valor vazio): não some em silêncio.
+      unanalyzed.push({ scope, prelude: normalizeWhitespace(text) });
+      return;
+    }
+    declarations.push({ property, value });
+  };
+
+  let segment = '';
+  let quote: string | null = null;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i];
+    if (quote) {
+      segment += ch;
+      if (ch === '\\') {
+        segment += body[i + 1] ?? '';
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\') {
+      segment += ch + (body[i + 1] ?? '');
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      segment += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === '[') bracketDepth += 1;
+    else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (parenDepth === 0 && bracketDepth === 0 && ch === ';') {
+      finishSegment(segment);
+      segment = '';
+      i += 1;
+      continue;
+    } else if (parenDepth === 0 && bracketDepth === 0 && ch === '{') {
+      // Bloco aninhado dentro do corpo: consome o bloco inteiro
+      // (balanceando chaves e aspas) sem misturar o conteúdo dele
+      // nas declarações da regra que o contém.
+      let depth = 1;
+      let nestedBody = '';
+      let nestedQuote: string | null = null;
+      i += 1;
+      while (i < body.length && depth > 0) {
+        const inner = body[i];
+        if (nestedQuote) {
+          nestedBody += inner;
+          if (inner === '\\') {
+            nestedBody += body[i + 1] ?? '';
+            i += 2;
+            continue;
+          }
+          if (inner === nestedQuote) nestedQuote = null;
+          i += 1;
+          continue;
+        }
+        if (inner === '\\') {
+          nestedBody += inner + (body[i + 1] ?? '');
+          i += 2;
+          continue;
+        }
+        if (inner === "'" || inner === '"') nestedQuote = inner;
+        else if (inner === '{') depth += 1;
+        else if (inner === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            i += 1;
+            break;
+          }
+        }
+        nestedBody += inner;
+        i += 1;
+      }
+      if (depth !== 0) {
+        throw new Error(
+          `bloco aninhado sem fechamento em ${scope}: ${normalizeWhitespace(segment)}`
+        );
+      }
+      if (/^--[\w-]+\s*:/.test(segment.trim())) {
+        // Custom property: o bloco é parte do valor (fluxo de
+        // tokens), a declaração continua até o `;` ou o fim.
+        segment += `{${nestedBody}}`;
+      } else {
+        // At-rule com bloco ou regra aninhada sem `@` dentro do
+        // corpo: registra nomeando escopo e prelúdio.
+        unanalyzed.push({
+          scope,
+          prelude: normalizeWhitespace(segment) || '(bloco sem prelúdio)'
+        });
+        segment = '';
+      }
+      continue;
+    }
+    segment += ch;
+    i += 1;
   }
-  return declarations;
+  finishSegment(segment);
+  return { declarations, unanalyzed };
 }
 
 function mediaLabel(conditions: string[]): string {
@@ -252,24 +446,24 @@ function isKeyframes(prelude: string): boolean {
 
 function parseKeyframes(prelude: string, body: string, scope: string): KeyframesBlock {
   const name = normalizeWhitespace(prelude.replace(/^@(-[a-z]+-)?keyframes\b/i, ''));
+  const containerScope = `${scope} @keyframes ${name}`;
   const rules: CssRule[] = [];
-  const unknownAtRules: UnknownAtRule[] = [];
-  for (const block of splitBlocks(body)) {
-    if (block.prelude.startsWith('@')) {
-      // At-rule dentro de @keyframes não é analisada: registra para
-      // o teste falhar nomeando escopo e prelúdio, sem pular calado.
-      unknownAtRules.push({
-        scope: `${scope} @keyframes ${name}`,
-        prelude: block.prelude
-      });
+  const unanalyzed: UnanalyzedConstruct[] = [];
+  for (const chunk of splitBlocks(body)) {
+    if (chunk.kind === 'statement' || chunk.prelude.startsWith('@')) {
+      // At-rule dentro de @keyframes, com bloco ou sem bloco
+      // terminada em `;` (ex.: @import), não é analisada:
+      // registra para o teste falhar nomeando escopo e prelúdio,
+      // sem pular calado.
+      unanalyzed.push({ scope: containerScope, prelude: chunk.prelude });
       continue;
     }
-    rules.push({
-      selector: normalizeSelector(block.prelude),
-      declarations: parseDeclarations(block.body)
-    });
+    const selector = normalizeSelector(chunk.prelude);
+    const parsed = parseDeclarations(chunk.body, `${containerScope} ${selector}`);
+    rules.push({ selector, declarations: parsed.declarations });
+    unanalyzed.push(...parsed.unanalyzed);
   }
-  return { name, scope, rules, unknownAtRules };
+  return { name, scope, rules, unanalyzed };
 }
 
 function parseMedia(prelude: string, body: string): MediaBlock {
@@ -296,32 +490,33 @@ function parseMedia(prelude: string, body: string): MediaBlock {
 
   const rules: CssRule[] = [];
   const keyframes: KeyframesBlock[] = [];
-  const unknownAtRules: UnknownAtRule[] = [];
-  for (const block of splitBlocks(body)) {
-    if (isKeyframes(block.prelude)) {
+  const unanalyzed: UnanalyzedConstruct[] = [];
+  for (const chunk of splitBlocks(body)) {
+    if (chunk.kind === 'block' && isKeyframes(chunk.prelude)) {
       // @keyframes aninhado entra na guarda de duplicata, com o
       // escopo da media query que o contém.
-      keyframes.push(parseKeyframes(block.prelude, block.body, mediaLabel(conditions)));
-    } else if (block.prelude.startsWith('@')) {
-      // At-rule aninhada que não é @keyframes (inclusive @media
-      // dentro de @media) não é analisada: registra para o teste
+      keyframes.push(parseKeyframes(chunk.prelude, chunk.body, mediaLabel(conditions)));
+    } else if (chunk.kind === 'statement' || chunk.prelude.startsWith('@')) {
+      // At-rule aninhada que não é @keyframes com bloco (inclusive
+      // @media dentro de @media e at-rule sem bloco terminada em
+      // `;`, ex.: @import) não é analisada: registra para o teste
       // falhar nomeando escopo e prelúdio, sem pular calado.
-      unknownAtRules.push({ scope: mediaLabel(conditions), prelude: block.prelude });
+      unanalyzed.push({ scope: mediaLabel(conditions), prelude: chunk.prelude });
     } else {
-      rules.push({
-        selector: normalizeSelector(block.prelude),
-        declarations: parseDeclarations(block.body)
-      });
+      const selector = normalizeSelector(chunk.prelude);
+      const parsed = parseDeclarations(chunk.body, `${mediaLabel(conditions)} ${selector}`);
+      rules.push({ selector, declarations: parsed.declarations });
+      unanalyzed.push(...parsed.unanalyzed);
     }
   }
-  return { conditions, joiners, rules, keyframes, unknownAtRules };
+  return { conditions, joiners, rules, keyframes, unanalyzed };
 }
 
 function parseStyle(): {
   topLevelRules: CssRule[];
   mediaBlocks: MediaBlock[];
   keyframeBlocks: KeyframesBlock[];
-  unknownAtRules: UnknownAtRule[];
+  unanalyzed: UnanalyzedConstruct[];
 } {
   const source = readFileSync(componentPath, 'utf8');
   const styleMatch = source.match(/<style[^>]*>([\s\S]*?)<\/style>/);
@@ -331,22 +526,23 @@ function parseStyle(): {
   const topLevelRules: CssRule[] = [];
   const mediaBlocks: MediaBlock[] = [];
   const topLevelKeyframes: KeyframesBlock[] = [];
-  const topLevelUnknownAtRules: UnknownAtRule[] = [];
-  for (const block of splitBlocks(css)) {
-    if (/^@media\b/i.test(block.prelude)) {
-      mediaBlocks.push(parseMedia(block.prelude, block.body));
-    } else if (isKeyframes(block.prelude)) {
-      topLevelKeyframes.push(parseKeyframes(block.prelude, block.body, 'topo do CSS'));
-    } else if (block.prelude.startsWith('@')) {
-      // At-rule de topo que não é @media nem @keyframes não é
-      // analisada: registra para o teste falhar nomeando o
-      // prelúdio, sem pular calado.
-      topLevelUnknownAtRules.push({ scope: 'topo do CSS', prelude: block.prelude });
+  const topLevelUnanalyzed: UnanalyzedConstruct[] = [];
+  for (const chunk of splitBlocks(css)) {
+    if (chunk.kind === 'block' && /^@media\b/i.test(chunk.prelude)) {
+      mediaBlocks.push(parseMedia(chunk.prelude, chunk.body));
+    } else if (chunk.kind === 'block' && isKeyframes(chunk.prelude)) {
+      topLevelKeyframes.push(parseKeyframes(chunk.prelude, chunk.body, 'topo do CSS'));
+    } else if (chunk.kind === 'statement' || chunk.prelude.startsWith('@')) {
+      // At-rule de topo que não é @media nem @keyframes com bloco
+      // (inclusive at-rule sem bloco terminada em `;`, ex.:
+      // @import) não é analisada: registra para o teste falhar
+      // nomeando o prelúdio, sem pular calado.
+      topLevelUnanalyzed.push({ scope: 'topo do CSS', prelude: chunk.prelude });
     } else {
-      topLevelRules.push({
-        selector: normalizeSelector(block.prelude),
-        declarations: parseDeclarations(block.body)
-      });
+      const selector = normalizeSelector(chunk.prelude);
+      const parsed = parseDeclarations(chunk.body, `topo do CSS ${selector}`);
+      topLevelRules.push({ selector, declarations: parsed.declarations });
+      topLevelUnanalyzed.push(...parsed.unanalyzed);
     }
   }
   const keyframeBlocks = [
@@ -357,15 +553,15 @@ function parseStyle(): {
     topLevelRules,
     mediaBlocks,
     keyframeBlocks,
-    unknownAtRules: [
-      ...topLevelUnknownAtRules,
-      ...mediaBlocks.flatMap((block) => block.unknownAtRules),
-      ...keyframeBlocks.flatMap((block) => block.unknownAtRules)
+    unanalyzed: [
+      ...topLevelUnanalyzed,
+      ...mediaBlocks.flatMap((block) => block.unanalyzed),
+      ...keyframeBlocks.flatMap((block) => block.unanalyzed)
     ]
   };
 }
 
-const { topLevelRules, mediaBlocks, keyframeBlocks, unknownAtRules } = parseStyle();
+const { topLevelRules, mediaBlocks, keyframeBlocks, unanalyzed } = parseStyle();
 
 const WIDTH_LIMIT = 'max-width:640px';
 const HEIGHT_LIMIT = 'max-height:760px';
@@ -531,7 +727,7 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
     expect(duplicates).toEqual([]);
   });
 
-  it('nenhuma at-rule com bloco fora da análise é ignorada em silêncio', () => {
+  it('nenhuma at-rule fora da análise é ignorada em silêncio', () => {
     // Sanidade anti-vazio: o parser precisa ter enxergado o CSS
     // real (regras de topo, media queries e o @keyframes float),
     // senão a lista vazia abaixo passaria por não enxergar nada.
@@ -539,13 +735,15 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
     expect(mediaBlocks.length).toBeGreaterThan(0);
     expect(keyframeBlocks.map((block) => block.name)).toContain('float');
 
-    // Sem allowlist: at-rule nova com bloco (ex.: @supports no
-    // topo, @container dentro de media, @media dentro de
-    // @keyframes) falha nomeando escopo e prelúdio, e exige
-    // estender a análise de propósito em vez de encolher a
-    // cobertura em silêncio.
+    // Sem allowlist: at-rule nova fora da análise falha nomeando
+    // escopo e prelúdio — com bloco (ex.: @supports no topo,
+    // @container dentro de media, @media dentro de @keyframes),
+    // sem bloco terminada em `;` (ex.: @import em qualquer nível
+    // estrutural) ou aninhada no corpo de declarações de regra
+    // comum ou bloco de keyframe — e exige estender a análise de
+    // propósito em vez de encolher a cobertura em silêncio.
     expect(
-      unknownAtRules.map((atRule) => `${atRule.scope}: ${atRule.prelude}`)
+      unanalyzed.map((construct) => `${construct.scope}: ${construct.prelude}`)
     ).toEqual([]);
   });
 

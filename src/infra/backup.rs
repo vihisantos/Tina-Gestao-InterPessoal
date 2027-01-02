@@ -220,16 +220,57 @@ fn remove_staging_db(path: &Path) -> std::result::Result<(), StagingCleanupFailu
     }
 }
 
-/// Nome de resíduo seguro para a tela: só o nome base gerado pelo
-/// staging (letras, dígitos, ponto, hífen e sublinhado, sem
-/// extensão de banco). Qualquer outra forma não é nomeada, em vez
-/// de arriscar vazar caminho ou detalhe interno pela combinação.
+/// Nome de resíduo seguro para a tela: só o formato realmente
+/// gerado pelos chamadores de `remove_staging_db`, que são os
+/// stagings de `staging_db_path` nos kinds `snapshot` (exportação,
+/// inclusive o `vacuum_into` sobre o mesmo caminho) e `validate`
+/// (validação do backup importado) — nome base
+/// `.tina-backup-<kind>-<uuid v4>`, já sem a extensão `.db` (o
+/// `split(".db")` de `remove_staging_db`). Nenhum outro resíduo
+/// passa por aqui: o único nome fora desse formato que a limpeza
+/// pode produzir é o rótulo genérico `arquivo temporário do
+/// backup` (sem nome de arquivo legível), que já vem nomeado no
+/// texto limpo da limpeza e não é acrescentado de novo. Qualquer
+/// outra forma — só pontos/hífens, palavra-marcador sem separador
+/// (ex.: `sqlite`), kind desconhecido, UUID fora do formato v4
+/// canônico minúsculo, caminho ou extensão — não é nomeada, em
+/// vez de arriscar vazar caminho ou detalhe interno pela
+/// combinação (menor n1 da auditoria da #254).
 fn safe_residue_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains(".db")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    let Some(rest) = name.strip_prefix(".tina-backup-") else {
+        return false;
+    };
+    let Some(uuid) = rest
+        .strip_prefix("snapshot-")
+        .or_else(|| rest.strip_prefix("validate-"))
+    else {
+        return false;
+    };
+    // UUID v4 canônico como `Uuid::new_v4` imprime: grupos
+    // 8-4-4-4-12 em hexadecimal minúsculo, versão `4` e variante
+    // `8`/`9`/`a`/`b`.
+    let bytes = uuid.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => *byte == b'-',
+        14 => *byte == b'4',
+        19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
+        _ => byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'),
+    })
+}
+
+/// Remove só o ponto final simples de uma mensagem antes de
+/// juntá-la com `;`, para a junção não gerar `.;`. Reticências e
+/// qualquer sequência de pontos finais são preservadas como estão
+/// (menor n2 da auditoria da #254, herdado do m4 da #252: o
+/// `trim_end_matches('.')` comia os pontos legítimos).
+fn trim_single_trailing_period(text: &str) -> &str {
+    match text.strip_suffix('.') {
+        Some(without) if !without.ends_with('.') => without,
+        _ => text,
+    }
 }
 
 /// Trecho da falha de limpeza que pode acompanhar a combinação:
@@ -256,7 +297,7 @@ fn cleanup_segment(failure: &StagingCleanupFailure) -> String {
     } else {
         format!(
             "{}; não foi possível remover o arquivo temporário do backup ({}) do diretório de dados; apague esse resíduo manualmente",
-            base.trim_end_matches('.'),
+            trim_single_trailing_period(&base),
             missing.join(", ")
         )
     }
@@ -298,10 +339,7 @@ fn with_staging_cleanup<T>(
         }
         (Err(error), Err(failure)) => Err(validation(format!(
             "{}; além disso, {}",
-            error
-                .ipc_message_classified("backup")
-                .text
-                .trim_end_matches('.'),
+            trim_single_trailing_period(&error.ipc_message_classified("backup").text),
             cleanup_segment(&failure)
         ))),
     }
@@ -1706,7 +1744,8 @@ mod tests {
         // tela com a orientação de apagar, sem vazar caminho,
         // extensão nem segredo, com erro principal e também no
         // sucesso principal.
-        let residues = || vec![".tina-backup-validate-preso-limpeza".to_string()];
+        let residues =
+            || vec![".tina-backup-validate-123e4567-e89b-42d3-a456-426614174000".to_string()];
         let limpezas: Vec<fn() -> TinaError> = vec![
             || validation("não foi possível remover /home/usuario/dados/tina.db segredo-interno"),
             || {
@@ -1732,7 +1771,7 @@ mod tests {
                 .unwrap_err();
                 let tela = combined.ipc_message("backup");
                 assert!(
-                    tela.contains(".tina-backup-validate-preso-limpeza"),
+                    tela.contains(".tina-backup-validate-123e4567-e89b-42d3-a456-426614174000"),
                     "{tela}"
                 );
                 assert!(tela.contains("apague esse resíduo"), "{tela}");
@@ -1740,6 +1779,77 @@ mod tests {
                     assert!(!tela.contains(vazamento), "{vazamento} vazou em: {tela}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn safe_residue_name_so_aceita_formato_gerado_pelos_chamadores() {
+        // Menor n1 da auditoria da #254: só o nome base que os
+        // chamadores realmente geram (`.tina-backup-<kind>-<uuid
+        // v4>`, kinds `snapshot` e `validate`) pode ser nomeado na
+        // tela; qualquer outra forma fica de fora da combinação.
+        for kind in ["snapshot", "validate"] {
+            let gerado = format!(".tina-backup-{kind}-{}", uuid::Uuid::new_v4());
+            assert!(safe_residue_name(&gerado), "{gerado}");
+        }
+        assert!(safe_residue_name(
+            ".tina-backup-snapshot-123e4567-e89b-42d3-a456-426614174000"
+        ));
+        for recusado in [
+            "",
+            "...",
+            "---",
+            ".-.-",
+            "sqlite",
+            "arquivo temporário do backup",
+            ".tina-backup-validate-preso-limpeza",
+            ".tina-backup-outro-123e4567-e89b-42d3-a456-426614174000",
+            ".tina-backup-validate-123E4567-E89B-42D3-A456-426614174000",
+            ".tina-backup-validate-123e4567e89b42d3a456426614174000",
+            ".tina-backup-validate-123e4567-e89b-12d3-a456-426614174000",
+            ".tina-backup-validate-123e4567-e89b-42d3-c456-426614174000",
+            ".tina-backup-validate-123e4567-e89b-42d3-a456-42661417400",
+            ".tina-backup-validate-123e4567-e89b-42d3-a456-426614174000.db",
+            "/home/usuario/dados/.tina-backup-validate-123e4567-e89b-42d3-a456-426614174000",
+            "tina-backup-validate-123e4567-e89b-42d3-a456-426614174000",
+        ] {
+            assert!(!safe_residue_name(recusado), "{recusado}");
+        }
+    }
+
+    #[test]
+    fn juncao_preserva_reticencias_e_remove_so_ponto_final_simples() {
+        // Menor n2 da auditoria da #254: a junção principal+limpeza
+        // (e a base do segmento de limpeza) remove no máximo o
+        // ponto final simples que geraria `.;`; reticências de
+        // mensagem limpa atravessam intactas.
+        assert_eq!(
+            trim_single_trailing_period("erro principal."),
+            "erro principal"
+        );
+        assert_eq!(trim_single_trailing_period("aguarde..."), "aguarde...");
+        assert_eq!(
+            trim_single_trailing_period("erro principal"),
+            "erro principal"
+        );
+        assert_eq!(trim_single_trailing_period("."), "");
+        assert_eq!(trim_single_trailing_period(".."), "..");
+
+        let cleanup_failure = || StagingCleanupFailure {
+            residues: Vec::new(),
+            error: validation("resíduo temporário ficou nos dados"),
+        };
+        for (principal, esperado) in [
+            ("erro principal.", "erro principal; além disso,"),
+            ("aguarde...", "aguarde...; além disso,"),
+            ("erro principal", "erro principal; além disso,"),
+        ] {
+            let combined =
+                with_staging_cleanup::<()>(Err(validation(principal)), Err(cleanup_failure()))
+                    .unwrap_err()
+                    .to_string();
+            assert!(combined.contains(esperado), "{combined}");
+            assert!(!combined.contains(".;"), "{combined}");
         }
     }
 

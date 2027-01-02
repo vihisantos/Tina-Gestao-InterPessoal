@@ -73,13 +73,54 @@ import { describe, expect, it } from 'vitest';
 // vez de passar. O parser segue estrutural: ele não valida a
 // semântica do CSS além de separar e nomear esses construtos.
 //
-// Limites honestos (menores M2/M3/M4 da auditoria da #255, mantidos):
-// o vazamento só é detectado na forma exata seletor+propriedade+
-// valor; o parser é estrutural, sem modelar cascata nem
-// especificidade entre regras; e valores equivalentes escritos de
-// outro jeito (ex.: `.55rem` vs `0.55rem`, `!important`) quebram o
-// teste por desenho — mudar tamanho de propósito exige atualizar
-// esta lista no mesmo PR, com evidência visual nova.
+// Vazamento em forma equivalente (menor M2 da auditoria da #255,
+// fechado): a comparação de vazamento canonicaliza seletor,
+// propriedade e valor antes de comparar, então reescrever uma
+// declaração do bloco compacto fora dele de outro jeito equivalente
+// também falha, nomeando o vazamento. Eixos canonicalizados, só
+// onde a equivalência é segura e inequívoca: espaços (inclusive
+// entre os valores de um composto e ao redor de vírgulas e
+// combinadores); caixa da propriedade, de palavras-chave e
+// unidades do valor, de nomes de elemento e de pseudo-classes/
+// pseudo-elementos do seletor (caixa de classe/id é preservada,
+// porque CSS a distingue); grafia do número (`.55rem`, `0.550rem`,
+// `+0.55rem` e `5.5e-1rem` são o mesmo valor) e zero de
+// comprimento com qualquer unidade de comprimento ou sem unidade
+// (`0rem` = `0`); cor hexadecimal em caixa ou forma curta
+// (`#FFF` = `#ffffff`); aridade de shorthand de caixa
+// (`padding: 0.7rem` = `padding: 0.7rem 0.7rem 0.7rem 0.7rem`,
+// idem `margin` e afins, `gap`/`padding-block` de um valor para
+// dois); lista de seletores desmembrada (`.field input` sozinho
+// ou junto de seletor extra conta como vazamento da declaração
+// guardada para `.field input,.field textarea`, e vice-versa);
+// `*.panel` como `.panel`; e sufixo `!important` fora do bloco,
+// que só reforça o vazamento. A canonicalização vale só para a
+// comparação de vazamento: presença e completude dentro do bloco
+// seguem exatas (menor M4 da #255 mantido), então reescrever o
+// bloco compacto em forma equivalente continua quebrando o teste
+// por desenho — mudar tamanho de propósito exige atualizar a
+// lista no mesmo PR, com evidência visual nova.
+//
+// Limites honestos restantes (menores M3/M4 da auditoria da #255
+// e eixos de equivalência inseguros, declarados sem fingir
+// cobertura): o parser é estrutural, sem modelar cascata nem
+// especificidade entre regras — seletor mais específico ou mais
+// restrito que o guardado (ex.: `.panel.panel`, `div.panel`,
+// ancestral novo), equivalências de `:is()`/`:where()`/`:not()`,
+// escapes em identificadores, seletores de atributo e namespaces
+// não são reconhecidos como o mesmo seletor; shorthand contra
+// longhand não é cruzado (ex.: `padding-top` + `padding-right` +
+// ... fora do bloco não contam como o `padding` guardado, nem
+// `row-gap`/`column-gap` como o `gap`, nem `font` como
+// `font-size`/`line-height`); valores calculados ou dependentes
+// de contexto não são avaliados (`calc()`, `var()`, `min()`/
+// `max()`/`clamp()` e conversão entre unidades como `px` contra
+// `rem`/`em`/`%`/`vw`, que depende de fonte raiz e viewport, e
+// `0%` contra `0`); cores equivalentes além de caixa e hex curto
+// (nome de cor, `rgb()`/`hsl()` contra hex) não são cruzadas; e
+// texto entre aspas, nome de fonte e valor de custom property
+// são comparados como escritos, porque a caixa deles pode
+// importar.
 
 const componentPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -147,6 +188,293 @@ function normalizeSelector(selector: string): string {
 
 function normalizeValue(value: string): string {
   return normalizeWhitespace(value).replace(/\s*,\s*/g, ',');
+}
+
+/**
+ * Divide em trechos de primeiro nível pelo separador dado,
+ * respeitando aspas, escapes e parênteses/colchetes: vírgula
+ * dentro de `:not(.a, .b)` ou de `rgb(1, 2, 3)` não separa.
+ */
+function splitTopLevel(text: string, separator: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let quote: string | null = null;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      current += ch;
+      if (ch === '\\') {
+        current += text[i + 1] ?? '';
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '\\') {
+      current += ch + (text[i + 1] ?? '');
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === '[') bracketDepth += 1;
+    else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (parenDepth === 0 && bracketDepth === 0 && ch === separator) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  parts.push(current);
+  return parts;
+}
+
+/**
+ * Tokens de um valor separados por espaço de primeiro nível,
+ * com `,` e `/` de primeiro nível como tokens próprios, para
+ * `0.55rem,0.7rem`, `0.55rem , 0.7rem` e `1.25 / 1` compararem
+ * igual às formas sem espaço extra.
+ */
+function splitValueTokens(value: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let quote: string | null = null;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  const flush = (): void => {
+    if (current) tokens.push(current);
+    current = '';
+  };
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (quote) {
+      current += ch;
+      if (ch === '\\') {
+        current += value[i + 1] ?? '';
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '\\') {
+      current += ch + (value[i + 1] ?? '');
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === '[') bracketDepth += 1;
+    else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (parenDepth === 0 && bracketDepth === 0 && /\s/.test(ch)) {
+      flush();
+      continue;
+    } else if (parenDepth === 0 && bracketDepth === 0 && (ch === ',' || ch === '/')) {
+      flush();
+      tokens.push(ch);
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return tokens;
+}
+
+/** Unidades de comprimento: zero nelas é o mesmo `0` sem unidade. */
+const LENGTH_UNITS = new Set([
+  'px',
+  'rem',
+  'em',
+  'ex',
+  'ch',
+  'cap',
+  'ic',
+  'lh',
+  'rlh',
+  'vw',
+  'vh',
+  'vmin',
+  'vmax',
+  'svw',
+  'svh',
+  'lvw',
+  'lvh',
+  'dvw',
+  'dvh',
+  'cm',
+  'mm',
+  'q',
+  'in',
+  'pt',
+  'pc'
+]);
+
+/**
+ * Forma canônica de um token de valor, só nos eixos seguros:
+ * número reescrito sem zeros supérfluos (`.55`, `0.550`, `+0.55`
+ * e `5.5e-1` viram `0.55`), unidade e palavra-chave em caixa
+ * baixa, zero de comprimento sem unidade, hex curto expandido.
+ * Texto entre aspas, custom property (`--x`) e o interior de
+ * função (`calc(...)`, `var(--x)`) ficam como escritos: avaliar
+ * função ou converter unidade depende de contexto e é limite
+ * declarado no cabeçalho, não cobertura fingida.
+ */
+function canonicalValueToken(token: string): string {
+  const numeric = token.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z%]+)?$/);
+  if (numeric) {
+    const amount = Number(numeric[1]);
+    const unit = (numeric[2] ?? '').toLowerCase();
+    if (Number.isFinite(amount)) {
+      if (amount === 0 && (unit === '' || LENGTH_UNITS.has(unit))) return '0';
+      return `${amount}${unit}`;
+    }
+    return token.toLowerCase();
+  }
+  const hex = token.match(/^#([0-9a-fA-F]{3,8})$/);
+  if (hex && [3, 4, 6, 8].includes(hex[1].length)) {
+    const digits = hex[1].toLowerCase();
+    const expanded =
+      digits.length <= 4 ? [...digits].map((digit) => digit + digit).join('') : digits;
+    return `#${expanded}`;
+  }
+  if (/^-?[a-zA-Z_][\w-]*$/.test(token)) return token.toLowerCase();
+  const fn = token.match(/^(-?[a-zA-Z_][\w-]*)\(/);
+  if (fn) return fn[1].toLowerCase() + token.slice(fn[1].length);
+  return token;
+}
+
+/** Shorthands de caixa: 1 a 4 valores expandem para os 4 lados. */
+const BOX_SHORTHANDS = new Set([
+  'padding',
+  'margin',
+  'inset',
+  'border-width',
+  'border-style',
+  'border-color',
+  'scroll-margin',
+  'scroll-padding'
+]);
+
+/** Shorthands de dois eixos: 1 valor vale para os dois. */
+const PAIR_SHORTHANDS = new Set([
+  'gap',
+  'overflow',
+  'padding-block',
+  'padding-inline',
+  'margin-block',
+  'margin-inline',
+  'inset-block',
+  'inset-inline'
+]);
+
+/**
+ * Valor canônico para a comparação de vazamento: sem o sufixo
+ * `!important` (fora do bloco ele só reforça o vazamento),
+ * tokens canonicalizados e aridade de shorthand expandida, para
+ * `padding: .70rem .9rem .60rem .90rem` fora do bloco contar
+ * como o `padding: 0.7rem 0.9rem 0.6rem` guardado. Shorthand
+ * contra longhand não é cruzado (limite declarado).
+ */
+function canonicalValue(property: string, value: string): string {
+  const withoutImportant = value.replace(/\s*!\s*important\s*$/i, '');
+  const tokens = splitValueTokens(withoutImportant).map(canonicalValueToken);
+  const simple = tokens.every((token) => token !== ',' && token !== '/');
+  if (simple && BOX_SHORTHANDS.has(property)) {
+    if (tokens.length === 1) return [tokens[0], tokens[0], tokens[0], tokens[0]].join(' ');
+    if (tokens.length === 2) return [tokens[0], tokens[1], tokens[0], tokens[1]].join(' ');
+    if (tokens.length === 3) return [tokens[0], tokens[1], tokens[2], tokens[1]].join(' ');
+  }
+  if (simple && PAIR_SHORTHANDS.has(property) && tokens.length === 1) {
+    return [tokens[0], tokens[0]].join(' ');
+  }
+  return tokens.join(' ');
+}
+
+/**
+ * Seletor individual canônico: nome de elemento e de pseudo em
+ * caixa baixa (CSS os trata sem distinguir caixa), `*` inicial
+ * de composto removido (`*.panel` = `.panel`) e espaços já
+ * normalizados. Caixa de classe/id é preservada, porque CSS a
+ * distingue; escapes, atributo, namespace e seletor mais
+ * específico não são cruzados (limite declarado).
+ */
+function canonicalSelector(selector: string): string {
+  const normalized = normalizeSelector(selector);
+  let out = '';
+  let quote: string | null = null;
+  let bracketDepth = 0;
+  let compoundStart = true;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (quote) {
+      out += ch;
+      if (ch === '\\') {
+        out += normalized[i + 1] ?? '';
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '\\') {
+      // Escape fica como escrito (limite declarado): os dois
+      // caracteres seguem sem canonicalizar o identificador.
+      out += ch + (normalized[i + 1] ?? '');
+      i += 1;
+      compoundStart = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === '[') bracketDepth += 1;
+    else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    if (
+      bracketDepth === 0 &&
+      (ch === ' ' || ch === '>' || ch === '+' || ch === '~' || ch === ',')
+    ) {
+      out += ch;
+      compoundStart = true;
+      continue;
+    }
+    if (bracketDepth === 0 && compoundStart && ch === '*' && /[.#[: ]/.test(normalized[i + 1] ?? '')) {
+      // `*.panel` = `.panel`: o universal inicial do composto sai.
+      if (normalized[i + 1] !== ' ') continue;
+    }
+    if (bracketDepth === 0 && compoundStart && /[a-zA-Z]/.test(ch)) {
+      const ident = normalized.slice(i).match(/^[a-zA-Z][\w-]*/)?.[0] ?? ch;
+      out += ident.toLowerCase();
+      i += ident.length - 1;
+      compoundStart = false;
+      continue;
+    }
+    if (bracketDepth === 0 && ch === ':') {
+      const pseudo = normalized.slice(i).match(/^::?[a-zA-Z][\w-]*/)?.[0];
+      if (pseudo) {
+        out += pseudo.toLowerCase();
+        i += pseudo.length - 1;
+        compoundStart = false;
+        continue;
+      }
+    }
+    out += ch;
+    if (bracketDepth === 0 && ch !== '(') compoundStart = false;
+    // Dentro de `:global(...)` e afins o argumento é seletor de
+    // novo: elemento no início dele também canonicaliza.
+    if (bracketDepth === 0 && ch === '(') compoundStart = true;
+  }
+  return out;
+}
+
+/** Seletores individuais de uma lista, canonicalizados. */
+function canonicalSelectorList(selector: string): string[] {
+  return splitTopLevel(selector, ',')
+    .map((single) => canonicalSelector(single))
+    .filter((single) => single.length > 0);
 }
 
 /** Remove comentários CSS sem tocar em textos entre aspas. */
@@ -581,9 +909,10 @@ function compactBlocks(): MediaBlock[] {
 /**
  * Todas as declarações do bloco compacto, na ordem em que aparecem
  * em FirstUseGuide.svelte (33 no total). Nenhuma delas existe fora
- * do bloco na forma exata seletor+propriedade+valor — conferido
- * contra o CSS base e as outras media queries; fora do bloco os
- * mesmos seletores têm valores próprios diferentes. Se uma sair da
+ * do bloco nem em forma equivalente canonicalizada (ver o
+ * cabeçalho) — conferido contra o CSS base e as outras media
+ * queries; fora do bloco os mesmos seletores têm valores próprios
+ * diferentes. Se uma sair da
  * media query, mudar de valor ou uma declaração nova entrar no
  * bloco sem entrar aqui, este teste falha e a mudança precisa ser
  * consciente, com evidência visual nova.
@@ -749,16 +1078,41 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
 
   it('nenhuma regra de compactação vaza para fora da media query', () => {
     const [compact] = compactBlocks();
+    expect(compact, 'media query (max-width: 640px) and (max-height: 760px)').toBeDefined();
     const outsideRules = [
       ...topLevelRules,
       ...mediaBlocks.filter((block) => block !== compact).flatMap((block) => block.rules)
     ];
-    for (const { selector, property, value } of COMPACT_DECLARATIONS) {
-      expect(
-        hasDeclaration(outsideRules, selector, property, value),
-        `${selector} { ${property}: ${value} } fora da media query vazaria para desktop/janela alta`
-      ).toBe(false);
+    // Sanidade anti-vazio: há regra fora do bloco para comparar,
+    // senão a lista vazia abaixo passaria por não enxergar nada.
+    expect(outsideRules.length).toBeGreaterThan(0);
+
+    // Comparação canonicalizada (menor M2 da #255): forma
+    // equivalente escrita de outro jeito fora do bloco — espaços,
+    // caixa de propriedade/unidade/elemento/pseudo, grafia do
+    // número, aridade de shorthand, lista de seletores
+    // desmembrada, `!important` — também é vazamento e falha
+    // nomeando a declaração como escrita fora e a guardada.
+    // Presença/completude dentro do bloco seguem exatas acima.
+    const leaks: string[] = [];
+    for (const guarded of COMPACT_DECLARATIONS) {
+      const guardedSelectors = canonicalSelectorList(guarded.selector);
+      const guardedValue = canonicalValue(guarded.property, guarded.value);
+      for (const rule of outsideRules) {
+        const outsideSelectors = canonicalSelectorList(rule.selector);
+        if (!outsideSelectors.some((single) => guardedSelectors.includes(single))) continue;
+        for (const declaration of rule.declarations) {
+          if (declaration.property !== guarded.property) continue;
+          if (canonicalValue(declaration.property, declaration.value) !== guardedValue) {
+            continue;
+          }
+          leaks.push(
+            `${rule.selector} { ${declaration.property}: ${declaration.value} } fora da media query equivale a ${guarded.selector} { ${guarded.property}: ${guarded.value} } do bloco compacto e vazaria para desktop/janela alta`
+          );
+        }
+      }
     }
+    expect([...new Set(leaks)]).toEqual([]);
   });
 
   it('os tamanhos de desktop seguem valendo fora da media query', () => {

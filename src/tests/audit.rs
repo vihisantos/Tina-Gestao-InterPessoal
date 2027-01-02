@@ -600,6 +600,245 @@ async fn concurrent_denied_writes_are_all_recorded_without_duplicates() {
 }
 
 #[tokio::test]
+async fn concurrent_rollback_and_installation_isolation_hold_under_mixed_writes() {
+    // Continuidade da #8 (item 2 de TINA-ORG-008): rollback e
+    // isolamento provados sob escritas concorrentes ao mesmo
+    // tempo, no mesmo banco temporário. Duas instalações escrevem
+    // simultaneamente (liberadas pela mesma barreira): criações de
+    // sucesso, criações que falham por nome duplicado na própria
+    // instalação (rollback da transação com contexto de autoria) e
+    // transações explícitas que alteram a empresa semente e fazem
+    // rollback. Nada disso pode deixar evento de sucesso enganoso,
+    // dado parcial, contexto residual ou evento vazado para a
+    // outra instalação.
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let file = std::env::temp_dir().join(format!(
+        "tina-audit-concurrent-rollback-isolation-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let db = Database::open(&file).await.unwrap();
+    let pool = db.pool().clone();
+
+    // (rótulo, installation_id, owner_id, nome da empresa semente)
+    let mut installations = Vec::new();
+    for (label, owner) in [("A", "owner-a"), ("B", "owner-b")] {
+        let installation = InstallationRepository::new(&pool)
+            .create(&format!("install-{label}"), owner)
+            .await
+            .unwrap();
+        let seed_name = format!("Empresa Semente {label}");
+        let seed = CompanyRepository::new(&pool)
+            .create_as_owner(&installation.id, owner, &seed_name)
+            .await
+            .unwrap();
+        installations.push((
+            label,
+            installation.id,
+            owner.to_string(),
+            seed_name,
+            seed.id,
+        ));
+    }
+
+    const SUCCESS_TASKS_PER_INSTALLATION: usize = 3;
+    const WRITES_PER_TASK: usize = 4;
+    const FAILURE_TASKS_PER_INSTALLATION: usize = 2;
+    const ATTEMPTS_PER_TASK: usize = 4;
+    // Por instalação: tarefas de sucesso + de falha + 1 de rollback.
+    let total_tasks =
+        installations.len() * (SUCCESS_TASKS_PER_INSTALLATION + FAILURE_TASKS_PER_INSTALLATION + 1);
+    let barrier = Arc::new(tokio::sync::Barrier::new(total_tasks));
+
+    let mut success_handles = Vec::new();
+    let mut failure_handles = Vec::new();
+    let mut rollback_handles = Vec::new();
+    for (label, installation_id, owner_id, seed_name, seed_id) in &installations {
+        for task in 0..SUCCESS_TASKS_PER_INSTALLATION {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            let installation_id = installation_id.clone();
+            let owner_id = owner_id.clone();
+            let label = *label;
+            success_handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let mut created = Vec::new();
+                for write in 0..WRITES_PER_TASK {
+                    let company = CompanyRepository::new(&pool)
+                        .create_as_owner(
+                            &installation_id,
+                            &owner_id,
+                            &format!("Empresa Concorrente {label} {task}-{write}"),
+                        )
+                        .await
+                        .expect("escrita concorrente válida deve pousar");
+                    created.push(company.id);
+                }
+                (label, created)
+            }));
+        }
+        for _ in 0..FAILURE_TASKS_PER_INSTALLATION {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            let installation_id = installation_id.clone();
+            let owner_id = owner_id.clone();
+            let seed_name = seed_name.clone();
+            failure_handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for _ in 0..ATTEMPTS_PER_TASK {
+                    // Nome já existe nesta instalação: a transação
+                    // (contexto de autoria + insert) faz rollback.
+                    let result = CompanyRepository::new(&pool)
+                        .create_as_owner(&installation_id, &owner_id, &seed_name)
+                        .await;
+                    assert!(result.is_err(), "nome duplicado deve falhar");
+                }
+            }));
+        }
+        {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            let installation_id = installation_id.clone();
+            let seed_id = seed_id.clone();
+            let label = *label;
+            rollback_handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let mut transaction = pool.begin().await.unwrap();
+                sqlx::query("UPDATE companies SET name = ? WHERE id = ? AND installation_id = ?")
+                    .bind(format!("Temporaria {label}"))
+                    .bind(&seed_id)
+                    .bind(&installation_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .unwrap();
+                // Dentro da transação o evento existe; o rollback
+                // precisa levar dado e evento juntos.
+                let pending: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM organizational_audit_events
+                     WHERE installation_id = ? AND entity_id = ?
+                       AND action = 'updated' AND outcome = 'success'",
+                )
+                .bind(&installation_id)
+                .bind(&seed_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+                assert_eq!(pending, 1, "evento pendente dentro da transação");
+                transaction.rollback().await.unwrap();
+            }));
+        }
+    }
+
+    let mut created_by_label: std::collections::HashMap<&str, Vec<String>> =
+        std::collections::HashMap::new();
+    for handle in success_handles {
+        let (label, created) = handle.await.unwrap();
+        created_by_label.entry(label).or_default().extend(created);
+    }
+    for handle in failure_handles {
+        handle.await.unwrap();
+    }
+    for handle in rollback_handles {
+        handle.await.unwrap();
+    }
+
+    let expected_companies = 1 + SUCCESS_TASKS_PER_INSTALLATION * WRITES_PER_TASK;
+    let mut all_event_ids = HashSet::new();
+    for (label, installation_id, owner_id, seed_name, seed_id) in &installations {
+        let created = &created_by_label[label];
+        assert_eq!(created.len(), expected_companies - 1);
+
+        // Dado: só a semente (nome original, sem o rollback) e os
+        // sucessos; nenhuma duplicada, nenhuma "Temporaria".
+        let companies: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, name FROM companies WHERE installation_id = ?")
+                .bind(installation_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(companies.len(), expected_companies, "instalação {label}");
+        assert_eq!(
+            companies
+                .iter()
+                .filter(|(_, name)| name == seed_name)
+                .count(),
+            1,
+            "falhas não duplicaram a semente de {label}"
+        );
+        assert!(
+            companies
+                .iter()
+                .all(|(_, name)| !name.starts_with("Temporaria")),
+            "rollback não deixou dado parcial em {label}"
+        );
+        let expected_ids: HashSet<&String> = created.iter().chain([seed_id]).collect();
+        assert_eq!(
+            companies.iter().map(|(id, _)| id).collect::<HashSet<_>>(),
+            expected_ids,
+            "empresas de {label} são exatamente semente + sucessos"
+        );
+
+        // Trilha: um evento de sucesso por empresa, autoria do
+        // proprietário desta instalação, nenhum evento das falhas
+        // nem do rollback (sem 'updated', sem 'denied').
+        let events: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, entity_id, actor_type, actor_id
+             FROM organizational_audit_events WHERE installation_id = ?",
+        )
+        .bind(installation_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(events.len(), expected_companies, "eventos de {label}");
+        assert_eq!(
+            events.iter().map(|event| &event.1).collect::<HashSet<_>>(),
+            expected_ids,
+            "cada evento de {label} aponta para empresa da própria instalação"
+        );
+        assert!(events.iter().all(|event| {
+            event.2.as_deref() == Some("owner") && event.3.as_deref() == Some(owner_id.as_str())
+        }));
+        for event in &events {
+            assert!(
+                all_event_ids.insert(event.0.clone()),
+                "evento repetido entre instalações"
+            );
+        }
+
+        // Consulta pública escopada só enxerga a própria instalação.
+        let page = crate::infra::audit::list_events(&pool, installation_id, None, 200)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), expected_companies);
+        assert!(page
+            .iter()
+            .all(|event| expected_ids.contains(&event.entity_id)));
+    }
+
+    // Nenhum evento aponta para empresa de outra instalação e
+    // nenhum contexto de autoria sobreviveu às falhas/rollbacks.
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events e
+         JOIN companies c ON c.id = e.entity_id
+         WHERE c.installation_id <> e.installation_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0, "nenhum evento vazou de instalação");
+    let contexts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM organizational_audit_actor_context")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(contexts, 0, "nenhum contexto de autoria residual");
+
+    drop(db);
+    let _ = std::fs::remove_file(file);
+}
+
+#[tokio::test]
 async fn audit_query_limit_is_validated_between_1_and_200() {
     // Item 1 da issue #165: limite fora de 1..=200 é rejeitado com
     // erro de validação — negativo não vira "sem limite" no SQLite

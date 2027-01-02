@@ -172,7 +172,19 @@ fn staging_db_path(data_dir: &Path, kind: &str) -> PathBuf {
 /// nomeado para remoção manual. A mensagem cita só o nome do resíduo
 /// (sem caminho e sem extensão), para atravessar a sanitização IPC
 /// sem expor a estrutura de disco da instalação.
-fn remove_staging_db(path: &Path) -> Result<()> {
+/// Falha de limpeza do staging com os resíduos nomeados à parte do
+/// texto do erro: o nome base de cada resíduo (sem caminho e sem
+/// extensão) viaja como dado, para a combinação com o desfecho
+/// principal poder nomeá-lo na tela mesmo quando o texto do erro de
+/// limpeza é interno ou contaminado e precisa ser substituído pela
+/// forma segura de IPC (menores m1–m3 da auditoria da #252).
+#[derive(Debug)]
+struct StagingCleanupFailure {
+    residues: Vec<String>,
+    error: TinaError,
+}
+
+fn remove_staging_db(path: &Path) -> std::result::Result<(), StagingCleanupFailure> {
     let mut residues: Vec<String> = Vec::new();
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut candidate = path.as_os_str().to_os_string();
@@ -198,10 +210,55 @@ fn remove_staging_db(path: &Path) -> Result<()> {
     if residues.is_empty() {
         Ok(())
     } else {
-        Err(validation(format!(
-            "não foi possível remover o arquivo temporário do backup ({}) do diretório de dados; apague esse resíduo manualmente",
-            residues.join(", ")
-        )))
+        Err(StagingCleanupFailure {
+            error: validation(format!(
+                "não foi possível remover o arquivo temporário do backup ({}) do diretório de dados; apague esse resíduo manualmente",
+                residues.join(", ")
+            )),
+            residues,
+        })
+    }
+}
+
+/// Nome de resíduo seguro para a tela: só o nome base gerado pelo
+/// staging (letras, dígitos, ponto, hífen e sublinhado, sem
+/// extensão de banco). Qualquer outra forma não é nomeada, em vez
+/// de arriscar vazar caminho ou detalhe interno pela combinação.
+fn safe_residue_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(".db")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Trecho da falha de limpeza que pode acompanhar a combinação:
+/// validação limpa entra pelo texto de hoje (que já nomeia o
+/// resíduo); qualquer outra forma — interna, contaminada ou
+/// orientação conhecida — entra só pela forma segura de IPC, e o
+/// resíduo que ela não nomeia é acrescentado pelo nome base, com a
+/// orientação de apagar manualmente. Assim o resíduo nunca some
+/// junto com um texto substituído, e nenhum texto cru atravessa.
+fn cleanup_segment(failure: &StagingCleanupFailure) -> String {
+    let classified = failure.error.ipc_message_classified("backup");
+    let base = match &failure.error {
+        TinaError::Validation(message) if !classified.genericized => message.clone(),
+        _ => classified.text,
+    };
+    let missing: Vec<&str> = failure
+        .residues
+        .iter()
+        .map(String::as_str)
+        .filter(|name| safe_residue_name(name) && !base.contains(name))
+        .collect();
+    if missing.is_empty() {
+        base
+    } else {
+        format!(
+            "{}; não foi possível remover o arquivo temporário do backup ({}) do diretório de dados; apague esse resíduo manualmente",
+            base.trim_end_matches('.'),
+            missing.join(", ")
+        )
     }
 }
 
@@ -211,55 +268,42 @@ fn remove_staging_db(path: &Path) -> Result<()> {
 /// limpeza falhada vira erro, em vez de sucesso silencioso com
 /// resíduo em texto puro no diretório de dados.
 ///
-/// Erro principal interno (I/O, banco e demais variantes que a
-/// sanitização IPC genericiza) não entra com o texto cru na
-/// combinação: embutido numa `Validation`, ele faria a sanitização
-/// substituir a mensagem inteira pela genérica e o nome do resíduo
-/// se perderia na tela (menor m1 da auditoria da #251). Nesses casos
-/// o principal entra só pela sua forma segura de IPC (genérica ou
-/// orientação conhecida, sem caminho nem detalhe interno) e a falha
-/// de limpeza, que já nomeia o resíduo só pelo nome base, atravessa
-/// junto. Erro principal de domínio limpo mantém o texto de hoje.
-fn with_staging_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+/// Os dois lados entram só pela forma segura de IPC
+/// (`ipc_message_classified`, sem comparar texto genérico): domínio
+/// limpo mantém exatamente o texto de hoje, orientação conhecida
+/// (ex.: recusa da NVIDIA sinalizada só pelo código) entra pela
+/// orientação e não pelo texto cru, e erro interno ou contaminado
+/// entra pela genérica do backup — embutir o texto cru numa
+/// `Validation` faria a sanitização substituir a mensagem inteira
+/// e o nome do resíduo se perderia na tela (menor m1 da auditoria
+/// da #251; menores m1–m3 da auditoria da #252). A falha de
+/// limpeza nomeia o resíduo pelo nome base mesmo quando o texto
+/// dela é substituído (ver `cleanup_segment`), inclusive no
+/// sucesso principal com limpeza interna ou contaminada.
+fn with_staging_cleanup<T>(
+    result: Result<T>,
+    cleanup: std::result::Result<(), StagingCleanupFailure>,
+) -> Result<T> {
     match (result, cleanup) {
         (result, Ok(())) => result,
-        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
-        (Err(error), Err(cleanup_error)) => {
-            let cleanup_message = match &cleanup_error {
-                TinaError::Validation(message) => message.clone(),
-                // Limpeza fora de `Validation` não vem de
-                // `remove_staging_db`; só a forma segura de IPC
-                // pode acompanhar a combinação, nunca o texto cru.
-                other => other.ipc_message("backup"),
-            };
-            let principal = match &error {
-                TinaError::Database(_)
-                | TinaError::Migration(_)
-                | TinaError::MigrationChecksumConflict(_)
-                | TinaError::Io(_)
-                | TinaError::Config(_)
-                | TinaError::TomlParse(_)
-                | TinaError::TomlWrite(_)
-                | TinaError::Inference(_)
-                | TinaError::ToolError(_)
-                | TinaError::Delegation(_)
-                | TinaError::Memory(_)
-                | TinaError::Event(_) => error.ipc_message("backup"),
-                // Domínio contaminado com detalhe interno também
-                // genericiza no IPC; sem trocar o principal pela
-                // forma segura, o resíduo sumiria junto.
-                _ if error.ipc_message("backup")
-                    == "Não foi possível concluir a operação de backup. Tente novamente." =>
-                {
-                    error.ipc_message("backup")
-                }
-                _ => error.to_string(),
-            };
-            Err(validation(format!(
-                "{}; além disso, {cleanup_message}",
-                principal.trim_end_matches('.')
-            )))
+        (Ok(_), Err(failure)) => {
+            // Desfecho comum inalterado: validação limpa que já
+            // nomeia o resíduo volta como está. Qualquer outra
+            // forma vira a combinação segura com o resíduo nomeado.
+            let segment = cleanup_segment(&failure);
+            match &failure.error {
+                TinaError::Validation(message) if segment == *message => Err(failure.error),
+                _ => Err(validation(segment)),
+            }
         }
+        (Err(error), Err(failure)) => Err(validation(format!(
+            "{}; além disso, {}",
+            error
+                .ipc_message_classified("backup")
+                .text
+                .trim_end_matches('.'),
+            cleanup_segment(&failure)
+        ))),
     }
 }
 
@@ -1536,7 +1580,7 @@ mod tests {
         let staging = dir.join(".tina-backup-validate-preso.db");
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(dir.join(".tina-backup-validate-preso.db-wal"), b"sidecar").unwrap();
-        let error = remove_staging_db(&staging).unwrap_err();
+        let error = remove_staging_db(&staging).unwrap_err().error;
         assert!(
             error.to_string().contains(".tina-backup-validate-preso"),
             "{error}"
@@ -1557,9 +1601,13 @@ mod tests {
         // M3: erro principal e falha de limpeza aparecem juntos;
         // sucesso com limpeza falhada vira erro; limpeza ok não
         // muda o desfecho principal.
+        let cleanup_failure = |message: &str| StagingCleanupFailure {
+            residues: Vec::new(),
+            error: validation(message),
+        };
         let combined = with_staging_cleanup::<()>(
             Err(validation("erro principal do backup")),
-            Err(validation("resíduo temporário ficou nos dados")),
+            Err(cleanup_failure("resíduo temporário ficou nos dados")),
         )
         .unwrap_err();
         assert!(
@@ -1573,7 +1621,7 @@ mod tests {
 
         let success_with_residue = with_staging_cleanup(
             Ok(()),
-            Err(validation("resíduo temporário ficou nos dados")),
+            Err(cleanup_failure("resíduo temporário ficou nos dados")),
         )
         .unwrap_err();
         assert!(
@@ -1633,7 +1681,66 @@ mod tests {
                 assert!(!tela.contains(vazamento), "{vazamento} vazou em: {tela}");
             }
         }
+        // Menor m2 da auditoria da #252: principal `Other` com
+        // orientação conhecida entra pela orientação de IPC, não
+        // pelo texto cru do código, e o resíduo atravessa junto.
+        let combined =
+            with_staging_cleanup::<()>(Err(TinaError::Other("NVIDIA HTTP 401".into())), cleanup())
+                .unwrap_err();
+        let tela = combined.ipc_message("backup");
+        assert!(tela.contains("recusou a chave"), "{tela}");
+        assert!(!tela.contains("HTTP 401"), "{tela}");
+        assert!(
+            tela.contains(".tina-backup-validate-preso-interno"),
+            "{tela}"
+        );
         assert!(staging.is_dir());
+    }
+
+    #[test]
+    fn with_staging_cleanup_limpeza_contaminada_preserva_residuo_na_tela() {
+        // Menor m3 da auditoria da #252: a falha de limpeza também
+        // pode ser o lado substituído — validação contaminada ou
+        // erro interno fora de `Validation`. O nome base do
+        // resíduo (dado à parte do texto) precisa aparecer na
+        // tela com a orientação de apagar, sem vazar caminho,
+        // extensão nem segredo, com erro principal e também no
+        // sucesso principal.
+        let residues = || vec![".tina-backup-validate-preso-limpeza".to_string()];
+        let limpezas: Vec<fn() -> TinaError> = vec![
+            || validation("não foi possível remover /home/usuario/dados/tina.db segredo-interno"),
+            || {
+                TinaError::Io(std::io::Error::other(
+                    "falha em /home/usuario/dados/tina.db segredo-interno",
+                ))
+            },
+            || TinaError::Other("NVIDIA HTTP 401".into()),
+        ];
+        for limpeza in limpezas {
+            for principal in [
+                Some(validation("erro principal do backup")),
+                None, // sucesso principal com limpeza falhada
+            ] {
+                let failure = StagingCleanupFailure {
+                    residues: residues(),
+                    error: limpeza(),
+                };
+                let combined = match principal {
+                    Some(error) => with_staging_cleanup::<()>(Err(error), Err(failure)),
+                    None => with_staging_cleanup(Ok(()), Err(failure)),
+                }
+                .unwrap_err();
+                let tela = combined.ipc_message("backup");
+                assert!(
+                    tela.contains(".tina-backup-validate-preso-limpeza"),
+                    "{tela}"
+                );
+                assert!(tela.contains("apague esse resíduo"), "{tela}");
+                for vazamento in ["/home/", ".db", "segredo-interno", "HTTP 401"] {
+                    assert!(!tela.contains(vazamento), "{vazamento} vazou em: {tela}");
+                }
+            }
+        }
     }
 
     fn swap_fixture(name: &str, with_previous_config: bool) -> (PathBuf, PathBuf, Option<PathBuf>) {

@@ -24,6 +24,11 @@ import { describe, expect, it } from 'vitest';
 // geometria e aparência seguem cobertas pelas capturas e testes de
 // fluxo do primeiro uso.
 //
+// As declarações de cada regra são preservadas como lista ordenada,
+// sem colapsar duplicatas (menor M1 da auditoria da PR #256): repetir
+// a mesma propriedade dentro da mesma regra do bloco compacto falha,
+// mesmo se o valor final for o guardado.
+//
 // Limites honestos (menores M2/M3/M4 da auditoria da #255, mantidos):
 // o vazamento só é detectado na forma exata seletor+propriedade+
 // valor; o parser é estrutural, sem modelar cascata nem
@@ -41,9 +46,15 @@ const componentPath = join(
   'FirstUseGuide.svelte'
 );
 
+type CssDeclaration = {
+  property: string;
+  value: string;
+};
+
 type CssRule = {
   selector: string;
-  declarations: Map<string, string>;
+  /** Lista ordenada, com duplicatas preservadas (sem colapso por propriedade). */
+  declarations: CssDeclaration[];
 };
 
 type MediaBlock = {
@@ -167,14 +178,14 @@ function splitBlocks(css: string): { prelude: string; body: string }[] {
   return blocks;
 }
 
-function parseDeclarations(body: string): Map<string, string> {
-  const declarations = new Map<string, string>();
+function parseDeclarations(body: string): CssDeclaration[] {
+  const declarations: CssDeclaration[] = [];
   for (const part of body.split(';')) {
     const colon = part.indexOf(':');
     if (colon === -1) continue;
     const property = part.slice(0, colon).trim().toLowerCase();
     const value = normalizeValue(part.slice(colon + 1));
-    if (property && value) declarations.set(property, value);
+    if (property && value) declarations.push({ property, value });
   }
   return declarations;
 }
@@ -304,7 +315,11 @@ function hasDeclaration(
   value: string
 ): boolean {
   return rules.some(
-    (rule) => rule.selector === selector && rule.declarations.get(property) === value
+    (rule) =>
+      rule.selector === selector &&
+      rule.declarations.some(
+        (declaration) => declaration.property === property && declaration.value === value
+      )
   );
 }
 
@@ -341,8 +356,8 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
     // Declaração nova no bloco exige entrar na lista no mesmo PR.
     const inBlock = compact.rules
       .flatMap((rule) =>
-        [...rule.declarations].map(
-          ([property, value]) => `${rule.selector} { ${property}: ${value} }`
+        rule.declarations.map(
+          ({ property, value }) => `${rule.selector} { ${property}: ${value} }`
         )
       )
       .sort();
@@ -350,6 +365,24 @@ describe('primeiro uso: compactação em janela estreita e baixa', () => {
       ({ selector, property, value }) => `${selector} { ${property}: ${value} }`
     ).sort();
     expect(inBlock).toEqual(guarded);
+  });
+
+  it('nenhuma regra do bloco compacto repete a mesma propriedade', () => {
+    // Duplicata dentro da mesma regra não pode colapsar: a lista
+    // ordenada preserva as duas e a completude acima também falha,
+    // mesmo se o valor final for o guardado.
+    const [compact] = compactBlocks();
+    expect(compact, 'media query (max-width: 640px) and (max-height: 760px)').toBeDefined();
+    const duplicates = compact.rules.flatMap((rule) => {
+      const seen = new Set<string>();
+      const repeated: string[] = [];
+      for (const { property } of rule.declarations) {
+        if (seen.has(property)) repeated.push(`${rule.selector} { ${property} }`);
+        seen.add(property);
+      }
+      return repeated;
+    });
+    expect(duplicates).toEqual([]);
   });
 
   it('nenhuma regra de compactação vaza para fora da media query', () => {

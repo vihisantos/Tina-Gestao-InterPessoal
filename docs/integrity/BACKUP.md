@@ -154,7 +154,9 @@ com erros humanizados sem detalhe interno:
   staging da validação ou do snapshot da exportação falhar sem crash,
   a operação falha nomeando o resíduo para remoção manual, em vez de
   declarar sucesso em silêncio; quando já havia um erro principal, os
-  dois aparecem juntos.
+  dois aparecem juntos — se o erro principal for interno, a tela
+  mostra a falha genérica do backup junto do nome do resíduo, sem
+  caminho nem detalhe interno.
 - A importação pela tela fecha o banco e exige reinício; se o proprietário
   não reiniciar, o app fica sem banco até fechar e reabrir.
 - `installations.root_path` dentro do banco mantém o caminho da máquina de

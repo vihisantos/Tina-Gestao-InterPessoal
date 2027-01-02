@@ -6,6 +6,11 @@ pt-BR nomeando só a área da operação, e mensagens de domínio passam
 por uma segunda camada que substitui qualquer texto com marcadores
 de detalhe interno (SQL, SQLite, checksum, caminhos) pela genérica.
 
+> Estado atual: a issue #169 está fechada no GitHub (conferido ao
+> vivo em 2027-01-02). As seções abaixo registram etapas na ordem
+> em que pousaram; frases como "sem fechar a issue" descrevem o
+> recorte daquela etapa, não o estado atual da #169.
+
 Esta etapa fecha os resíduos R1, R2 e A3 restante da issue #169
 (**Refs #169**, sem fechar a issue):
 
@@ -132,9 +137,10 @@ sem fechar a issue.
   foi removido nessa limpeza, então a adoção de `ipc_message`
   fica fechada para os comandos IPC registrados, sem restar
   arquivo com erro cru fora da sanitização. Isso entrega só a
-  ressalva M3: a #169 segue aberta pelo resíduo C2 registrado
-  e pela conferência item a item com evidência, sem promessa
-  de fechamento neste merge.
+  ressalva M3: na época desta etapa, a #169 seguia aberta pelo
+  resíduo C2 registrado e pela conferência item a item com
+  evidência, sem promessa de fechamento neste merge. A #169 foi
+  fechada depois, conforme o estado atual no topo deste documento.
 
 ## Menores da auditoria da PR #199
 
@@ -193,8 +199,9 @@ devolvido e o inexistente e o alheio produzem exatamente a mesma
 mensagem, sem revelar existência. Limite declarado: a casca Tauri em
 si (serialização IPC e `State`) não é exercitada, porque não carrega
 regra de escopo; se um harness `tauri/test` for adotado no futuro,
-ele cobre essa casca. Com isso o N1 fecha, sem fechar a #169, cujos
-demais resíduos seguem na issue.
+ele cobre essa casca. Com isso o N1 fecha, sem fechar a #169
+naquela etapa; os demais resíduos seguiram na issue até o
+fechamento posterior da #169, registrado no topo deste documento.
 
 ## Menores M1 e M2 da #169 — marcadores e código duplicado
 

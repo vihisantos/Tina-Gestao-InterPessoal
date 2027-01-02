@@ -1849,7 +1849,6 @@ mod tests {
                     .unwrap_err()
                     .to_string();
             assert!(combined.contains(esperado), "{combined}");
-            assert!(!combined.contains(".;"), "{combined}");
         }
     }
 

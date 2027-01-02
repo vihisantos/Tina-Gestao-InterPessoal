@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::error::{Result, TinaError};
 use crate::infra::agent_crypto;
+use crate::infra::audit::{begin_owner_write, commit_owner_write, record_owner_success_event};
 
 /// Domínio da assinatura de operações de agentes (separação de domínio).
 const SIGNING_DOMAIN: &[u8] = b"tina-agent-sign-v1";
@@ -76,7 +77,11 @@ pub(crate) fn signing_payload(nonce: &str, message: &[u8]) -> Vec<u8> {
 /// O banco rejeita o registro se o funcionário não estiver ativo ou já
 /// tiver uma credencial ativa (rotação exige revogar antes). Retorna a
 /// identidade da credencial criada.
-pub async fn register_credential(
+///
+/// Uso interno de semeadura/teste: não é o caminho do proprietário
+/// (esse é [`provision_credential`], que guarda a privada no cofre e
+/// gera o evento organizacional) e por isso não gera evento próprio.
+pub(crate) async fn register_credential(
     pool: &SqlitePool,
     employee_id: &str,
     public_key: &[u8; 32],
@@ -94,23 +99,67 @@ pub async fn register_credential(
     Ok(id)
 }
 
-/// Revoga uma credencial de forma permanente.
+/// Revoga uma credencial de forma permanente, no escopo da instalação
+/// do proprietário.
 ///
-/// Revogar uma credencial já revogada é um erro de validação, para que o
-/// chamador não presuma uma transição que não ocorreu.
-pub async fn revoke_credential(pool: &SqlitePool, credential_id: &str) -> Result<()> {
+/// Revogar uma credencial já revogada (ou de outra instalação) é um
+/// erro de validação, para que o chamador não presuma uma transição
+/// que não ocorreu — e falha assim não gera evento de sucesso. A
+/// revogação e o evento organizacional pousam na mesma transação, com
+/// autoria do proprietário validada contra a instalação; os metadados
+/// levam só o funcionário e o algoritmo, nunca material de chave.
+pub async fn revoke_credential(
+    pool: &SqlitePool,
+    installation_id: &str,
+    owner_id: &str,
+    credential_id: &str,
+) -> Result<()> {
+    let mut tx = begin_owner_write(pool, installation_id, owner_id).await?;
+    let scope: Option<(String, String)> = sqlx::query_as(
+        "SELECT c.employee_id, co.id FROM agent_credentials c \
+         JOIN employees e ON e.id = c.employee_id \
+         JOIN positions p ON p.id = e.position_id \
+         JOIN departments d ON d.id = p.department_id \
+         JOIN companies co ON co.id = d.company_id \
+         WHERE c.id = ? AND co.installation_id = ?",
+    )
+    .bind(credential_id)
+    .bind(installation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((employee_id, company_id)) = scope else {
+        return Err(TinaError::Validation(
+            "credencial inexistente ou já revogada".into(),
+        ));
+    };
     let result = sqlx::query(
         "UPDATE agent_credentials SET revoked_at = CURRENT_TIMESTAMP \
          WHERE id = ? AND revoked_at IS NULL",
     )
     .bind(credential_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if result.rows_affected() == 0 {
         return Err(TinaError::Validation(
             "credencial inexistente ou já revogada".into(),
         ));
     }
+    let metadata = serde_json::json!({
+        "employee_id": employee_id,
+        "algorithm": "Ed25519",
+    });
+    record_owner_success_event(
+        &mut tx,
+        installation_id,
+        Some(&company_id),
+        "agent_credential",
+        credential_id,
+        "credential_revoke",
+        owner_id,
+        &metadata.to_string(),
+    )
+    .await?;
+    commit_owner_write(tx, installation_id).await?;
     Ok(())
 }
 
@@ -174,27 +223,72 @@ pub async fn credential_status_for_employee(
 /// Provisiona uma credencial completa no Windows: gera o par de chaves,
 /// guarda a chave privada no cofre e registra a chave pública.
 ///
-/// Se o registro falhar, a entrada do cofre é removida para não deixar uma
-/// chave privada órfã sem credencial correspondente.
+/// O registro e o evento organizacional de sucesso pousam na mesma
+/// transação, com autoria do proprietário validada contra a instalação
+/// e o funcionário conferido no escopo dela; os metadados levam só o
+/// funcionário e o algoritmo, nunca material de chave (nem a pública).
+/// Se o registro ou o evento falhar, a transação faz rollback e a
+/// entrada do cofre é removida para não deixar chave privada órfã sem
+/// credencial correspondente nem evento de sucesso enganoso.
 #[cfg(target_os = "windows")]
-pub async fn provision_credential(pool: &SqlitePool, employee_id: &str) -> Result<String> {
+pub async fn provision_credential(
+    pool: &SqlitePool,
+    installation_id: &str,
+    owner_id: &str,
+    employee_id: &str,
+) -> Result<String> {
     let credential_id = Uuid::new_v4();
     let key = agent_crypto::generate();
     agent_crypto::store_key(credential_id, &key)
         .map_err(|e| TinaError::Auth(format!("cofre Windows indisponível: {e}")))?;
     let public_key = key.verifying_key().to_bytes();
-    let inserted = sqlx::query(
-        "INSERT INTO agent_credentials (id, employee_id, public_key, algorithm) \
-         VALUES (?, ?, ?, 'Ed25519')",
-    )
-    .bind(credential_id.to_string())
-    .bind(employee_id)
-    .bind(public_key.as_slice())
-    .execute(pool)
+    let registered = async {
+        let mut tx = begin_owner_write(pool, installation_id, owner_id).await?;
+        let company_id: Option<String> = sqlx::query_scalar(
+            "SELECT co.id FROM employees e \
+             JOIN positions p ON p.id = e.position_id \
+             JOIN departments d ON d.id = p.department_id \
+             JOIN companies co ON co.id = d.company_id \
+             WHERE e.id = ? AND co.installation_id = ?",
+        )
+        .bind(employee_id)
+        .bind(installation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let company_id = company_id.ok_or_else(|| {
+            TinaError::Validation("funcionário não encontrado nesta instalação".into())
+        })?;
+        sqlx::query(
+            "INSERT INTO agent_credentials (id, employee_id, public_key, algorithm) \
+             VALUES (?, ?, ?, 'Ed25519')",
+        )
+        .bind(credential_id.to_string())
+        .bind(employee_id)
+        .bind(public_key.as_slice())
+        .execute(&mut *tx)
+        .await?;
+        let metadata = serde_json::json!({
+            "employee_id": employee_id,
+            "algorithm": "Ed25519",
+        });
+        record_owner_success_event(
+            &mut tx,
+            installation_id,
+            Some(&company_id),
+            "agent_credential",
+            &credential_id.to_string(),
+            "credential_provision",
+            owner_id,
+            &metadata.to_string(),
+        )
+        .await?;
+        commit_owner_write(tx, installation_id).await?;
+        Ok::<(), TinaError>(())
+    }
     .await;
-    if let Err(error) = inserted {
+    if let Err(error) = registered {
         let _ = agent_crypto::delete_key(credential_id);
-        return Err(error.into());
+        return Err(error);
     }
     Ok(credential_id.to_string())
 }

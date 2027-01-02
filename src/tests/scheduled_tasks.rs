@@ -124,9 +124,15 @@ async fn claim_idempotente_e_avanco_diario() {
     let (installation, _employee) = seed_chain(&pool, "claim").await;
     // 2026-12-28 12:00 UTC = 09:00 em São Paulo.
     let now = at(2026, 12, 28, 12, 0);
-    let task = create_scheduled_task(&pool, &installation, &daily("Resumo diário", "09:30"), now)
-        .await
-        .unwrap();
+    let task = create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily("Resumo diário", "09:30"),
+        now,
+    )
+    .await
+    .unwrap();
     // Próxima ocorrência hoje 09:30 SP = 12:30 UTC.
     assert_eq!(task.next_run_at.as_deref(), Some("2026-12-28T12:30:00Z"));
     assert_eq!(task.timezone, "America/Sao_Paulo");
@@ -174,12 +180,24 @@ async fn pausada_nao_dispara_e_retomada_recalcula() {
     let (pool, path) = migrated_pool("paused").await;
     let (installation, _employee) = seed_chain(&pool, "paused").await;
     let now = at(2026, 12, 28, 12, 0);
-    let task = create_scheduled_task(&pool, &installation, &daily("Pausável", "09:30"), now)
-        .await
-        .unwrap();
-    pause_scheduled_task(&pool, &installation, &task.id, now)
-        .await
-        .unwrap();
+    let task = create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily("Pausável", "09:30"),
+        now,
+    )
+    .await
+    .unwrap();
+    pause_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &task.id,
+        now,
+    )
+    .await
+    .unwrap();
 
     // Horário passa com a tarefa pausada: nenhum claim, nenhum skipped.
     let outcome = claim_due_scheduled_tasks(&pool, &installation, at(2026, 12, 29, 15, 0))
@@ -192,9 +210,15 @@ async fn pausada_nao_dispara_e_retomada_recalcula() {
         .is_empty());
 
     // Retomar recalcula a partir de agora, sem recuperar o período pausado.
-    let resumed = resume_scheduled_task(&pool, &installation, &task.id, at(2026, 12, 29, 15, 0))
-        .await
-        .unwrap();
+    let resumed = resume_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &task.id,
+        at(2026, 12, 29, 15, 0),
+    )
+    .await
+    .unwrap();
     assert_eq!(resumed.state, "active");
     assert_eq!(resumed.next_run_at.as_deref(), Some("2026-12-30T12:30:00Z"));
     cleanup(&path);
@@ -205,9 +229,15 @@ async fn ocorrencia_perdida_vira_skipped_com_motivo() {
     let (pool, path) = migrated_pool("missed").await;
     let (installation, _employee) = seed_chain(&pool, "missed").await;
     let now = at(2026, 12, 28, 12, 0);
-    let task = create_scheduled_task(&pool, &installation, &daily("Diária", "09:30"), now)
-        .await
-        .unwrap();
+    let task = create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily("Diária", "09:30"),
+        now,
+    )
+    .await
+    .unwrap();
 
     // App reabre dois dias depois: as duas ocorrências perdidas viram
     // skipped (nada declarado executado) e a próxima é futura.
@@ -246,9 +276,15 @@ async fn tarefa_unica_encerra_apos_claim_e_remocao_preserva_historico() {
         time_of_day: None,
         weekday: None,
     };
-    let task = create_scheduled_task(&pool, &installation, &input, now)
-        .await
-        .unwrap();
+    let task = create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &input,
+        now,
+    )
+    .await
+    .unwrap();
     assert_eq!(task.employee_id.as_deref(), Some(employee.as_str()));
     assert!(task.employee_name.is_some());
 
@@ -261,9 +297,15 @@ async fn tarefa_unica_encerra_apos_claim_e_remocao_preserva_historico() {
     assert!(tasks[0].next_run_at.is_none());
 
     // Remoção lógica: some da lista, histórico continua consultável.
-    remove_scheduled_task(&pool, &installation, &task.id, now)
-        .await
-        .unwrap();
+    remove_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &task.id,
+        now,
+    )
+    .await
+    .unwrap();
     assert!(list_scheduled_tasks(&pool, &installation)
         .await
         .unwrap()
@@ -288,21 +330,35 @@ async fn validacao_e_isolamento_entre_instalacoes() {
     // Funcionário de outra instalação é recusado.
     let mut input = daily("Cruzada", "09:30");
     input.employee_id = Some(other_employee);
-    assert!(create_scheduled_task(&pool, &installation, &input, now)
-        .await
-        .is_err());
+    assert!(create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &input,
+        now
+    )
+    .await
+    .is_err());
 
     // Horário inválido e título vazio são recusados.
-    assert!(
-        create_scheduled_task(&pool, &installation, &daily("X", "25:99"), now)
-            .await
-            .is_err()
-    );
-    assert!(
-        create_scheduled_task(&pool, &installation, &daily("  ", "09:30"), now)
-            .await
-            .is_err()
-    );
+    assert!(create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily("X", "25:99"),
+        now
+    )
+    .await
+    .is_err());
+    assert!(create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily("  ", "09:30"),
+        now
+    )
+    .await
+    .is_err());
 
     // Tarefa única no passado é recusada.
     let past = NewScheduledTask {
@@ -314,9 +370,15 @@ async fn validacao_e_isolamento_entre_instalacoes() {
         time_of_day: None,
         weekday: None,
     };
-    assert!(create_scheduled_task(&pool, &installation, &past, now)
-        .await
-        .is_err());
+    assert!(create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &past,
+        now
+    )
+    .await
+    .is_err());
 
     // Semanal: 2026-12-28 é segunda; quarta 09:30 SP = 2026-12-30 12:30 UTC.
     let weekly = NewScheduledTask {
@@ -328,9 +390,15 @@ async fn validacao_e_isolamento_entre_instalacoes() {
         time_of_day: Some("09:30".into()),
         weekday: Some(3),
     };
-    let task = create_scheduled_task(&pool, &installation, &weekly, now)
-        .await
-        .unwrap();
+    let task = create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &weekly,
+        now,
+    )
+    .await
+    .unwrap();
     assert_eq!(task.next_run_at.as_deref(), Some("2026-12-30T12:30:00Z"));
     cleanup(&path);
 }
@@ -353,9 +421,15 @@ async fn tamanho_titulo_e_instrucao_validado_na_criacao() {
     );
     let mut input = daily("1234567890", "09:30");
     input.instruction = instruction.clone();
-    let error = create_scheduled_task(&pool, &installation, &input, now)
-        .await
-        .expect_err("acima do limite combinado precisa recusar na criação");
+    let error = create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &input,
+        now,
+    )
+    .await
+    .expect_err("acima do limite combinado precisa recusar na criação");
     assert!(
         error.to_string().contains("longos demais"),
         "mensagem de domínio clara, sem detalhe interno: {error}"
@@ -367,9 +441,15 @@ async fn tamanho_titulo_e_instrucao_validado_na_criacao() {
 
     let mut input = daily("123456789", "09:30");
     input.instruction = instruction;
-    create_scheduled_task(&pool, &installation, &input, now)
-        .await
-        .expect("exatamente no limite combinado precisa passar");
+    create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &input,
+        now,
+    )
+    .await
+    .expect("exatamente no limite combinado precisa passar");
     assert_eq!(
         list_scheduled_tasks(&pool, &installation)
             .await
@@ -381,20 +461,36 @@ async fn tamanho_titulo_e_instrucao_validado_na_criacao() {
     // Tetos em caracteres dos dois lados: no limite passa, acima
     // recusa e nada novo persiste.
     let title_at_limit = "t".repeat(MAX_SCHEDULED_TASK_TITLE_CHARS);
-    create_scheduled_task(&pool, &installation, &daily(&title_at_limit, "09:30"), now)
-        .await
-        .expect("título no limite precisa passar");
+    create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily(&title_at_limit, "09:30"),
+        now,
+    )
+    .await
+    .expect("título no limite precisa passar");
     let title_over = "t".repeat(MAX_SCHEDULED_TASK_TITLE_CHARS + 1);
-    assert!(
-        create_scheduled_task(&pool, &installation, &daily(&title_over, "09:30"), now)
-            .await
-            .is_err()
-    );
+    assert!(create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily(&title_over, "09:30"),
+        now
+    )
+    .await
+    .is_err());
     let mut input = daily("Instrução longa", "09:30");
     input.instruction = "a".repeat(MAX_SCHEDULED_TASK_INSTRUCTION_CHARS + 1);
-    assert!(create_scheduled_task(&pool, &installation, &input, now)
-        .await
-        .is_err());
+    assert!(create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &input,
+        now
+    )
+    .await
+    .is_err());
     assert_eq!(
         list_scheduled_tasks(&pool, &installation)
             .await
@@ -488,9 +584,15 @@ async fn teto_de_perdas_nao_encerra_recorrente() {
     let (pool, path) = migrated_pool("guard").await;
     let (installation, _employee) = seed_chain(&pool, "guard").await;
     let now = at(2026, 12, 28, 12, 0);
-    let task = create_scheduled_task(&pool, &installation, &daily("Antiga", "09:30"), now)
-        .await
-        .unwrap();
+    let task = create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily("Antiga", "09:30"),
+        now,
+    )
+    .await
+    .unwrap();
     // Simula app fechado por quase 4 anos: mais de 1000 ocorrências
     // diárias perdidas, acima do teto por verificação.
     sqlx::query("UPDATE scheduled_tasks SET next_run_at = '2023-01-01T12:30:00Z' WHERE id = ?")
@@ -924,12 +1026,24 @@ async fn fronteira_da_tolerancia_no_disparo_igual_ao_claim() {
     let (pool, path) = migrated_pool("grace-boundary").await;
     let (installation, _employee) = seed_chain(&pool, "grace").await;
     let now = at(2026, 12, 28, 12, 0);
-    let task = create_scheduled_task(&pool, &installation, &daily("Resumo", "09:30"), now)
-        .await
-        .unwrap();
-    let outra = create_scheduled_task(&pool, &installation, &daily("Outra", "09:30"), now)
-        .await
-        .unwrap();
+    let task = create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily("Resumo", "09:30"),
+        now,
+    )
+    .await
+    .unwrap();
+    let outra = create_scheduled_task(
+        &pool,
+        &installation,
+        &installation.replace("-installation", "-owner"),
+        &daily("Outra", "09:30"),
+        now,
+    )
+    .await
+    .unwrap();
     for (run_id, key, task) in [("run-no-limite", "a", &task), ("run-alem", "b", &outra)] {
         sqlx::query(
             "INSERT INTO scheduled_task_runs \
@@ -1324,6 +1438,7 @@ async fn cancelar_fora_de_andamento_escopo_e_sessao() {
     let other_task = create_scheduled_task(
         &pool,
         &other_installation,
+        &other_installation.replace("-installation", "-owner"),
         &daily("De outra instalação", "09:30"),
         at(2026, 12, 28, 12, 0),
     )
@@ -1422,6 +1537,7 @@ async fn migration_047_preserva_historico_e_aceita_cancelled() {
     let task = create_scheduled_task(
         &pool,
         &installation,
+        &installation.replace("-installation", "-owner"),
         &daily("Histórico", "09:30"),
         at(2026, 12, 28, 12, 0),
     )
@@ -1503,4 +1619,133 @@ async fn migration_047_preserva_historico_e_aceita_cancelled() {
     .await
     .is_err());
     cleanup(&path_str);
+}
+
+/// Lacuna (a) do item 3 do follow-up de auditoria: criar, pausar,
+/// retomar e remover tarefa programada gera evento organizacional de
+/// sucesso na mesma transação, com autoria do proprietário e metadados
+/// mínimos (sem título nem instrução). Falha de validação, de estado ou
+/// de autoria não gera evento de sucesso enganoso.
+#[tokio::test]
+async fn alteracoes_da_agenda_geram_evento_organizacional_do_proprietario() {
+    let (pool, path) = migrated_pool("audit-agenda").await;
+    let (installation, employee) = seed_chain(&pool, "audit-agenda").await;
+    let owner = "audit-agenda-owner";
+    let now = at(2026, 12, 28, 12, 0);
+    let input = NewScheduledTask {
+        title: "Título sigiloso da agenda".into(),
+        instruction: "Instrução sigilosa que não pode ir para a auditoria.".into(),
+        employee_id: Some(employee.clone()),
+        kind: ScheduleKind::Daily,
+        run_at: None,
+        time_of_day: Some("09:30".into()),
+        weekday: None,
+    };
+    let task = create_scheduled_task(&pool, &installation, owner, &input, now)
+        .await
+        .unwrap();
+    pause_scheduled_task(&pool, &installation, owner, &task.id, now)
+        .await
+        .unwrap();
+    resume_scheduled_task(&pool, &installation, owner, &task.id, now)
+        .await
+        .unwrap();
+    remove_scheduled_task(&pool, &installation, owner, &task.id, now)
+        .await
+        .unwrap();
+
+    let events: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = sqlx::query_as(
+        "SELECT action, actor_type, actor_id, company_id, metadata_json \
+             FROM organizational_audit_events \
+             WHERE installation_id = ? AND entity_type = 'scheduled_task' \
+               AND entity_id = ? AND outcome = 'success' ORDER BY rowid",
+    )
+    .bind(&installation)
+    .bind(&task.id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let actions: Vec<&str> = events.iter().map(|event| event.0.as_str()).collect();
+    assert_eq!(
+        actions,
+        [
+            "scheduled_task_create",
+            "scheduled_task_pause",
+            "scheduled_task_resume",
+            "scheduled_task_remove"
+        ]
+    );
+    for event in &events {
+        assert_eq!(event.1.as_deref(), Some("owner"));
+        assert_eq!(event.2.as_deref(), Some(owner));
+        assert_eq!(event.3.as_deref(), Some("audit-agenda-company"));
+        assert!(
+            event.4.contains("\"schedule_kind\":\"daily\""),
+            "{}",
+            event.4
+        );
+        assert!(event.4.contains(&employee), "{}", event.4);
+        assert!(
+            !event.4.contains("sigiloso"),
+            "metadado vazou conteúdo: {}",
+            event.4
+        );
+        assert!(
+            !event.4.contains("sigilosa"),
+            "metadado vazou conteúdo: {}",
+            event.4
+        );
+    }
+
+    // Falhas não geram evento de sucesso: estado inválido, remoção
+    // repetida, funcionário inexistente e autoria que não é a do
+    // proprietário da instalação.
+    assert!(
+        pause_scheduled_task(&pool, &installation, owner, &task.id, now)
+            .await
+            .is_err()
+    );
+    assert!(
+        remove_scheduled_task(&pool, &installation, owner, &task.id, now)
+            .await
+            .is_err()
+    );
+    let ghost = NewScheduledTask {
+        employee_id: Some("funcionario-fantasma".into()),
+        ..input.clone()
+    };
+    assert!(
+        create_scheduled_task(&pool, &installation, owner, &ghost, now)
+            .await
+            .is_err()
+    );
+    assert!(
+        create_scheduled_task(&pool, &installation, "intruso", &input, now)
+            .await
+            .is_err()
+    );
+    let success_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events \
+         WHERE installation_id = ? AND entity_type = 'scheduled_task' \
+           AND outcome = 'success'",
+    )
+    .bind(&installation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(success_events, 4, "falha não pode gerar evento de sucesso");
+    let tasks: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_tasks WHERE installation_id = ?")
+            .bind(&installation)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tasks, 1, "criação recusada não pode deixar tarefa parcial");
+    cleanup(&path);
 }

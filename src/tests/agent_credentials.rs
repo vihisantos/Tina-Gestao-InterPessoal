@@ -160,9 +160,15 @@ async fn revoked_credential_cannot_sign_or_verify_current() {
         .await
         .unwrap();
 
-    revoke_credential(pool, &credential_id).await.unwrap();
+    revoke_credential(pool, &installation_id, "owner-test", &credential_id)
+        .await
+        .unwrap();
     // Revogar de novo é erro (transição já ocorreu).
-    assert!(revoke_credential(pool, &credential_id).await.is_err());
+    assert!(
+        revoke_credential(pool, &installation_id, "owner-test", &credential_id)
+            .await
+            .is_err()
+    );
 
     // Assinar após revogação é bloqueado.
     assert!(
@@ -331,7 +337,9 @@ async fn rotation_requires_revocation_first() {
     );
 
     // Rotação: revoga a antiga e registra a nova.
-    revoke_credential(pool, &old_id).await.unwrap();
+    revoke_credential(pool, &installation_id, "owner-test", &old_id)
+        .await
+        .unwrap();
     let new_id = register_credential(pool, &employee_id, &new_key.verifying_key().to_bytes())
         .await
         .expect("rotação após revogação deveria funcionar");
@@ -417,7 +425,9 @@ async fn credentials_are_isolated_between_installations() {
 
     // A verificação histórica também respeita o escopo da instalação:
     // mesmo após a revogação, a instalação B não audita a assinatura de A.
-    revoke_credential(pool, &credential_id).await.unwrap();
+    revoke_credential(pool, &installation_a, "owner-test", &credential_id)
+        .await
+        .unwrap();
     assert!(
         !verify_historical(
             pool,
@@ -458,7 +468,9 @@ async fn historical_verification_rejects_forgery() {
     let signed = sign_operation(pool, &installation_id, &credential_id, &key, b"auditavel")
         .await
         .unwrap();
-    revoke_credential(pool, &credential_id).await.unwrap();
+    revoke_credential(pool, &installation_id, "owner-test", &credential_id)
+        .await
+        .unwrap();
 
     // Assinatura adulterada não verifica historicamente.
     let mut tampered = signed.signature;
@@ -610,9 +622,30 @@ async fn windows_vault_roundtrip_provisions_and_signs() {
     let pool = db.pool();
     let (installation_id, employee_id) = seed_employee(pool, "vault").await;
 
-    let credential_id = crate::infra::agent_credentials::provision_credential(pool, &employee_id)
-        .await
-        .expect("provisionamento no cofre Windows deveria funcionar");
+    let credential_id = crate::infra::agent_credentials::provision_credential(
+        pool,
+        &installation_id,
+        "owner-test",
+        &employee_id,
+    )
+    .await
+    .expect("provisionamento no cofre Windows deveria funcionar");
+    let provision_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM organizational_audit_events \
+         WHERE installation_id = ? AND entity_type = 'agent_credential' \
+           AND entity_id = ? AND action = 'credential_provision' \
+           AND outcome = 'success' AND actor_type = 'owner' \
+           AND actor_id = 'owner-test'",
+    )
+    .bind(&installation_id)
+    .bind(&credential_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        provision_events, 1,
+        "provisionamento gera evento do proprietário"
+    );
     let signed = crate::infra::agent_credentials::sign_operation_from_vault(
         pool,
         &installation_id,
@@ -632,7 +665,9 @@ async fn windows_vault_roundtrip_provisions_and_signs() {
     .await
     .unwrap());
 
-    revoke_credential(pool, &credential_id).await.unwrap();
+    revoke_credential(pool, &installation_id, "owner-test", &credential_id)
+        .await
+        .unwrap();
     assert!(
         crate::infra::agent_credentials::sign_operation_from_vault(
             pool,
@@ -643,5 +678,69 @@ async fn windows_vault_roundtrip_provisions_and_signs() {
         .await
         .is_err(),
         "credencial revogada não assina nem com a chave ainda no cofre"
+    );
+}
+
+/// Lacuna (b) do item 3 do follow-up de auditoria: revogar credencial
+/// gera evento organizacional de sucesso na mesma transação, com
+/// autoria do proprietário e metadados mínimos (sem material de
+/// chave). Revogação repetida ou fora do escopo da instalação falha
+/// sem evento de sucesso enganoso.
+#[tokio::test]
+async fn revogacao_gera_evento_organizacional_sem_material_de_chave() {
+    let (db, _path) = open_test_db("audit-revoke").await;
+    let pool = db.pool();
+    let (installation_id, employee_id) = seed_employee(pool, "audit-revoke").await;
+    let (other_installation, _other_employee) = seed_employee(pool, "audit-other").await;
+    let key = test_key();
+    let credential_id = register_credential(pool, &employee_id, &key.verifying_key().to_bytes())
+        .await
+        .unwrap();
+
+    // Fora do escopo: recusa sem revogar e sem evento.
+    assert!(
+        revoke_credential(pool, &other_installation, "owner-test", &credential_id)
+            .await
+            .is_err(),
+        "credencial de outra instalação não revoga neste escopo"
+    );
+    revoke_credential(pool, &installation_id, "owner-test", &credential_id)
+        .await
+        .unwrap();
+    // Repetida: erro, sem segundo evento.
+    assert!(
+        revoke_credential(pool, &installation_id, "owner-test", &credential_id)
+            .await
+            .is_err()
+    );
+
+    let events: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = sqlx::query_as(
+        "SELECT action, actor_type, actor_id, company_id, metadata_json \
+             FROM organizational_audit_events \
+             WHERE installation_id = ? AND entity_type = 'agent_credential' \
+               AND entity_id = ? AND outcome = 'success' ORDER BY rowid",
+    )
+    .bind(&installation_id)
+    .bind(&credential_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 1, "só a revogação que pousou gera evento");
+    let event = &events[0];
+    assert_eq!(event.0, "credential_revoke");
+    assert_eq!(event.1.as_deref(), Some("owner"));
+    assert_eq!(event.2.as_deref(), Some("owner-test"));
+    assert_eq!(event.3.as_deref(), Some("company-audit-revoke"));
+    let metadata: serde_json::Value = serde_json::from_str(&event.4).unwrap();
+    assert_eq!(
+        metadata,
+        serde_json::json!({"employee_id": employee_id, "algorithm": "Ed25519"}),
+        "metadados mínimos, sem chave pública nem privada"
     );
 }

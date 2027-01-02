@@ -500,7 +500,9 @@ async fn historical_chain_verifies_with_historical_key_after_rotation() {
     .unwrap();
 
     // Rotação: revoga a credencial antiga e registra uma nova.
-    revoke_credential(pool, &old_credential).await.unwrap();
+    revoke_credential(pool, &installation_id, "owner-test", &old_credential)
+        .await
+        .unwrap();
     let new_key = test_key();
     let new_credential =
         register_credential(pool, &employee_id, &new_key.verifying_key().to_bytes())
@@ -708,9 +710,14 @@ async fn windows_vault_anchor_roundtrip() {
     let (db, _path) = open_test_db("vault").await;
     let pool = db.pool();
     let (installation_id, employee_id) = seed_employee(pool, "w").await;
-    let credential_id = crate::infra::agent_credentials::provision_credential(pool, &employee_id)
-        .await
-        .unwrap();
+    let credential_id = crate::infra::agent_credentials::provision_credential(
+        pool,
+        &installation_id,
+        "owner-test",
+        &employee_id,
+    )
+    .await
+    .unwrap();
     let event = crate::infra::agent_audit_chain::record_event_from_vault(
         pool,
         &installation_id,

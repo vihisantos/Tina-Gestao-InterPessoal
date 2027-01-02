@@ -590,6 +590,7 @@ impl TinaApp {
         infra::scheduled_tasks::create_scheduled_task(
             self.database.pool(),
             &self.config.installation_id,
+            &self.config.owner_uuid,
             &input,
             chrono::Utc::now(),
         )
@@ -619,6 +620,7 @@ impl TinaApp {
         infra::scheduled_tasks::pause_scheduled_task(
             self.database.pool(),
             &self.config.installation_id,
+            &self.config.owner_uuid,
             task_id,
             chrono::Utc::now(),
         )
@@ -634,6 +636,7 @@ impl TinaApp {
         infra::scheduled_tasks::resume_scheduled_task(
             self.database.pool(),
             &self.config.installation_id,
+            &self.config.owner_uuid,
             task_id,
             chrono::Utc::now(),
         )
@@ -647,6 +650,7 @@ impl TinaApp {
         infra::scheduled_tasks::remove_scheduled_task(
             self.database.pool(),
             &self.config.installation_id,
+            &self.config.owner_uuid,
             task_id,
             chrono::Utc::now(),
         )
@@ -4898,7 +4902,13 @@ impl TinaApp {
         self.owner_employee_company_id(employee_id).await?;
         #[cfg(target_os = "windows")]
         {
-            infra::agent_credentials::provision_credential(self.database.pool(), employee_id).await
+            infra::agent_credentials::provision_credential(
+                self.database.pool(),
+                &self.config.installation_id,
+                &self.config.owner_uuid,
+                employee_id,
+            )
+            .await
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -4922,7 +4932,13 @@ impl TinaApp {
         )
         .await?
         .ok_or_else(|| TinaError::Validation("funcionário sem credencial ativa".into()))?;
-        infra::agent_credentials::revoke_credential(self.database.pool(), &credential.id).await
+        infra::agent_credentials::revoke_credential(
+            self.database.pool(),
+            &self.config.installation_id,
+            &self.config.owner_uuid,
+            &credential.id,
+        )
+        .await
     }
 
     /// Estado da credencial de assinatura de um funcionário (#55),

@@ -176,6 +176,44 @@ pub(crate) async fn record_denied_position_change(
     .await
 }
 
+/// Registra evento de sucesso do proprietário na mesma transação da
+/// escrita, com autoria explícita e metadados mínimos.
+///
+/// Quem chama precisa ter autorizado a sessão do proprietário e aberto
+/// a transação com [`begin_owner_write`] (que valida o proprietário
+/// contra a instalação); este helper só grava o evento. Nunca inclua
+/// segredo, chave ou conteúdo sensível em `metadata_json` — apenas
+/// identificadores e estados necessários para reconstruir o que mudou.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_owner_success_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    installation_id: &str,
+    company_id: Option<&str>,
+    entity_type: &str,
+    entity_id: &str,
+    action: &str,
+    owner_id: &str,
+    metadata_json: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO organizational_audit_events \
+         (id, installation_id, company_id, entity_type, entity_id, action, \
+          outcome, actor_type, actor_id, metadata_json) \
+         VALUES (?, ?, ?, ?, ?, ?, 'success', 'owner', ?, ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(installation_id)
+    .bind(company_id)
+    .bind(entity_type)
+    .bind(entity_id)
+    .bind(action)
+    .bind(owner_id)
+    .bind(metadata_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Insere o contexto de autoria transacional validando instalação e proprietário.
 async fn insert_owner_actor_context(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,

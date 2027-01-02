@@ -35,6 +35,7 @@ use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::error::{Result, TinaError};
+use crate::infra::audit::{begin_owner_write, commit_owner_write, record_owner_success_event};
 
 /// Tolerância, em minutos, para reivindicar uma ocorrência vencida com
 /// o app aberto. Além disso ela é registrada como perdida (`skipped`).
@@ -344,15 +345,71 @@ async fn fetch_task(
     row.as_ref().map(task_from_row).transpose()
 }
 
+/// Empresa do funcionário designado, para escopar o evento de
+/// auditoria; `None` quando a tarefa é da Tina (sem funcionário).
+async fn task_company_id(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    installation_id: &str,
+    task_id: &str,
+) -> Result<Option<String>> {
+    let company_id: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT c.id FROM scheduled_tasks t \
+         LEFT JOIN employees e ON e.id = t.employee_id \
+         LEFT JOIN positions p ON p.id = e.position_id \
+         LEFT JOIN departments d ON d.id = p.department_id \
+         LEFT JOIN companies c ON c.id = d.company_id \
+         WHERE t.installation_id = ? AND t.id = ?",
+    )
+    .bind(installation_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(company_id.flatten())
+}
+
+/// Evento organizacional de alteração da agenda, na mesma transação da
+/// escrita. Metadados mínimos: tipo de agendamento e funcionário
+/// designado — nunca título nem instrução, que podem ser sensíveis.
+async fn audit_scheduled_task_write(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    installation_id: &str,
+    owner_id: &str,
+    task_id: &str,
+    action: &str,
+    schedule_kind: &str,
+    employee_id: Option<&str>,
+) -> Result<()> {
+    let company_id = task_company_id(tx, installation_id, task_id).await?;
+    let metadata = serde_json::json!({
+        "schedule_kind": schedule_kind,
+        "employee_id": employee_id,
+    });
+    record_owner_success_event(
+        tx,
+        installation_id,
+        company_id.as_deref(),
+        "scheduled_task",
+        task_id,
+        action,
+        owner_id,
+        &metadata.to_string(),
+    )
+    .await
+}
+
 /// Cria a tarefa. Funcionário designado precisa existir, estar ativo e
 /// pertencer à instalação (a trigger da migration 046 impõe o mesmo).
+/// A criação e o evento organizacional de sucesso pousam na mesma
+/// transação, com autoria do proprietário validada contra a instalação.
 pub async fn create_scheduled_task(
     pool: &SqlitePool,
     installation_id: &str,
+    owner_id: &str,
     input: &NewScheduledTask,
     now: DateTime<Utc>,
 ) -> Result<ScheduledTask> {
     let next_run = validate_new_task(input, now)?;
+    let mut tx = begin_owner_write(pool, installation_id, owner_id).await?;
     if let Some(employee_id) = &input.employee_id {
         let found: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM employees e \
@@ -363,7 +420,7 @@ pub async fn create_scheduled_task(
         )
         .bind(employee_id)
         .bind(installation_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
         if found.is_none() {
             return Err(TinaError::Validation(
@@ -397,8 +454,19 @@ pub async fn create_scheduled_task(
     .bind(fmt_utc(next_run))
     .bind(&now_text)
     .bind(&now_text)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    audit_scheduled_task_write(
+        &mut tx,
+        installation_id,
+        owner_id,
+        &id,
+        "scheduled_task_create",
+        input.kind.as_str(),
+        input.employee_id.as_deref(),
+    )
+    .await?;
+    commit_owner_write(tx, installation_id).await?;
     fetch_task(pool, installation_id, &id)
         .await?
         .ok_or_else(|| TinaError::Other("tarefa recém-criada não encontrada".into()))
@@ -421,13 +489,20 @@ pub async fn list_scheduled_tasks(
     rows.iter().map(task_from_row).collect()
 }
 
-/// Pausa uma tarefa ativa. Pausada nunca é reivindicada.
+/// Pausa uma tarefa ativa. Pausada nunca é reivindicada. A transição e
+/// o evento organizacional de sucesso pousam na mesma transação;
+/// tarefa que não está ativa falha sem evento de sucesso.
 pub async fn pause_scheduled_task(
     pool: &SqlitePool,
     installation_id: &str,
+    owner_id: &str,
     task_id: &str,
     now: DateTime<Utc>,
 ) -> Result<ScheduledTask> {
+    let task = fetch_task(pool, installation_id, task_id)
+        .await?
+        .ok_or_else(|| TinaError::Validation("Só uma tarefa ativa pode ser pausada.".into()))?;
+    let mut tx = begin_owner_write(pool, installation_id, owner_id).await?;
     let updated = sqlx::query(
         "UPDATE scheduled_tasks SET state = 'paused', updated_at = ? \
          WHERE installation_id = ? AND id = ? AND state = 'active'",
@@ -435,23 +510,37 @@ pub async fn pause_scheduled_task(
     .bind(fmt_utc(now))
     .bind(installation_id)
     .bind(task_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
         return Err(TinaError::Validation(
             "Só uma tarefa ativa pode ser pausada.".into(),
         ));
     }
+    audit_scheduled_task_write(
+        &mut tx,
+        installation_id,
+        owner_id,
+        task_id,
+        "scheduled_task_pause",
+        &task.schedule_kind,
+        task.employee_id.as_deref(),
+    )
+    .await?;
+    commit_owner_write(tx, installation_id).await?;
     fetch_task(pool, installation_id, task_id)
         .await?
         .ok_or_else(|| TinaError::Validation("Tarefa não encontrada.".into()))
 }
 
 /// Retoma uma tarefa pausada recalculando a próxima ocorrência a partir
-/// de agora: ocorrências do período pausado não são recuperadas.
+/// de agora: ocorrências do período pausado não são recuperadas. A
+/// transição e o evento organizacional de sucesso pousam na mesma
+/// transação; falha de estado não gera evento de sucesso.
 pub async fn resume_scheduled_task(
     pool: &SqlitePool,
     installation_id: &str,
+    owner_id: &str,
     task_id: &str,
     now: DateTime<Utc>,
 ) -> Result<ScheduledTask> {
@@ -492,6 +581,7 @@ pub async fn resume_scheduled_task(
             })?
         }
     };
+    let mut tx = begin_owner_write(pool, installation_id, owner_id).await?;
     let updated = sqlx::query(
         "UPDATE scheduled_tasks SET state = 'active', next_run_at = ?, updated_at = ? \
          WHERE installation_id = ? AND id = ? AND state = 'paused'",
@@ -500,25 +590,43 @@ pub async fn resume_scheduled_task(
     .bind(fmt_utc(now))
     .bind(installation_id)
     .bind(task_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
         return Err(TinaError::Validation(
             "Só uma tarefa pausada pode ser retomada.".into(),
         ));
     }
+    audit_scheduled_task_write(
+        &mut tx,
+        installation_id,
+        owner_id,
+        task_id,
+        "scheduled_task_resume",
+        &task.schedule_kind,
+        task.employee_id.as_deref(),
+    )
+    .await?;
+    commit_owner_write(tx, installation_id).await?;
     fetch_task(pool, installation_id, task_id)
         .await?
         .ok_or_else(|| TinaError::Validation("Tarefa não encontrada.".into()))
 }
 
-/// Remove logicamente: sai da lista, histórico permanece auditável.
+/// Remove logicamente: sai da lista, histórico permanece auditável. A
+/// remoção e o evento organizacional de sucesso pousam na mesma
+/// transação; tarefa inexistente ou já removida falha sem evento.
 pub async fn remove_scheduled_task(
     pool: &SqlitePool,
     installation_id: &str,
+    owner_id: &str,
     task_id: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    let task = fetch_task(pool, installation_id, task_id)
+        .await?
+        .ok_or_else(|| TinaError::Validation("Tarefa não encontrada.".into()))?;
+    let mut tx = begin_owner_write(pool, installation_id, owner_id).await?;
     let updated = sqlx::query(
         "UPDATE scheduled_tasks SET state = 'removed', next_run_at = NULL, updated_at = ? \
          WHERE installation_id = ? AND id = ? AND state <> 'removed'",
@@ -526,11 +634,22 @@ pub async fn remove_scheduled_task(
     .bind(fmt_utc(now))
     .bind(installation_id)
     .bind(task_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
         return Err(TinaError::Validation("Tarefa não encontrada.".into()));
     }
+    audit_scheduled_task_write(
+        &mut tx,
+        installation_id,
+        owner_id,
+        task_id,
+        "scheduled_task_remove",
+        &task.schedule_kind,
+        task.employee_id.as_deref(),
+    )
+    .await?;
+    commit_owner_write(tx, installation_id).await?;
     Ok(())
 }
 

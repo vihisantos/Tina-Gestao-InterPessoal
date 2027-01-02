@@ -2137,3 +2137,204 @@ async fn audit_trigger_coverage_is_locked_in_fresh_database() {
     drop(db);
     cleanup_test_db(&path);
 }
+
+#[tokio::test]
+async fn sensitive_writes_denied_by_session_scope_and_authority_are_recorded() {
+    // Item 4 do TINA-ORG-008 (Refs #8): backup, agenda e concessão
+    // de ferramenta negados por sessão bloqueada, escopo ou
+    // autoridade registram `denied` sem autor e sem conteúdo
+    // sensível (senha, caminho, título e instrução nunca entram);
+    // leitura da trilha com empresa fora da instalação também.
+    // Falha de negócio/validação não gera `denied`.
+    use crate::error::TinaError;
+    use crate::infra::scheduled_tasks::{NewScheduledTask, ScheduleKind};
+
+    let file = std::env::temp_dir().join(format!(
+        "tina-audit-sensitive-denied-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let app = crate::TinaApp::initialize_at(&file, "sensitive-denied-install", "sensitive-owner")
+        .await
+        .unwrap();
+    let pool = app.database().pool();
+
+    async fn denied_events(
+        pool: &sqlx::SqlitePool,
+    ) -> Vec<(
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    )> {
+        sqlx::query_as(
+            "SELECT entity_type, entity_id, action, actor_type, actor_id, metadata_json
+             FROM organizational_audit_events
+             WHERE installation_id = 'sensitive-denied-install' AND outcome = 'denied'
+             ORDER BY rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    // Sessão bloqueada: cada escrita sensível nega e registra.
+    let backup_path = std::env::temp_dir().join("tina-backup-negado.tinabak");
+    assert!(matches!(
+        app.owner_export_backup(&backup_path, "senha-secreta").await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_validate_backup(&backup_path, "senha-secreta")
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_import_backup(&backup_path, "senha-secreta", "IMPORTAR")
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_create_scheduled_task(NewScheduledTask {
+            title: "Título sensível".into(),
+            instruction: "Instrução sensível".into(),
+            employee_id: None,
+            kind: ScheduleKind::Daily,
+            run_at: None,
+            time_of_day: Some("09:00".into()),
+            weekday: None,
+        })
+        .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_pause_scheduled_task("tarefa-qualquer").await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_resume_scheduled_task("tarefa-qualquer").await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_remove_scheduled_task("tarefa-qualquer").await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_cancel_scheduled_task_run("execucao-qualquer")
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_change_tool_access("funcionario-qualquer", "assign_tool", "get_company")
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    // Ação arbitrária de quem chamou não entra na trilha: registra
+    // só o nome genérico conhecido.
+    assert!(matches!(
+        app.owner_change_tool_access(
+            "funcionario-qualquer",
+            "acao-inventada-com-segredo",
+            "get_company"
+        )
+        .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+
+    let denied = denied_events(pool).await;
+    let summary: Vec<(&str, &str, &str)> = denied
+        .iter()
+        .map(|row| (row.0.as_str(), row.1.as_str(), row.2.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("backup", "sensitive-denied-install", "backup_export"),
+            ("backup", "sensitive-denied-install", "backup_validate"),
+            ("backup", "sensitive-denied-install", "backup_import"),
+            (
+                "scheduled_task",
+                "sensitive-denied-install",
+                "scheduled_task_create"
+            ),
+            ("scheduled_task", "tarefa-qualquer", "scheduled_task_pause"),
+            ("scheduled_task", "tarefa-qualquer", "scheduled_task_resume"),
+            ("scheduled_task", "tarefa-qualquer", "scheduled_task_remove"),
+            (
+                "scheduled_task_run",
+                "execucao-qualquer",
+                "scheduled_task_cancel_run"
+            ),
+            ("tool", "funcionario-qualquer", "assign_tool"),
+            ("tool", "funcionario-qualquer", "tool_access_change"),
+        ]
+    );
+    assert!(denied
+        .iter()
+        .all(|row| row.3.is_none() && row.4.is_none() && row.5 == "{}"));
+    assert!(!backup_path.exists(), "export negado não cria arquivo");
+
+    // Sessão ativa: escopo e autoridade negam e registram.
+    app.unlock_owner_for_test().unwrap();
+    assert!(matches!(
+        app.owner_change_tool_access("funcionario-fora-de-escopo", "assign_tool", "get_company")
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_change_tool_access("funcionario-qualquer", "assign_tool", "ferramenta-invalida")
+            .await,
+        Err(TinaError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        app.owner_audit_events(Some("empresa-fora-de-escopo"), 10)
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        app.owner_audit_events_before(Some("empresa-fora-de-escopo"), "cursor-qualquer", 10)
+            .await,
+        Err(TinaError::Unauthorized(_))
+    ));
+    let denied = denied_events(pool).await;
+    assert_eq!(denied.len(), 14);
+    assert_eq!(
+        denied[10..]
+            .iter()
+            .map(|row| (row.0.as_str(), row.1.as_str(), row.2.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("tool", "funcionario-fora-de-escopo", "assign_tool"),
+            ("tool", "funcionario-qualquer", "assign_tool"),
+            ("audit", "sensitive-denied-install", "read"),
+            ("audit", "sensitive-denied-install", "read"),
+        ]
+    );
+
+    // Falha de negócio/validação não é negação: confirmação de
+    // importação errada, tarefa inexistente e operação de acesso
+    // inválida falham sem gerar `denied`.
+    assert!(matches!(
+        app.owner_import_backup(&backup_path, "senha-secreta", "confirmacao-errada")
+            .await,
+        Err(TinaError::Validation(_))
+    ));
+    assert!(matches!(
+        app.owner_pause_scheduled_task("tarefa-inexistente").await,
+        Err(TinaError::Validation(_))
+    ));
+    assert!(matches!(
+        app.owner_change_tool_access("funcionario-qualquer", "operacao-invalida", "get_company")
+            .await,
+        Err(TinaError::Validation(_))
+    ));
+    assert_eq!(
+        denied_events(pool).await.len(),
+        14,
+        "falha de negócio não registra negada"
+    );
+
+    drop(app);
+    let _ = std::fs::remove_file(file);
+}

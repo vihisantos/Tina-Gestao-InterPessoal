@@ -478,6 +478,49 @@ impl TinaApp {
         )
     }
 
+    /// Exige sessão e autoridade registrando a tentativa negada na
+    /// trilha organizacional, sem autor atribuído (a identidade não
+    /// foi autenticada) e sem conteúdo sensível: só entidade, id do
+    /// alvo e ação tentada, como nas escritas organizacionais
+    /// genéricas. A falha do registro nunca converte a negação em
+    /// permissão. Falha de negócio posterior não passa por aqui e
+    /// não gera `denied`.
+    async fn require_owner_recorded(
+        &self,
+        operation: Operation,
+        entity_type: &str,
+        entity_id: &str,
+        action: &str,
+    ) -> Result<()> {
+        if !self.owner_access.is_unlocked()? {
+            let _ = infra::audit::record_denied_owner_audit_write(
+                self.database.pool(),
+                &self.config.installation_id,
+                entity_type,
+                entity_id,
+                action,
+            )
+            .await;
+            return Err(TinaError::Unauthorized(
+                "sessão do proprietário bloqueada".into(),
+            ));
+        }
+        match self.require_owner(operation) {
+            Err(error @ (TinaError::Unauthorized(_) | TinaError::PermissionDenied(_))) => {
+                let _ = infra::audit::record_denied_owner_audit_write(
+                    self.database.pool(),
+                    &self.config.installation_id,
+                    entity_type,
+                    entity_id,
+                    action,
+                )
+                .await;
+                Err(error)
+            }
+            other => other,
+        }
+    }
+
     /// Obtém (ou cria) o sinal de cancelamento persistente de um plano.
     fn plan_cancel_signal(&self, plan_id: &str) -> watch::Sender<bool> {
         let mut signals = self.plan_cancellation.lock().unwrap();
@@ -501,7 +544,13 @@ impl TinaApp {
         destination: &std::path::Path,
         password: &str,
     ) -> Result<infra::backup::BackupExportOutcome> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_recorded(
+            Operation::Write,
+            "backup",
+            &self.config.installation_id,
+            "backup_export",
+        )
+        .await?;
         let destination = infra::backup::backup_export_destination(destination);
         infra::backup::export_backup(self.database.pool(), &self.config, &destination, password)
             .await
@@ -517,7 +566,13 @@ impl TinaApp {
         path: &std::path::Path,
         password: &str,
     ) -> Result<infra::backup::BackupManifest> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_recorded(
+            Operation::Write,
+            "backup",
+            &self.config.installation_id,
+            "backup_validate",
+        )
+        .await?;
         infra::backup::validate_backup(path, password, &self.config.data_dir).await
     }
 
@@ -537,7 +592,13 @@ impl TinaApp {
         password: &str,
         confirmation: &str,
     ) -> Result<OwnerBackupImport> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_recorded(
+            Operation::Write,
+            "backup",
+            &self.config.installation_id,
+            "backup_import",
+        )
+        .await?;
         if confirmation.trim().to_uppercase() != infra::backup::IMPORT_CONFIRMATION {
             return Err(TinaError::Validation(
                 "Digite IMPORTAR para confirmar a substituição da instalação atual.".into(),
@@ -586,15 +647,29 @@ impl TinaApp {
         &self,
         input: infra::scheduled_tasks::NewScheduledTask,
     ) -> Result<infra::scheduled_tasks::ScheduledTask> {
-        self.require_owner(Operation::Write)?;
-        infra::scheduled_tasks::create_scheduled_task(
+        self.require_owner_recorded(
+            Operation::Write,
+            "scheduled_task",
+            &self.config.installation_id,
+            "scheduled_task_create",
+        )
+        .await?;
+        let result = infra::scheduled_tasks::create_scheduled_task(
             self.database.pool(),
             &self.config.installation_id,
             &self.config.owner_uuid,
             &input,
             chrono::Utc::now(),
         )
-        .await
+        .await;
+        self.record_denied_on_authority_error(
+            "scheduled_task",
+            &self.config.installation_id,
+            "scheduled_task_create",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Lista as tarefas programadas do proprietário (#26/#30).
@@ -616,15 +691,29 @@ impl TinaApp {
         &self,
         task_id: &str,
     ) -> Result<infra::scheduled_tasks::ScheduledTask> {
-        self.require_owner(Operation::Write)?;
-        infra::scheduled_tasks::pause_scheduled_task(
+        self.require_owner_recorded(
+            Operation::Write,
+            "scheduled_task",
+            task_id,
+            "scheduled_task_pause",
+        )
+        .await?;
+        let result = infra::scheduled_tasks::pause_scheduled_task(
             self.database.pool(),
             &self.config.installation_id,
             &self.config.owner_uuid,
             task_id,
             chrono::Utc::now(),
         )
-        .await
+        .await;
+        self.record_denied_on_authority_error(
+            "scheduled_task",
+            task_id,
+            "scheduled_task_pause",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Retoma uma tarefa programada pausada (#26/#30).
@@ -632,29 +721,57 @@ impl TinaApp {
         &self,
         task_id: &str,
     ) -> Result<infra::scheduled_tasks::ScheduledTask> {
-        self.require_owner(Operation::Write)?;
-        infra::scheduled_tasks::resume_scheduled_task(
+        self.require_owner_recorded(
+            Operation::Write,
+            "scheduled_task",
+            task_id,
+            "scheduled_task_resume",
+        )
+        .await?;
+        let result = infra::scheduled_tasks::resume_scheduled_task(
             self.database.pool(),
             &self.config.installation_id,
             &self.config.owner_uuid,
             task_id,
             chrono::Utc::now(),
         )
-        .await
+        .await;
+        self.record_denied_on_authority_error(
+            "scheduled_task",
+            task_id,
+            "scheduled_task_resume",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Remove logicamente uma tarefa programada (#26/#30); o histórico
     /// de execuções permanece.
     pub async fn owner_remove_scheduled_task(&self, task_id: &str) -> Result<()> {
-        self.require_owner(Operation::Write)?;
-        infra::scheduled_tasks::remove_scheduled_task(
+        self.require_owner_recorded(
+            Operation::Write,
+            "scheduled_task",
+            task_id,
+            "scheduled_task_remove",
+        )
+        .await?;
+        let result = infra::scheduled_tasks::remove_scheduled_task(
             self.database.pool(),
             &self.config.installation_id,
             &self.config.owner_uuid,
             task_id,
             chrono::Utc::now(),
         )
-        .await
+        .await;
+        self.record_denied_on_authority_error(
+            "scheduled_task",
+            task_id,
+            "scheduled_task_remove",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Histórico de execuções das tarefas programadas (#26/#30).
@@ -732,7 +849,13 @@ impl TinaApp {
         &self,
         run_id: &str,
     ) -> Result<infra::scheduled_tasks::ScheduledTaskRun> {
-        self.require_owner(Operation::Write)?;
+        self.require_owner_recorded(
+            Operation::Write,
+            "scheduled_task_run",
+            run_id,
+            "scheduled_task_cancel_run",
+        )
+        .await?;
         let run = infra::scheduled_tasks::fetch_scheduled_task_run(
             self.database.pool(),
             &self.config.installation_id,
@@ -1129,7 +1252,7 @@ impl TinaApp {
         }
 
         self.require_owner(Operation::ManagePermissions)?;
-        infra::AgentModelProfileRepository::new(pool)
+        let result = infra::AgentModelProfileRepository::new(pool)
             .approve_for_employee(
                 employee_id,
                 &installation_id,
@@ -1140,7 +1263,15 @@ impl TinaApp {
                 nvidia_model_id,
                 justification,
             )
-            .await
+            .await;
+        self.record_denied_on_authority_error(
+            "agent_model_profile",
+            employee_id,
+            "approved",
+            &result,
+        )
+        .await;
+        result
     }
 
     /// Recomenda um modelo NVIDIA para o funcionário, para o proprietário
@@ -1232,21 +1363,38 @@ impl TinaApp {
         action: &str,
         key: &str,
     ) -> Result<()> {
-        self.require_owner(Operation::ManagePermissions)?;
-        let marker = self
-            .owner_access
-            .session_marker()?
-            .ok_or_else(|| TinaError::Unauthorized("sessão bloqueada".into()))?;
-        infra::tool_access::change(
-            self.database.pool(),
-            &self.config.installation_id,
-            &self.config.owner_uuid,
+        // A ação registrada é só uma das quatro conhecidas; texto
+        // arbitrário de quem chamou nunca entra na trilha.
+        let recorded_action = match action {
+            "assign_tool" | "revoke_tool" | "assign_app" | "revoke_app" => action,
+            _ => "tool_access_change",
+        };
+        self.require_owner_recorded(
+            Operation::ManagePermissions,
+            "tool",
             employee_id,
-            action,
-            key,
-            &|| self.assert_plan_session(marker),
+            recorded_action,
         )
-        .await
+        .await?;
+        let result = match self.owner_access.session_marker() {
+            Ok(Some(marker)) => {
+                infra::tool_access::change(
+                    self.database.pool(),
+                    &self.config.installation_id,
+                    &self.config.owner_uuid,
+                    employee_id,
+                    action,
+                    key,
+                    &|| self.assert_plan_session(marker),
+                )
+                .await
+            }
+            Ok(None) => Err(TinaError::Unauthorized("sessão bloqueada".into())),
+            Err(error) => Err(error),
+        };
+        self.record_denied_on_authority_error("tool", employee_id, recorded_action, &result)
+            .await;
+        result
     }
 
     /// Armazena a chave NVIDIA no cofre nativo apÃƒÂ³s autorizaÃƒÂ§ÃƒÂ£o.
@@ -2246,6 +2394,21 @@ impl TinaApp {
             self.record_org_write_denied(entity_type, entity_id, action)
                 .await;
         }
+    }
+
+    /// Mesmo registro de negação por escopo/autoridade para escritas
+    /// fora das organizacionais genéricas (agenda, concessão de
+    /// ferramenta, aprovação de modelo): só `Unauthorized` e
+    /// `PermissionDenied` geram `denied`; validação e negócio, não.
+    async fn record_denied_on_authority_error<T>(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        action: &str,
+        result: &Result<T>,
+    ) {
+        self.record_org_write_denied_on_authority_error(entity_type, entity_id, action, result)
+            .await;
     }
 
     /// Resolve a empresa de um funcionário para uma escrita
@@ -4985,6 +5148,10 @@ impl TinaApp {
                 .belongs_to_installation(cid, &installation_id)
                 .await?;
             if !belongs {
+                // Escopo negado registra o mesmo `denied` da sessão
+                // bloqueada, sem registrar a empresa de outra
+                // instalação nem atribuir autor.
+                let _ = infra::audit::record_denied_owner_audit_read(pool, &installation_id).await;
                 return Err(TinaError::Unauthorized("empresa fora da instalação".into()));
             }
         }
@@ -5016,6 +5183,10 @@ impl TinaApp {
                 .belongs_to_installation(cid, &installation_id)
                 .await?;
             if !belongs {
+                // Escopo negado registra o mesmo `denied` da sessão
+                // bloqueada, sem registrar a empresa de outra
+                // instalação nem atribuir autor.
+                let _ = infra::audit::record_denied_owner_audit_read(pool, &installation_id).await;
                 return Err(TinaError::Unauthorized("empresa fora da instalação".into()));
             }
         }
